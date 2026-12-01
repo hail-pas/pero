@@ -1,5 +1,6 @@
 import { IdentityGraphic } from "./components/identity-graphic";
 import { FilingLink } from "./components/filing-link";
+import { ProviderIcon } from "./components/provider-icon";
 import {
   CheckCircleRounded,
   MailOutlineRounded,
@@ -247,6 +248,7 @@ export function Auth({
       socialParams.set("flow", registrationFlow);
     }
     const socialQuery = socialParams.size ? `?${socialParams}` : "";
+    const providers = login ? (data.providers ?? []) : [];
     const registrationRecovery = "registration" in data && data.registration;
     const registrationUrl =
       "registration_url" in data
@@ -466,23 +468,39 @@ export function Auth({
             </Button>
           )}
         </Stack>
-        {login && !!data.providers?.length && (
+        {providers.length > 0 && (
           <>
             <Divider sx={{ my: 3 }}>{t("其他登录方式")}</Divider>
             <Stack
               direction="row"
-
               sx={{ justifyContent: "center", flexWrap: "wrap", gap: 1 }}
             >
-              {data.providers.map((p) => (
+              {providers.map((p) => (
                 <Button
                   key={p.key}
                   component="a"
                   disabled={formBusy}
                   href={`/sso/social/${encodeURIComponent(p.key)}/login${socialQuery}`}
                   variant="outlined"
+                  color="inherit"
+                  sx={{
+                    minWidth: 44,
+                    minHeight: 44,
+                    maxWidth: "100%",
+                    px: 1,
+                    gap: 1,
+                    "&.Mui-focusVisible": {
+                      outline: "2px solid",
+                      outlineColor: "primary.main",
+                      outlineOffset: 2,
+                    },
+                    "&.Mui-disabled img": { opacity: 0.4 },
+                  }}
                 >
-                  {p.name}
+                  <ProviderIcon icon={p.icon} />
+                  <Box component="span" sx={{ overflowWrap: "anywhere" }}>
+                    {p.name}
+                  </Box>
                 </Button>
               ))}
             </Stack>

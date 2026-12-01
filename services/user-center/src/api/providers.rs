@@ -37,19 +37,10 @@ pub async fn providers(
 
     let providers = rows
         .into_iter()
-        .map(|p| {
-            let icon = provider::normalize_icon(
-                p.settings
-                    .get("icon")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-            )
-            .to_owned();
-            ProviderInfo {
-                code: p.code,
-                name: p.name,
-                icon,
-            }
+        .map(|p| ProviderInfo {
+            icon: provider::icon_from_settings(&p.settings).to_owned(),
+            code: p.code,
+            name: p.name,
         })
         .collect();
 

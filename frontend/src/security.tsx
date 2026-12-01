@@ -19,6 +19,7 @@ import {
   useLocation,
   useSearchParams,
 } from "react-router-dom";
+import { ProviderIcon } from "./components/provider-icon";
 import { FieldsForm } from "./forms";
 import type { ViewDataMap, ViewEnvelope } from "./contracts";
 import { date, dateTimeInput, errorText } from "./api";
@@ -428,7 +429,16 @@ export function Security({
           {data.rows.map((identity) => (
             <Panel
               key={identity.id}
-              title={identity.provider_name}
+              title={
+                <Stack
+                  component="span"
+                  direction="row"
+                  sx={{ alignItems: "center", gap: 1 }}
+                >
+                  <ProviderIcon icon={identity.provider_icon} />
+                  {identity.provider_name}
+                </Stack>
+              }
               action={
                 <Button
                   color="warning"
@@ -459,6 +469,8 @@ export function Security({
                 <Button
                   key={provider.key}
                   variant="outlined"
+                  startIcon={<ProviderIcon icon={provider.icon} />}
+                  sx={{ overflowWrap: "anywhere" }}
                   onClick={() =>
                     ask(
                       "绑定账号",

@@ -852,7 +852,7 @@ export const providerFields: Field[] = [
         "oauth2",
       ].map((icon) => [icon, icon]),
     ],
-    hint: "可选，登录按钮使用的图标；留空使用协议默认图标。",
+    hint: "可选，登录按钮使用的图标；留空使用通用图标。",
   },
   {
     ...text("settings", "扩展配置 JSON"),

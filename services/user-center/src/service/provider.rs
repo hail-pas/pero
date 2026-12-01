@@ -27,6 +27,10 @@ pub fn normalize_icon(raw: &str) -> &'static str {
     }
 }
 
+pub(crate) fn icon_from_settings(settings: &serde_json::Value) -> &'static str {
+    normalize_icon(settings.get("icon").and_then(|v| v.as_str()).unwrap_or(""))
+}
+
 /// Hold the provider policy through linking/session creation so disablement
 /// cannot be bypassed by a previously validated callback or cached link.
 pub(crate) async fn require_enabled_social<C: ConnectionTrait>(

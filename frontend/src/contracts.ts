@@ -236,10 +236,11 @@ export interface ViewDataMap {
     rows: {
       id: string;
       provider_name: string;
+      provider_icon: string;
       enabled: boolean;
       last_login_at: string | null;
     }[];
-    providers: { key: string; name: string; icon: string }[];
+    providers: LoginPage["providers"];
     has_password: boolean;
     error: string;
   };

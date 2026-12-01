@@ -22,14 +22,7 @@ pub(crate) async fn find_enabled_social_providers(
         .await?
         .into_iter()
         .map(|provider| SocialProvider {
-            icon: provider::normalize_icon(
-                provider
-                    .settings
-                    .get("icon")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(""),
-            )
-            .to_owned(),
+            icon: provider::icon_from_settings(&provider.settings).to_owned(),
             key: provider.code,
             name: provider.name,
         })

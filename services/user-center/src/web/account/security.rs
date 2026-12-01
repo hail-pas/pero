@@ -507,6 +507,7 @@ pub async fn revoke_authorization(
 pub struct IdentityRow {
     pub id: Uuid,
     pub provider_name: String,
+    pub provider_icon: &'static str,
     pub enabled: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_login_at: Option<time::OffsetDateTime>,
@@ -560,6 +561,7 @@ pub async fn identities(
             Some(IdentityRow {
                 id: identity.id,
                 provider_name: provider.name,
+                provider_icon: crate::service::provider::icon_from_settings(&provider.settings),
                 enabled: provider.enabled,
                 last_login_at: identity.last_login_at,
             })

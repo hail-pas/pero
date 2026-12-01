@@ -765,6 +765,93 @@ test("returning from registration preserves the login request contract", async (
   );
 });
 
+test("social login shows provider names and keeps wrapped links clickable", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const responses = {
+    "/account/login": {
+      view: "AccountLoginView",
+      data: {
+        csrf_token: "csrf-test",
+        error: "",
+        redirect: "/account/profile",
+        providers: [
+          ...["Google", "GitHub", "GitLab", "Microsoft", "WeChat"].map(
+            (name) => ({
+              key: name.toLowerCase(),
+              name,
+              icon: name.toLowerCase(),
+            }),
+          ),
+          { key: "employee", name: "Employee SSO", icon: "oidc" },
+          { key: "partner", name: "Partner SSO", icon: "oauth2" },
+          { key: "partners", name: "Microsoft Partners", icon: "microsoft" },
+          { key: "company", name: "Company SSO", icon: "" },
+          { key: "vendor", name: "Vendor SSO", icon: "unknown" },
+        ],
+      },
+    },
+  };
+  await mock(page, responses);
+  await page.goto("/account/login");
+  const google = page.getByRole("link", { name: "Google", exact: true });
+  const github = page.getByRole("link", { name: "GitHub", exact: true });
+  await expect
+    .poll(() =>
+      google
+        .locator("img")
+        .evaluate((img: HTMLImageElement) => img.naturalWidth),
+    )
+    .toBeGreaterThan(0);
+  await expect(google.getByText("Google", { exact: true })).toBeVisible();
+  await expect(google).toHaveAttribute(
+    "href",
+    "/sso/social/google/login?redirect=%2Faccount%2Fprofile",
+  );
+  const defaultIcon = await page.evaluate(
+    async (path) => (await import(path)).default as string,
+    "/src/assets/provider-icons/default.svg?url",
+  );
+  for (const name of ["Company SSO", "Vendor SSO"]) {
+    const provider = page.getByRole("link", { name, exact: true });
+    await expect(provider.locator("img")).toHaveAttribute("src", defaultIcon);
+    await expect(provider.getByText(name, { exact: true })).toBeVisible();
+  }
+  const microsoft = page.getByRole("link", { name: "Microsoft", exact: true });
+  const partners = page.getByRole("link", { name: "Microsoft Partners" });
+  await expect(microsoft.getByText("Microsoft")).toBeVisible();
+  await expect(partners.getByText("Microsoft Partners")).toBeVisible();
+  await expect(partners.locator("img")).toHaveAttribute(
+    "src",
+    (await microsoft.locator("img").getAttribute("src"))!,
+  );
+  const employeeSso = page.getByRole("link", {
+    name: "Employee SSO",
+    exact: true,
+  });
+  const partnerSso = page.getByRole("link", {
+    name: "Partner SSO",
+    exact: true,
+  });
+  await expect(employeeSso.getByText("Employee SSO")).toBeVisible();
+  await expect(partnerSso.getByText("Partner SSO")).toBeVisible();
+  expect((await partnerSso.boundingBox())!.y).toBeGreaterThan(
+    (await google.boundingBox())!.y,
+  );
+  await page.getByRole("link", { name: "忘记密码？" }).focus();
+  await page.keyboard.press("Tab");
+  await expect(google).toBeFocused();
+  await page.route(/\/sso\/social\/partner\/login\?/, (route) =>
+    route.fulfill({ body: "Partner SSO" }),
+  );
+  await github.hover();
+  await partnerSso.click();
+  await expect(page).toHaveURL(
+    "/sso/social/partner/login?redirect=%2Faccount%2Fprofile",
+  );
+});
+
 test("editing a client keeps its identifier immutable", async ({ page }) => {
   await mock(page, {
     "/dashboard/apps/app-1": {
@@ -897,6 +984,7 @@ test("social-only accounts are guided to set a password before linking", async (
 test("security pages preserve confirmations, ownership contracts and event filters", async ({
   page,
 }) => {
+  const providerName = "WORKFORCEIDENTITYSSOPRODUCTIONUSWEST";
   const base = {
     layout,
     csrf_token: "csrf-test",
@@ -977,11 +1065,12 @@ test("security pages preserve confirmations, ownership contracts and event filte
           {
             id: "identity-1",
             provider_name: "GitHub",
+            provider_icon: "github",
             enabled: true,
             last_login_at: timestamp,
           },
         ],
-        providers: [{ key: "oidc", name: "Company SSO" }],
+        providers: [{ key: "oidc", name: providerName, icon: "oidc" }],
       },
     },
     "/dashboard/audit": {
@@ -1033,13 +1122,34 @@ test("security pages preserve confirmations, ownership contracts and event filte
     .getByRole("button", { name: "取消", exact: true })
     .click();
   await page.goto("/account/identities");
-  await expect(page.getByText("GitHub", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Company SSO", exact: true }).click();
+  const linkedIcon = page
+    .getByRole("heading", { name: "GitHub" })
+    .locator("img");
+  await expect(linkedIcon).toHaveAttribute("src", /^data:image\/svg\+xml[,;]/);
+  const bindProvider = page.getByRole("button", {
+    name: providerName,
+    exact: true,
+  });
+  const bindIcon = bindProvider.locator("img");
+  await expect(bindIcon).toHaveAttribute("src", /^data:image\/svg\+xml[,;]/);
+  expect(await bindIcon.getAttribute("src")).not.toBe(
+    await linkedIcon.getAttribute("src"),
+  );
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 375, height: 812 });
+  expect(
+    await bindProvider.evaluate(async (button) => {
+      await document.fonts.ready;
+      return button.scrollWidth <= button.clientWidth;
+    }),
+  ).toBeTruthy();
+  await bindProvider.click();
   await expect(page.getByRole("dialog")).toContainText("绑定到当前账户");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "取消", exact: true })
     .click();
+  await page.setViewportSize(viewport);
   await page.goto("/dashboard/audit");
   await expect(
     page.getByText("/dashboard/users/user-1/reset-password", { exact: true }),
