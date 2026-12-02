@@ -6,6 +6,24 @@ const { chromium } = require("@playwright/test");
   assert.equal(new URL(base).hostname, "127.0.0.1");
   const browser = await chromium.launch({ headless: true });
   try {
+    const startup = await browser.newPage({ colorScheme: "light" });
+    await startup.addInitScript(() => localStorage.setItem("pero.theme", "dark"));
+    await startup.route("**/static/assets/*.js", (route) => route.abort());
+    const response = await startup.goto(`${base}/account/login`);
+    assert.equal(response.status(), 200);
+    assert.match(
+      response.headers()["content-security-policy"],
+      /script-src 'self';/,
+    );
+    assert.deepEqual(
+      await startup.locator("html").evaluate((element) => [
+        element.dataset.colorScheme,
+        getComputedStyle(element).backgroundColor,
+      ]),
+      ["dark", "rgb(20, 26, 33)"],
+    );
+    await startup.close();
+
     const context = await browser.newContext({ locale: "zh-CN" });
     const page = await context.newPage();
     const login = async (username) => {
@@ -72,7 +90,7 @@ const { chromium } = require("@playwright/test");
       false,
     );
     console.log(
-      "browser: login, account switch, cancellation, HTML POST confirmation and expired-hint logout passed",
+      "browser: appearance before React, login, account switch, cancellation, HTML POST confirmation and expired-hint logout passed",
     );
   } finally {
     await browser.close();

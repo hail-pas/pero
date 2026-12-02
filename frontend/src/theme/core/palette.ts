@@ -102,6 +102,11 @@ export const text = {
     secondary: grey[600],
     disabled: grey[500],
   }),
+  dark: createPaletteChannel({
+    primary: grey[100],
+    secondary: grey[400],
+    disabled: grey[500],
+  }),
 };
 
 // Background color
@@ -110,6 +115,11 @@ export const background = {
     paper: "#FFFFFF",
     default: grey[100],
     neutral: grey[200],
+  }),
+  dark: createPaletteChannel({
+    paper: grey[800],
+    default: grey[900],
+    neutral: "#25313C",
   }),
 };
 
@@ -127,6 +137,11 @@ export const baseAction = {
 // Action color
 export const action = {
   light: { ...baseAction, active: grey[600] },
+  dark: {
+    ...baseAction,
+    active: grey[400],
+    disabled: varAlpha(grey["500Channel"], 0.48),
+  },
 };
 
 // ----------------------------------------------------------------------
@@ -144,6 +159,16 @@ export const basePalette = {
   divider: varAlpha(grey["500Channel"], 0.2),
 };
 
+function darkAccent(color: PaletteColorNoChannels, hover = color.main) {
+  return createPaletteChannel({
+    ...color,
+    light: color.lighter,
+    main: color.light,
+    dark: hover,
+    contrastText: grey[900],
+  });
+}
+
 export const palette: Partial<
   Record<ThemeColorScheme, ColorSystemOptions["palette"]>
 > = {
@@ -152,5 +177,17 @@ export const palette: Partial<
     text: text.light,
     background: background.light,
     action: action.light,
+  },
+  dark: {
+    ...basePalette,
+    primary: darkAccent(themeConfig.palette.primary, "#569DF5"),
+    secondary: darkAccent(themeConfig.palette.secondary, "#AD73F8"),
+    info: darkAccent(themeConfig.palette.info),
+    success: darkAccent(themeConfig.palette.success),
+    warning: darkAccent(themeConfig.palette.warning),
+    error: darkAccent(themeConfig.palette.error),
+    text: text.dark,
+    background: background.dark,
+    action: action.dark,
   },
 };

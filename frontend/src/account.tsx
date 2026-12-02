@@ -54,15 +54,21 @@ export function Profile({
         }
       />
       <Card
-        sx={{
+        sx={(theme) => ({
           mb: 3,
           position: "relative",
           overflow: "hidden",
-          borderColor: "rgba(145,158,171,.16)",
           background:
             "linear-gradient(115deg,#eef7ff 0%,#f3f1ff 62%,#ecf8f4 100%)",
+          ...theme.applyStyles("dark", {
+            backgroundColor: theme.vars.palette.background.paper,
+            backgroundImage: `linear-gradient(115deg,
+              ${theme.alpha(theme.vars.palette.primary.main, 0.14)},
+              ${theme.alpha(theme.vars.palette.secondary.main, 0.1)} 62%,
+              ${theme.alpha(theme.vars.palette.success.main, 0.08)})`,
+          }),
           boxShadow: "none",
-        }}
+        })}
       >
         <FingerprintRounded
           aria-hidden
@@ -92,11 +98,10 @@ export function Profile({
               flexShrink: 0,
               width: { xs: 64, sm: 80 },
               height: { xs: 64, sm: 80 },
-              bgcolor: "primary.lighter",
-              color: "primary.dark",
               fontSize: 28,
-              border: "3px solid white",
-              boxShadow: "0 8px 20px rgba(145,158,171,.18)",
+              border: 3,
+              borderColor: "background.paper",
+              boxShadow: (theme) => theme.vars.customShadows.z8,
             }}
           >
             {(u.nickname || u.username).slice(0, 1)}
@@ -320,7 +325,8 @@ export function Profile({
                   width: 40,
                   height: 40,
                   borderRadius: 1.5,
-                  bgcolor: "rgba(24,119,242,.08)",
+                  bgcolor: (theme) =>
+                    theme.alpha(theme.vars.palette.primary.main, 0.08),
                   flexShrink: 0,
                 }}
               >

@@ -25,6 +25,7 @@ import { date, errorText, type Values } from "./api";
 import type { ProgressList, ViewDataMap } from "./contracts";
 import { labelValue, t, useLocale } from "./i18n";
 import { LanguageSwitcher } from "./language-switcher";
+import { ThemeSwitcher } from "./theme-switcher";
 
 const emailField: Field = {
   name: "email",
@@ -224,9 +225,10 @@ export function Enrollment({
             {t("返回登录")}
           </Button>
         )}
-        <Box sx={{ ml: "auto" }}>
+        <Stack direction="row" sx={{ ml: "auto", alignItems: "center" }}>
+          <ThemeSwitcher />
           <LanguageSwitcher />
-        </Box>
+        </Stack>
       </Stack>
       {(failure || data.error) && (
         <Alert

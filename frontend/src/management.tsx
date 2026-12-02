@@ -224,9 +224,6 @@ export function ManagementList({ page }: { page: ViewEnvelope<ListView> }) {
                         sx={{
                           width: 36,
                           height: 36,
-                          bgcolor: "primary.lighter",
-                          color: "primary.dark",
-                          fontSize: 14,
                         }}
                       >
                         {(row.name || "?").slice(0, 1)}
@@ -333,10 +330,6 @@ export function ManagementList({ page }: { page: ViewEnvelope<ListView> }) {
                   sx={{
                     width: 36,
                     height: 36,
-                    bgcolor: "primary.lighter",
-                    color: "primary.dark",
-                    fontSize: 14,
-                    flexShrink: 0,
                   }}
                 >
                   {(row.name || "?").slice(0, 1)}

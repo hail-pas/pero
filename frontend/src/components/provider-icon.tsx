@@ -17,7 +17,12 @@ export function ProviderIcon({ icon }: { icon?: string }) {
       alt=""
       width={20}
       height={20}
-      sx={{ display: "block", flexShrink: 0 }}
+      sx={(theme) => ({
+        display: "block",
+        flexShrink: 0,
+        ...(icon === "github" &&
+          theme.applyStyles("dark", { filter: "invert(1)" })),
+      })}
     />
   );
 }

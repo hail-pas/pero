@@ -33,7 +33,9 @@ import { ActionDialog, type ActionModal } from "./action-dialog";
 import { t, useLocale, type Message } from "./i18n";
 import { Layout } from "./layout";
 import { LanguageSwitcher } from "./language-switcher";
+import { ThemeSwitcher } from "./theme-switcher";
 import { PageContent } from "./page-content";
+import { isStandaloneSecurity } from "./security-center";
 
 function documentNavigation(url: URL) {
   return (
@@ -321,6 +323,7 @@ export function App() {
       <Card>
         <CardContent>
           <Box sx={{ display: "flex", justifyContent: "flex-end", mb: 2 }}>
+            <ThemeSwitcher />
             <LanguageSwitcher />
           </Box>
           <Alert severity="error">{requestErrorText(failure)}</Alert>
@@ -354,10 +357,7 @@ export function App() {
   );
   const authenticationStep =
     payload?.view === "SecurityView" &&
-    (payload.data.pending ||
-      payload.data.recovery ||
-      (payload.data.required && !payload.data.enabled) ||
-      path === "/sso/mfa");
+    isStandaloneSecurity(path, payload.data);
   const managed =
     !!layout &&
     !authenticationStep &&

@@ -22,6 +22,7 @@ import { FieldsForm } from "./forms";
 import { Copyable, Empty, Heading, Panel, type Actions } from "./shared";
 import type { ViewDataMap } from "./contracts";
 import { t, useLocale } from "./i18n";
+import { ThemeSwitcher } from "./theme-switcher";
 import {
   errorText,
   fetchApi,
@@ -29,6 +30,14 @@ import {
   RequestError,
   requestErrorText,
 } from "./api";
+
+export function isStandaloneSecurity(
+  pathname: string,
+  { pending, recovery, required, enabled }: ViewDataMap["SecurityView"],
+) {
+  return pending || recovery || (required && !enabled) || pathname === "/sso/mfa";
+}
+
 export function SecurityCenter({
   data: d,
   mutate,
@@ -42,10 +51,7 @@ export function SecurityCenter({
   }, [d.error]);
   const reauth = pathname === "/account/reauth";
   const authenticationPending = d.pending || d.recovery;
-  const standalone =
-    authenticationPending ||
-    (d.required && !d.enabled) ||
-    pathname === "/sso/mfa";
+  const standalone = isStandaloneSecurity(pathname, d);
   const submit = (
     action: string,
     values: Record<string, string | boolean | number | null | undefined> = {},
@@ -53,7 +59,7 @@ export function SecurityCenter({
   return (
     <Box
       component={standalone ? "main" : "div"}
-      sx={
+      sx={(theme) =>
         standalone
           ? {
               minHeight: "100dvh",
@@ -62,6 +68,12 @@ export function SecurityCenter({
               p: { xs: 2, sm: 4 },
               background:
                 "linear-gradient(160deg,#f7f9fc 0%,#eef4ff 55%,#f8f6ff 100%)",
+              ...theme.applyStyles("dark", {
+                backgroundColor: theme.vars.palette.background.default,
+                backgroundImage: `linear-gradient(160deg, transparent,
+                  ${theme.alpha(theme.vars.palette.primary.main, 0.08)} 55%,
+                  ${theme.alpha(theme.vars.palette.secondary.main, 0.06)})`,
+              }),
             }
           : { maxWidth: 720, mx: "auto" }
       }
@@ -77,15 +89,19 @@ export function SecurityCenter({
                 border: 1,
                 borderColor: "divider",
                 p: { xs: 3, sm: 4 },
-                boxShadow: "0 24px 60px -24px rgba(16,24,40,.18)",
+                boxShadow: (theme) => theme.vars.customShadows.z24,
               }
             : {}
         }
       >
         {standalone && (
-          <Box sx={{ mb: 4 }}>
+          <Stack
+            direction="row"
+            sx={{ mb: 4, justifyContent: "space-between", alignItems: "center" }}
+          >
             <Brand />
-          </Box>
+            <ThemeSwitcher />
+          </Stack>
         )}
         <Heading
           title={t(

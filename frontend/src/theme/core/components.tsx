@@ -43,6 +43,14 @@ const MuiButton: Components<Theme>["MuiButton"] = {
               color: theme.vars.palette.common.white,
               backgroundColor: theme.vars.palette.grey[900],
             },
+            ...theme.applyStyles("dark", {
+              color: theme.vars.palette.grey[900],
+              backgroundColor: theme.vars.palette.grey[300],
+              "&:hover": {
+                color: theme.vars.palette.grey[900],
+                backgroundColor: theme.vars.palette.grey[100],
+              },
+            }),
           },
         },
         {
@@ -151,11 +159,20 @@ const MuiOutlinedInput: Components<Theme>["MuiOutlinedInput"] = {
       transition: theme.transitions.create(["box-shadow", "border-color"], {
         duration: theme.transitions.duration.shorter,
       }),
-      "& .MuiOutlinedInput-notchedOutline": {
-        borderColor: varAlpha(theme.vars.palette.grey["500Channel"], 0.24),
-      },
-      "&:hover .MuiOutlinedInput-notchedOutline": {
-        borderColor: varAlpha(theme.vars.palette.grey["500Channel"], 0.4),
+      "&:not(.Mui-focused, .Mui-error, .Mui-disabled)": {
+        "& .MuiOutlinedInput-notchedOutline": {
+          borderColor: varAlpha(theme.vars.palette.grey["600Channel"], 0.72),
+        },
+        "@media (hover: hover)": {
+          "&:hover .MuiOutlinedInput-notchedOutline": {
+            borderColor: theme.vars.palette.action.active,
+          },
+        },
+        ...theme.applyStyles("dark", {
+          "& .MuiOutlinedInput-notchedOutline": {
+            borderColor: varAlpha(theme.vars.palette.grey["500Channel"], 0.65),
+          },
+        }),
       },
       "&.Mui-focused .MuiOutlinedInput-notchedOutline": {
         borderWidth: 1,
@@ -448,6 +465,9 @@ const MuiTooltip: Components<Theme>["MuiTooltip"] = {
   styleOverrides: {
     tooltip: ({ theme }) => ({
       backgroundColor: theme.vars.palette.grey[800],
+      ...theme.applyStyles("dark", {
+        backgroundColor: theme.vars.palette.grey[700],
+      }),
       borderRadius: Number(theme.shape.borderRadius),
       fontSize: theme.typography.pxToRem(12),
       padding: theme.spacing(0.75, 1.25),
@@ -461,6 +481,14 @@ const MuiAvatar: Components<Theme>["MuiAvatar"] = {
       fontWeight: 600,
       fontSize: "0.875rem",
     },
+    colorDefault: ({ theme }) => ({
+      backgroundColor: theme.vars.palette.primary.lighter,
+      color: theme.vars.palette.primary.darker,
+      ...theme.applyStyles("dark", {
+        backgroundColor: theme.vars.palette.background.neutral,
+        color: theme.vars.palette.primary.main,
+      }),
+    }),
   },
 };
 

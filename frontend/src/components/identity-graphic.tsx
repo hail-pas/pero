@@ -38,7 +38,7 @@ export function IdentityGraphic({
         />
       ))}
       <Box
-        sx={{
+        sx={(theme) => ({
           position: "absolute",
           left: "50%",
           top: "50%",
@@ -57,7 +57,14 @@ export function IdentityGraphic({
             borderRadius: "19.7368%",
             background: "rgba(255,255,255,.5)",
           },
-        }}
+          ...theme.applyStyles("dark", {
+            boxShadow: `inset 0 1px ${theme.alpha(theme.vars.palette.primary.main, 0.28)},
+              0 28px 60px ${theme.alpha(theme.vars.palette.common.black, 0.24)}`,
+            "&::before": {
+              background: theme.alpha(theme.vars.palette.primary.main, 0.12),
+            },
+          }),
+        })}
       />
       <Box
         sx={{

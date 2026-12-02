@@ -22,6 +22,7 @@ import type { ViewDataMap } from "./contracts";
 import { t, useLocale } from "./i18n";
 import { LanguageSwitcher } from "./language-switcher";
 import { Brand } from "./layout";
+import { ThemeSwitcher } from "./theme-switcher";
 export function Home({ data }: { data: ViewDataMap["HomeView"] }) {
   useLocale();
   return (
@@ -33,11 +34,24 @@ export function Home({ data }: { data: ViewDataMap["HomeView"] }) {
           sx={{
             justifyContent: "space-between",
             alignItems: "center",
+            flexWrap: "wrap",
+            gap: 1,
             py: { xs: 2, md: 2.5 },
           }}
         >
           <Brand />
-          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+          <Stack
+            direction="row"
+            spacing={{ xs: 0.5, sm: 1 }}
+            useFlexGap
+            sx={{
+              ml: "auto",
+              flexWrap: "wrap",
+              justifyContent: "flex-end",
+              alignItems: "center",
+            }}
+          >
+            <ThemeSwitcher />
             <LanguageSwitcher />
             {data.layout ? (
               <Button
@@ -81,8 +95,8 @@ export function Home({ data }: { data: ViewDataMap["HomeView"] }) {
               content: '""',
               position: "absolute",
               inset: { xs: "-10% 0", md: "-20% 0 -10% -30%" },
-              background:
-                "radial-gradient(60% 60% at 40% 40%, rgba(24,119,242,.08), transparent 70%)",
+              background: (theme) =>
+                `radial-gradient(60% 60% at 40% 40%, ${theme.alpha(theme.vars.palette.primary.main, 0.08)}, transparent 70%)`,
               pointerEvents: "none",
               zIndex: -1,
             },
@@ -93,7 +107,11 @@ export function Home({ data }: { data: ViewDataMap["HomeView"] }) {
               label={t("统一身份认证平台")}
               color="primary"
               variant="outlined"
-              sx={{ mb: 3, bgcolor: "rgba(255,255,255,.6)" }}
+              sx={{
+                mb: 3,
+                bgcolor: (theme) =>
+                  theme.alpha(theme.vars.palette.background.paper, 0.6),
+              }}
             />
             <Typography
               variant="h1"
@@ -223,7 +241,8 @@ export function Home({ data }: { data: ViewDataMap["HomeView"] }) {
                       width: 44,
                       height: 44,
                       borderRadius: 2,
-                      bgcolor: "rgba(24,119,242,.08)",
+                      bgcolor: (theme) =>
+                        theme.alpha(theme.vars.palette.primary.main, 0.08),
                       color: "primary.main",
                       mb: 2.5,
                       "& svg": { fontSize: 22 },

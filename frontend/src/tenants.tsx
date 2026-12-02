@@ -318,15 +318,7 @@ export function Tenants({
                   },
                 }}
               >
-                <Avatar
-                  variant="rounded"
-                  sx={{
-                    width: 40,
-                    height: 40,
-                    bgcolor: "primary.lighter",
-                    color: "primary.dark",
-                  }}
-                >
+                <Avatar variant="rounded">
                   {space.name.slice(0, 1)}
                 </Avatar>
                 <Box sx={{ flex: 1, minWidth: 0 }}>

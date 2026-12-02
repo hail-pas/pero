@@ -27,6 +27,7 @@ import { FieldsForm, type Field } from "./forms";
 import { t, useLocale } from "./i18n";
 import { LanguageSwitcher } from "./language-switcher";
 import { Brand } from "./layout";
+import { ThemeSwitcher } from "./theme-switcher";
 
 import { type Actions } from "./shared";
 
@@ -684,16 +685,22 @@ export function Auth({
       }}
     >
       <Stack
-        sx={{
+        sx={(theme) => ({
           display: { xs: "none", md: "flex" },
           position: "relative",
           overflow: "hidden",
           p: 6,
           background:
             "linear-gradient(155deg,#f2f7ff 0%,#eef3ff 48%,#f8f5ff 100%)",
+          ...theme.applyStyles("dark", {
+            backgroundColor: theme.vars.palette.background.paper,
+            backgroundImage: `linear-gradient(155deg,
+              ${theme.alpha(theme.vars.palette.primary.main, 0.12)},
+              ${theme.alpha(theme.vars.palette.secondary.main, 0.08)})`,
+          }),
           borderRight: 1,
           borderColor: "divider",
-        }}
+        })}
       >
         <Box
           aria-hidden
@@ -737,7 +744,8 @@ export function Auth({
             label={t("Pero 身份认证")}
             sx={{
               alignSelf: "flex-start",
-              bgcolor: "rgba(255,255,255,.72)",
+              bgcolor: (theme) =>
+                theme.alpha(theme.vars.palette.background.paper, 0.72),
               border: 1,
               borderColor: "divider",
             }}
@@ -784,9 +792,13 @@ export function Auth({
           <Box sx={{ display: { md: "none" }, minWidth: 0 }}>
             <Brand />
           </Box>
-          <Box sx={{ ml: "auto", flexShrink: 0 }}>
+          <Stack
+            direction="row"
+            sx={{ ml: "auto", flexShrink: 0, alignItems: "center" }}
+          >
+            <ThemeSwitcher />
             <LanguageSwitcher />
-          </Box>
+          </Stack>
         </Stack>
         <Box
           sx={{

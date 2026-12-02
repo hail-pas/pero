@@ -9,12 +9,17 @@ body,
   margin: 0;
 }
 html {
+  color-scheme: light dark;
   scrollbar-gutter: stable;
   -webkit-text-size-adjust: 100%;
+  /* Fallback canvas until MUI injects the palette. */
+  background-color: var(--palette-background-default, light-dark(#f9fafb, #141a21));
 }
-body {
-  /* Matches the theme's neutral canvas before React mounts. */
-  background: #f9fafb;
+html[data-color-scheme="light"] {
+  color-scheme: light;
+}
+html[data-color-scheme="dark"] {
+  color-scheme: dark;
 }
 a {
   color: inherit;
@@ -24,7 +29,7 @@ a {
   box-sizing: border-box;
 }
 ::selection {
-  background: #d0ecfe;
+  background: rgb(var(--palette-primary-mainChannel) / 0.24);
 }
 button,
 a,
@@ -47,7 +52,7 @@ pre {
   font-variant-numeric: tabular-nums;
 }
 .MuiTableRow-root.MuiTableRow-hover:hover {
-  background-color: rgba(145, 158, 171, 0.045);
+  background-color: rgb(var(--palette-grey-500Channel) / 0.045);
 }
 .MuiTableContainer-root {
   scrollbar-width: thin;
@@ -83,7 +88,7 @@ pre {
 /* A quiet scrollbar keeps dense admin tables from feeling boxed in. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(145, 158, 171, 0.4) transparent;
+  scrollbar-color: rgb(var(--palette-grey-500Channel, 145 158 171) / 0.4) transparent;
 }
 *::-webkit-scrollbar {
   width: 10px;
@@ -93,5 +98,5 @@ pre {
   border-radius: 999px;
   border: 3px solid transparent;
   background-clip: content-box;
-  background-color: rgba(145, 158, 171, 0.4);
+  background-color: rgb(var(--palette-grey-500Channel, 145 158 171) / 0.4);
 }

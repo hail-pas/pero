@@ -43,6 +43,7 @@ import logoUrl from "./assets/logo.png";
 import type { UserLayout } from "./contracts";
 import { t, useLocale } from "./i18n";
 import { LanguageSwitcher } from "./language-switcher";
+import { ThemeSwitcher } from "./theme-switcher";
 
 const sidebarWidth = 272;
 const headerHeight = 72;
@@ -208,15 +209,19 @@ function NavList({
                     color: "text.secondary",
                     "& .MuiListItemIcon-root": { color: "text.disabled" },
                     "&:hover": {
-                      bgcolor: "rgba(145,158,171,.08)",
+                      bgcolor: "action.hover",
                       color: "text.primary",
                       "& .MuiListItemIcon-root": { color: "text.secondary" },
                     },
                     "&.Mui-selected": {
-                      bgcolor: "rgba(24,119,242,.08)",
+                      bgcolor: (theme) =>
+                        theme.alpha(theme.vars.palette.primary.main, 0.08),
                       color: "primary.main",
                       "& .MuiListItemIcon-root": { color: "primary.main" },
-                      "&:hover": { bgcolor: "rgba(24,119,242,.12)" },
+                      "&:hover": {
+                        bgcolor: (theme) =>
+                          theme.alpha(theme.vars.palette.primary.main, 0.12),
+                      },
                     },
                   }}
                 >
@@ -336,8 +341,6 @@ export function Layout({
             sx={{
               width: 36,
               height: 36,
-              bgcolor: "primary.lighter",
-              color: "primary.darker",
             }}
           >
             {name.slice(0, 1)}
@@ -487,7 +490,8 @@ export function Layout({
             height: headerHeight,
             flexShrink: 0,
             px: { xs: 2, sm: 3, md: 4 },
-            bgcolor: "rgba(255,255,255,.82)",
+            bgcolor: (theme) =>
+              theme.alpha(theme.vars.palette.background.paper, 0.82),
             backdropFilter: "blur(12px)",
             borderBottom: 1,
             borderColor: "divider",
@@ -533,6 +537,7 @@ export function Layout({
             spacing={{ xs: 0.5, sm: 1.5 }}
             sx={{ alignItems: "center", flexShrink: 0 }}
           >
+            <ThemeSwitcher />
             <LanguageSwitcher />
             <Button
               aria-label={t("账户菜单")}
@@ -551,9 +556,6 @@ export function Layout({
                 sx={{
                   width: 34,
                   height: 34,
-                  bgcolor: "primary.lighter",
-                  color: "primary.dark",
-                  fontSize: 14,
                 }}
                 src={layout?.user_avatar_url}
               >

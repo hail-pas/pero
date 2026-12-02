@@ -141,6 +141,67 @@ test("home and all main navigation routes render without runtime errors", async 
   }
   expect(errors).toEqual([]);
 });
+test("appearance follows the system, persists overrides and preserves form input", async ({
+  page,
+  context,
+}) => {
+  await mock(page);
+  await page.addInitScript(() => {
+    if (localStorage.getItem("pero.theme") === null)
+      localStorage.setItem("pero.theme", "invalid");
+    localStorage.setItem("mui-color-scheme-dark", "light");
+  });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.goto("/account/login");
+  const canvas = page.locator("body");
+  await expect(canvas).toHaveCSS("background-color", "rgb(20, 26, 33)");
+  const username = page.getByRole("textbox", { name: "用户名", exact: true });
+  await username.fill("member");
+
+  const otherTab = await context.newPage();
+  await mock(otherTab);
+  await otherTab.emulateMedia({ colorScheme: "light" });
+  await otherTab.goto("/");
+  await expect(otherTab.getByRole("button", { name: "切换外观" })).toBeVisible();
+
+  const appearance = page.getByRole("button", { name: "切换外观" });
+  await appearance.press("Enter");
+  await expect(
+    page.getByRole("menuitemradio", { name: "跟随系统" }),
+  ).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("menuitemradio", { name: "浅色" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(canvas).toHaveCSS("background-color", "rgb(249, 250, 251)");
+  await expect(username).toHaveValue("member");
+
+  await appearance.click();
+  await page.getByRole("menuitemradio", { name: "深色" }).click();
+  await expect(otherTab.locator("html")).toHaveAttribute(
+    "data-color-scheme",
+    "dark",
+  );
+  await otherTab.goto("/account/profile");
+  const avatar = otherTab.locator("main .MuiAvatar-root");
+  await expect(avatar).toHaveCSS("background-color", "rgb(37, 49, 60)");
+  await expect(avatar).toHaveCSS("color", "rgb(115, 186, 251)");
+
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.reload();
+  await expect(canvas).toHaveCSS("background-color", "rgb(20, 26, 33)");
+
+  await appearance.click();
+  await page.getByRole("menuitemradio", { name: "跟随系统" }).click();
+  await expect(canvas).toHaveCSS("background-color", "rgb(249, 250, 251)");
+  await expect(otherTab.locator("html")).toHaveAttribute(
+    "data-color-scheme",
+    "light",
+  );
+  await expect(avatar).toHaveCSS("background-color", "rgb(208, 236, 254)");
+  await expect(avatar).toHaveCSS("color", "rgb(4, 33, 116)");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(canvas).toHaveCSS("background-color", "rgb(20, 26, 33)");
+});
 test("server search resets pagination and preserves filters", async ({
   page,
 }) => {
