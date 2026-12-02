@@ -59,6 +59,8 @@ pub struct SocialProof {
     pub provider: Uuid,
     pub subject: String,
     pub proved_at: i64,
+    #[serde(default)]
+    pub authenticated_at: Option<OffsetDateTime>,
     pub app: Option<Uuid>,
     #[serde(default)]
     pub invitation_hash: Option<String>,
@@ -314,18 +316,20 @@ impl Enrollment {
 
     pub(crate) fn completed_result(&self, session: &SsoSession) -> Option<EnrollmentResult> {
         (self.status == "completed" && self.completed_user_id == Some(session.user_id))
-            .then(|| self.result(session.user_id, None, self.tenant_id))
+            .then(|| self.result(session.user_id, None, None, self.tenant_id))
     }
 
     fn result(
         &self,
         user_id: Uuid,
         identity: Option<identities::Model>,
+        authenticated_at: Option<OffsetDateTime>,
         tenant_id: Option<Uuid>,
     ) -> EnrollmentResult {
         EnrollmentResult {
             user_id,
             identity,
+            authenticated_at,
             app_id: self.app_id,
             client_id: self.client_id,
             auth_request_id: self.auth_request_id,
@@ -916,6 +920,7 @@ pub(crate) async fn already_admitted<C: ConnectionTrait>(
 pub struct EnrollmentResult {
     pub user_id: Uuid,
     pub identity: Option<identities::Model>,
+    pub authenticated_at: Option<OffsetDateTime>,
     pub app_id: Option<Uuid>,
     pub client_id: Option<Uuid>,
     pub auth_request_id: Option<Uuid>,
@@ -1001,6 +1006,7 @@ pub async fn finalize(
         return Err(Error::Invalid("approval_required"));
     }
     let mut identity = None;
+    let mut authenticated_at = None;
     let user = if let Some(session) = existing_session {
         let user =
             super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
@@ -1035,9 +1041,10 @@ pub async fn finalize(
         }
         use super::user::RegistrationCredential;
         let credential = if let Some(provider_id) = row.provider_id {
-            if !social_proof.is_some_and(|proof| proof.matches(&row)) {
-                return Err(Error::Invalid("social_reauthentication_required"));
-            }
+            let proof = social_proof
+                .filter(|proof| proof.matches(&row))
+                .ok_or(Error::Invalid("social_reauthentication_required"))?;
+            authenticated_at = proof.authenticated_at;
             RegistrationCredential::Social {
                 provider_id,
                 subject: row.subject.as_deref().ok_or_else(invalid)?,
@@ -1108,7 +1115,7 @@ pub async fn finalize(
     cancel_notifications(&txn, row.id).await?;
     audit(&txn, &user, "enrollment_completed", row.id).await?;
     txn.commit().await?;
-    Ok(row.result(user.id, identity, tenant_id))
+    Ok(row.result(user.id, identity, authenticated_at, tenant_id))
 }
 
 pub async fn start_social(

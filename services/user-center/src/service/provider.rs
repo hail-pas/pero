@@ -1,6 +1,9 @@
 use super::permissions::{self, Actor};
 // Provider configuration invariants shared by creation, edits and activation.
-use crate::db::{entity::identity_providers as ip, enums::IdentityProviderKind};
+use crate::db::{
+    entity::{identities, identity_providers as ip},
+    enums::{IdentityKind, IdentityProviderKind},
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QuerySelect, Set, TransactionTrait,
@@ -12,6 +15,16 @@ pub async fn enabled_social(db: &DatabaseConnection) -> Result<Vec<ip::Model>, s
         .filter(ip::Column::Enabled.eq(true))
         .all(db)
         .await
+}
+
+pub(crate) fn bound_oidc(user_id: uuid::Uuid) -> sea_orm::Select<ip::Entity> {
+    ip::Entity::find()
+        .inner_join(identities::Entity)
+        .filter(ip::Column::Kind.eq(IdentityProviderKind::Oidc))
+        .filter(ip::Column::Enabled.eq(true))
+        .filter(identities::Column::UserId.eq(user_id))
+        .filter(identities::Column::Kind.eq(IdentityKind::Oauth))
+        .filter(identities::Column::UnboundAt.is_null())
 }
 
 pub fn normalize_icon(raw: &str) -> &'static str {

@@ -111,7 +111,7 @@ async fn authorization_and_recovery_regressions() {
     // Authorize max_age=0 using a minute-old session and existing consent.
     sql(
         &db,
-        "UPDATE sso_sessions SET authenticated_at=now()-interval '60 seconds' WHERE id=$1",
+        "UPDATE sso_sessions SET reauthenticated_at=now()-interval '60 seconds' WHERE id=$1",
         vec![sid_old.into()],
     )
     .await;
@@ -710,12 +710,21 @@ async fn authorization_and_recovery_regressions() {
     let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let flow = view["data"]["flow"].as_str().unwrap().to_owned();
     guard.shutdown().await;
-    assert!(matches!(
-        user_center::service::contact::ContactVerificationService::new(&state)
-            .load_active_user(user)
-            .await,
-        Err(user_center::service::contact::ContactError::ServiceUnavailable)
-    ));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/account/profile/verify-contact?nonce=unavailable")
+                .header("accept", "application/json")
+                .header("cookie", format!("pero_sso={raw_old}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
     let response = user_center::web::sso::register::post(
         State(state.clone()),
         jar,

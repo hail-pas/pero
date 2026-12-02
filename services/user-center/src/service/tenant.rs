@@ -5,12 +5,147 @@ use pero_cache_redis::{
     rate_limit_key::{rl_tenant_invite_actor, rl_tenant_invite_recipient},
 };
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
+    EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy)]
+pub enum Actor<'a> {
+    Account(
+        &'a crate::state::session::SsoSession,
+        &'a crate::config::SsoConfig,
+    ),
+    Delegated(
+        &'a super::token_status::ActiveAccess,
+        &'a crate::config::SsoConfig,
+    ),
+}
+
+impl Actor<'_> {
+    fn user_id(self) -> Uuid {
+        match self {
+            Self::Account(session, _) => session.user_id,
+            Self::Delegated(access, _) => access.user.id,
+        }
+    }
+
+    pub(super) async fn authorize(
+        self,
+        txn: &DatabaseTransaction,
+        organization: Option<Uuid>,
+    ) -> Result<crate::db::entity::users::Model> {
+        use crate::db::{entity::users, enums::UserStatus, helper::session::lock_active};
+        let (session, config) = match self {
+            Self::Account(session, config) => (session, config),
+            Self::Delegated(access, config) => {
+                return authorize_delegation(txn, access, config, organization, false).await;
+            }
+        };
+        // Match token issuance: shared user and session locks before the organization lock.
+        let user = users::Entity::find_by_id(session.user_id)
+            .filter(users::Column::Status.eq(UserStatus::Active))
+            .filter(users::Column::DeletedAt.is_null())
+            .lock_shared()
+            .one(txn)
+            .await?
+            .ok_or(Error::Invalid("unauthorized"))?;
+        let current = lock_active(txn, session.id, user.id, config.session_idle_ttl_seconds)
+            .await?
+            .ok_or(Error::Invalid("unauthorized"))?;
+        super::security::RecentAuthPolicy::from(config)
+            .require_sensitive(&current, time::OffsetDateTime::now_utc())?;
+        if let Some(id) = organization {
+            lock_organization(txn, id).await?;
+        }
+        Ok(user)
+    }
+}
+
+async fn authorize_delegation(
+    txn: &DatabaseTransaction,
+    access: &super::token_status::ActiveAccess,
+    config: &crate::config::SsoConfig,
+    organization: Option<Uuid>,
+    allow_personal_recovery: bool,
+) -> Result<crate::db::entity::users::Model> {
+    use crate::db::{
+        entity::{oauth_clients, sso_sessions},
+        enums::CommonStatus,
+        helper::session::app_query,
+    };
+    let context = access.tenant.as_ref();
+    let tenant = context.map(|tenant| tenant.tenant_id);
+    if !access
+        .claims
+        .scope
+        .split_whitespace()
+        .any(|scope| scope == "tenant.manage")
+        || organization.is_some()
+            && organization != tenant
+            && !(allow_personal_recovery && context.is_some_and(|t| t.tenant_kind == "personal"))
+    {
+        return Err(Error::Invalid("forbidden"));
+    }
+    // Keep the client, grant, user and session stable until the organization write commits.
+    let client = oauth_clients::Entity::find_by_id(access.client.id)
+        .lock_shared()
+        .one(txn)
+        .await?
+        .filter(|client| {
+            client.status == CommonStatus::Active
+                && client.token_version == access.claims.client_version
+        })
+        .ok_or(Error::Invalid("unauthorized"))?;
+    let user = access.user.id;
+    let grant = super::access::lock_grant_access(txn, user, client.app_id)
+        .await?
+        .filter(|grant| grant.token_version == access.claims.access_version)
+        .ok_or(Error::Invalid("unauthorized"))?;
+    let session = app_query(
+        time::OffsetDateTime::now_utc(),
+        config.session_idle_ttl_seconds,
+        client.app_id,
+    )
+    .filter(sso_sessions::Column::Id.eq(access.sso_session_id))
+    .filter(sso_sessions::Column::UserId.eq(user))
+    .lock_shared()
+    .one(txn)
+    .await?;
+    if session.is_none() {
+        return Err(Error::Invalid("unauthorized"));
+    }
+    if let Some(id) = organization {
+        lock_organization(txn, id).await?;
+    }
+    if !super::tenant_context::lock_context(txn, user, tenant).await?
+        || !super::tenant_context::grant_context_is_current(
+            txn,
+            user,
+            client.app_id,
+            tenant,
+            access.claims.tenant_version,
+            access.claims.tenant_member_version,
+        )
+        .await?
+        || super::app_session::sso_for_client(
+            txn,
+            access.client_session_id,
+            user,
+            client.id,
+            client.app_id,
+            tenant,
+        )
+        .await?
+            != Some(access.sso_session_id)
+        || access.claims.exp <= time::OffsetDateTime::now_utc().unix_timestamp()
+    {
+        return Err(Error::Invalid("unauthorized"));
+    }
+    Ok(grant.user)
+}
 
 #[derive(FromQueryResult, Serialize)]
 pub struct Tenant {
@@ -194,12 +329,12 @@ pub async fn invitations<C: ConnectionTrait>(
     Ok(Invitation::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT i.id,i.email::text,i.role,CASE WHEN i.status='pending' AND i.expires_at<=now() THEN 'expired' WHEN i.status='pending' AND t.status='deleted' THEN 'revoked' WHEN i.status='pending' AND t.status='disabled' THEN 'blocked' ELSE i.status END AS status,i.expires_at FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id WHERE i.tenant_id=$1 ORDER BY i.created_at DESC LIMIT 100",[id.into()])).all(db).await?)
 }
-async fn governance<C: ConnectionTrait>(db: &C, user: Uuid, id: Uuid) -> Result<String> {
+async fn governance<C: ConnectionTrait>(db: &C, user: Uuid, id: Uuid) -> Result<Tenant> {
     let t = get(db, user, id).await?;
     if t.kind != "organization" || !matches!(t.role.as_str(), "owner" | "admin") {
         return Err(Error::Invalid("forbidden"));
     }
-    Ok(t.role)
+    Ok(t)
 }
 
 /// Governance mutations lock the organization before checking roles. This prevents
@@ -240,7 +375,12 @@ pub(super) async fn ensure_other_active_owner(
     Ok(())
 }
 
-pub async fn create(db: &DatabaseConnection, user: Uuid, name: &str, slug: &str) -> Result<Uuid> {
+pub async fn create(
+    db: &DatabaseConnection,
+    actor: Actor<'_>,
+    name: &str,
+    slug: &str,
+) -> Result<Uuid> {
     let name = name.trim();
     let slug = slug.trim().to_lowercase();
     if name.is_empty()
@@ -256,15 +396,12 @@ pub async fn create(db: &DatabaseConnection, user: Uuid, name: &str, slug: &str)
     let txn = db.begin().await?;
     // Membership and application admission both populate tenant application history.
     super::admin::lock_policy(&txn).await?;
-    super::tenant_policy::authorize_create(&txn, user).await?;
-    let verified = txn.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT id FROM users WHERE id=$1 AND status='active' AND deleted_at IS NULL AND (email_verified_at IS NOT NULL OR phone_verified_at IS NOT NULL) FOR SHARE",
-        [user.into()],
-    )).await?.is_some();
-    if !verified {
+    super::tenant_policy::authorize_create(&txn, actor.user_id()).await?;
+    let user = actor.authorize(&txn, None).await?;
+    if user.email_verified_at.is_none() && user.phone_verified_at.is_none() {
         return Err(Error::Invalid("tenant_verified_contact_required"));
     }
+    let user = user.id;
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -291,14 +428,14 @@ pub async fn create(db: &DatabaseConnection, user: Uuid, name: &str, slug: &str)
     txn.commit().await?;
     Ok(id)
 }
-pub async fn rename(db: &DatabaseConnection, user: Uuid, id: Uuid, name: &str) -> Result<()> {
+pub async fn rename(db: &DatabaseConnection, actor: Actor<'_>, id: Uuid, name: &str) -> Result<()> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(Error::Invalid("invalid_request"));
     }
     let txn = db.begin().await?;
-    lock_organization(&txn, id).await?;
-    if governance(&txn, user, id).await? != "owner" {
+    let user = actor.authorize(&txn, Some(id)).await?.id;
+    if governance(&txn, user, id).await?.role != "owner" {
         return Err(Error::Invalid("forbidden"));
     }
     exec(
@@ -313,7 +450,7 @@ pub async fn rename(db: &DatabaseConnection, user: Uuid, id: Uuid, name: &str) -
 }
 pub async fn update_member(
     db: &DatabaseConnection,
-    actor: Uuid,
+    actor: Actor<'_>,
     tenant: Uuid,
     target: Uuid,
     action: &str,
@@ -327,7 +464,7 @@ pub async fn update_member(
         // locks organizations the target already owns.
         super::admin::lock_policy(&txn).await?;
     }
-    lock_organization(&txn, tenant).await?;
+    let actor = actor.authorize(&txn, Some(tenant)).await?.id;
     let actor_role = if action == "remove" && actor == target {
         let space = get(&txn, actor, tenant).await?;
         if space.kind != "organization" {
@@ -335,7 +472,7 @@ pub async fn update_member(
         }
         space.role
     } else {
-        governance(&txn, actor, tenant).await?
+        governance(&txn, actor, tenant).await?.role
     };
     let current = txn
         .query_one_raw(Statement::from_sql_and_values(
@@ -401,22 +538,22 @@ pub async fn update_member(
     txn.commit().await?;
     Ok(())
 }
-pub async fn leave(db: &DatabaseConnection, user: Uuid, tenant: Uuid) -> Result<()> {
-    update_member(db, user, tenant, user, "remove").await
+pub async fn leave(db: &DatabaseConnection, actor: Actor<'_>, tenant: Uuid) -> Result<()> {
+    update_member(db, actor, tenant, actor.user_id(), "remove").await
 }
 pub async fn invite(
     state: &crate::state::app::AppState,
-    user: Uuid,
+    actor: Actor<'_>,
     id: Uuid,
     email: &str,
     role: &str,
 ) -> Result<()> {
-    invite_from_client(state, user, id, email, role, None).await
+    invite_from_client(state, actor, id, email, role, None).await
 }
 
 pub async fn invite_from_client(
     state: &crate::state::app::AppState,
-    user: Uuid,
+    actor: Actor<'_>,
     id: Uuid,
     email: &str,
     role: &str,
@@ -434,6 +571,7 @@ pub async fn invite_from_client(
         use crate::db::{entity::oauth_clients, enums::CommonStatus};
         use sea_orm::EntityTrait;
         oauth_clients::Entity::find_by_id(client_id)
+            .lock_shared()
             .one(&txn)
             .await?
             .filter(|client| {
@@ -445,15 +583,15 @@ pub async fn invite_from_client(
             })
             .ok_or(Error::Invalid("enrollment_unavailable"))?;
     }
-    lock_organization(&txn, id).await?;
-    let actor_role = governance(&txn, user, id).await?;
-    if get(&txn, user, id).await?.status != "active" {
+    let user = actor.authorize(&txn, Some(id)).await?.id;
+    let space = governance(&txn, user, id).await?;
+    if space.status != "active" {
         return Err(Error::Invalid("tenant_disabled"));
     }
     if !can_invite(&txn, id).await? {
         return Err(Error::Invalid("tenant_member_limit"));
     }
-    if actor_role != "owner" {
+    if space.role != "owner" {
         if role == "admin" {
             return Err(Error::Invalid("forbidden"));
         }
@@ -510,13 +648,13 @@ pub async fn invite_from_client(
 }
 pub async fn revoke_invite(
     db: &DatabaseConnection,
-    user: Uuid,
+    actor: Actor<'_>,
     tenant: Uuid,
     invitation: Uuid,
 ) -> Result<()> {
     let txn = db.begin().await?;
-    lock_organization(&txn, tenant).await?;
-    let actor_role = governance(&txn, user, tenant).await?;
+    let user = actor.authorize(&txn, Some(tenant)).await?.id;
+    let actor_role = governance(&txn, user, tenant).await?.role;
     let changed = exec(
         &txn,
         "UPDATE tenant_invitations SET status='revoked' WHERE id=$1 AND tenant_id=$2 AND status='pending' AND (role='member' OR $3)",
@@ -604,7 +742,7 @@ pub async fn finalize_invitation(
     proof: Option<&super::enrollment::SocialProof>,
 ) -> Result<super::enrollment::EnrollmentResult> {
     use super::{enrollment, password::PasswordIdentityService, user::RegistrationCredential};
-    use crate::db::{entity::users, enums::UserStatus};
+    use crate::db::entity::users;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let initial = invitation(&state.db, token).await?;
     let exists = users::Entity::find()
@@ -646,41 +784,38 @@ pub async fn finalize_invitation(
         .filter(users::Column::DeletedAt.is_null())
         .one(&txn)
         .await?;
-    if let Some(user) = &existing {
+    let existing = if let Some(user) = existing {
         let session = session
             .filter(|s| s.user_id == user.id)
             .ok_or(Error::Invalid("existing_account_login_required"))?;
-        super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
         // The authenticated account and its single-use mailbox invitation
         // are sufficient for joining an organization. Platform administrators
         // retain the stronger recent-authentication requirement.
-        if super::security::role(&txn, user.id).await?.is_some()
-            && !super::security::recent(&txn, session.id, state.config.sso.session_idle_ttl_seconds)
+        let is_admin = super::security::role(&txn, user.id).await?.is_some();
+        let user = if is_admin {
+            super::account_security::lock_recent_account_session(&txn, session, &state.config.sso)
                 .await?
-        {
-            return Err(Error::Invalid("reauth_required"));
-        }
-    }
+        } else {
+            super::account_security::lock_account_session(&txn, session, &state.config.sso).await?
+        };
+        Some((user, is_admin))
+    } else {
+        None
+    };
     lock_organization(&txn, initial.tenant_id).await?;
     let invite = invitation(&txn, token).await?;
-    let (user_id, identity) = if let Some(user) = existing {
-        let user = users::Entity::find_by_id(user.id)
-            .one(&txn)
-            .await?
-            .ok_or(Error::Invalid("invalid_invitation"))?;
-        if user.status != UserStatus::Active
-            || user.deleted_at.is_some()
-            || user
-                .email
-                .as_deref()
-                .and_then(|email| enrollment::email(email).ok())
-                .as_deref()
-                != Some(invite.email.as_str())
+    let (user_id, identity) = if let Some((user, is_admin)) = existing {
+        if user
+            .email
+            .as_deref()
+            .and_then(|email| enrollment::email(email).ok())
+            .as_deref()
+            != Some(invite.email.as_str())
         {
             return Err(Error::Invalid("invalid_invitation"));
         }
         if user.email_verified_at.is_none() {
-            if super::security::role(&txn, user.id).await?.is_some() {
+            if is_admin {
                 return Err(Error::Invalid("invalid_invitation"));
             }
             exec(
@@ -724,6 +859,7 @@ pub async fn finalize_invitation(
     txn.commit().await?;
     Ok(enrollment::EnrollmentResult {
         user_id,
+        authenticated_at: proof.and_then(|proof| proof.authenticated_at),
         identity,
         app_id: invite.app_id,
         client_id: invite.client_id,
@@ -735,7 +871,7 @@ pub async fn finalize_invitation(
 /// Set an explicit target state so client retries cannot accidentally restore access.
 pub async fn set_status(
     db: &DatabaseConnection,
-    actor: Uuid,
+    actor: Actor<'_>,
     tenant: Uuid,
     status: &str,
 ) -> Result<()> {
@@ -743,15 +879,26 @@ pub async fn set_status(
     let txn = db.begin().await?;
     // Serialize activation and its history trigger with application admission.
     super::admin::lock_policy(&txn).await?;
-    lock_organization(&txn, tenant).await?;
-    let space = get(&txn, actor, tenant).await?;
-    if space.role != "owner" {
+    let user = match actor {
+        Actor::Delegated(access, config) => {
+            // A disabled organization can only be recovered with a personal-workspace token.
+            authorize_delegation(&txn, access, config, Some(tenant), status == "active").await?
+        }
+        Actor::Account(..) => actor.authorize(&txn, Some(tenant)).await?,
+    }
+    .id;
+    let space = get(&txn, user, tenant).await?;
+    if space.role != "owner"
+        || matches!(actor, Actor::Delegated(access, _)
+            if access.tenant.as_ref().map(|space| space.tenant_id) != Some(tenant)
+                && space.status != "disabled")
+    {
         return Err(Error::Invalid("forbidden"));
     }
     if status == "active" && space.platform_suspended {
         return Err(Error::Invalid("tenant_platform_suspended"));
     }
-    apply_status(&txn, actor, tenant, status, false).await?;
+    apply_status(&txn, user, tenant, status, false).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -822,13 +969,17 @@ async fn apply_status<C: ConnectionTrait>(
 /// Explicit, irreversible organization closure. Retain the ID and membership history so
 /// downstream applications can reconcile, and never infer emptiness from membership count.
 pub async fn delete(
-    db: &DatabaseConnection,
-    actor: Uuid,
+    state: &crate::state::app::AppState,
+    session: &crate::state::session::SsoSession,
     id: Uuid,
     confirmation: &str,
 ) -> Result<()> {
-    let txn = db.begin().await?;
-    lock_organization(&txn, id).await?;
+    let txn = state.db.begin().await?;
+    super::admin::read_lock_policy(&txn).await?;
+    let actor = Actor::Account(session, &state.config.sso)
+        .authorize(&txn, Some(id))
+        .await?
+        .id;
     let space = get(&txn, actor, id).await?;
     if space.kind != "organization" || space.role != "owner" {
         return Err(Error::Invalid("forbidden"));

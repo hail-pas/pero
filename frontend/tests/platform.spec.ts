@@ -797,6 +797,7 @@ test("English visual review across account, dashboard and login", async ({
 test("returning from registration preserves the login request contract", async ({
   page,
 }) => {
+  const authorizationRequestId = "00000000-0000-0000-0000-000000000123";
   await mock(page, {
     "/sso/register": {
       view: "EnrollmentView",
@@ -810,20 +811,31 @@ test("returning from registration preserves the login request contract", async (
     },
     "/sso/login": {
       view: "LoginView",
-      data: { csrf_token: "csrf-test", error: "", providers: [] },
+      data: {
+        csrf_token: "csrf-test",
+        error: "",
+        auth_request_id: authorizationRequestId,
+        providers: [{ key: "google", name: "Google", icon: "google" }],
+      },
     },
   });
   await page.goto("/sso/register");
   await page.getByRole("link", { name: "返回登录", exact: true }).click();
+  await expect(
+    page.getByRole("link", { name: "Google", exact: true }),
+  ).toHaveAttribute(
+    "href",
+    `/sso/social/google/login?auth_request_id=${authorizationRequestId}`,
+  );
   await page.locator('[name="identifier"]').fill("test-user");
   await page.locator('[name="password"]').fill("Password123!");
   const login = page.waitForRequest(
     (r) => r.method() === "POST" && new URL(r.url()).pathname === "/sso/login",
   );
   await page.getByRole("button", { name: "登录", exact: true }).click();
-  expect(new URLSearchParams((await login).postData()!).get("csrf_token")).toBe(
-    "csrf-test",
-  );
+  const form = new URLSearchParams((await login).postData()!);
+  expect(form.get("csrf_token")).toBe("csrf-test");
+  expect(form.get("auth_request_id")).toBe(authorizationRequestId);
 });
 
 test("social login shows provider names and keeps wrapped links clickable", async ({
@@ -1042,6 +1054,43 @@ test("social-only accounts are guided to set a password before linking", async (
   );
 });
 
+test("social link confirmation uses the verified session after MFA", async ({
+  page,
+}) => {
+  await mock(page, {
+    "/sso/social/link": {
+      view: "SocialLinkView",
+      data: {
+        csrf_token: "csrf-test",
+        nonce: "pending-link",
+        has_password: true,
+        can_confirm: true,
+        provider_name: "GitHub",
+        account_email: "lin@example.com",
+      },
+    },
+  });
+  await page.route("**/sso/social/link", (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ json: { redirect: "/account/profile" } })
+      : route.fallback(),
+  );
+  await page.goto("/sso/social/link");
+  await expect(page.getByLabel("已有账户密码")).toHaveCount(0);
+  const confirmation = page.waitForRequest(
+    (req) =>
+      req.method() === "POST" &&
+      new URL(req.url()).pathname === "/sso/social/link",
+  );
+  await page.getByRole("button", { name: "确认关联" }).click();
+  const fields = new URLSearchParams((await confirmation).postData() ?? "");
+  expect(Object.fromEntries(fields)).toEqual({
+    nonce: "pending-link",
+    csrf_token: "csrf-test",
+  });
+  await expect(page).toHaveURL("/account/profile");
+});
+
 test("security pages preserve confirmations, ownership contracts and event filters", async ({
   page,
 }) => {
@@ -1243,6 +1292,12 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
         codes: [],
         redirect: "/account/profile",
         error: "invalid_mfa_code",
+        mfa_verification: {
+          mfa_only: true,
+          token: "challenge",
+          recovery_requires_login: false,
+        },
+        reauth_mfa_required: true,
         providers: [],
       },
     },
@@ -1749,6 +1804,12 @@ test("MFA view errors appear once and clear after editing", async ({
     providers: [],
     error: "",
     redirect: "/account/profile",
+    mfa_verification: {
+      token: "challenge",
+      mfa_only: true,
+      recovery_requires_login: false,
+    },
+    reauth_mfa_required: true,
   };
   await mock(page, { "/sso/mfa": { view: "SecurityView", data } });
   let finish!: () => void;
@@ -2150,6 +2211,159 @@ test("expired MFA setup accepts the server state and allows restarting", async (
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
+test("admin workspace MFA can restart an expired challenge", async ({
+  page,
+}) => {
+  const destination = "/dashboard/apps?status=active";
+  const challenge = `/sso/mfa?${new URLSearchParams({ redirect: destination })}`;
+  await mock(page, { "/dashboard": { redirect: challenge } });
+  let issued = 0;
+  await page.route("**/sso/mfa**", async (route) => {
+    const request = route.request();
+    if (!request.headers().accept?.includes("application/json"))
+      return route.fallback();
+    const submitted = request.method() === "POST";
+    if (submitted) {
+      const form = new URLSearchParams(request.postData() ?? "");
+      expect(form.get("mfa_challenge")).toBe(`challenge-${issued}`);
+      expect(form.get("redirect")).toBe(destination);
+      if (issued === 2)
+        return route.fulfill({ json: { redirect: destination } });
+    } else {
+      issued++;
+    }
+    await route.fulfill({
+      json: {
+        view: "SecurityView",
+        data: {
+          csrf_token: "csrf-test",
+          enabled: true,
+          required: true,
+          pending: true,
+          recovery: false,
+          secret: "",
+          codes: [],
+          redirect: destination,
+          error: submitted ? "mfa_challenge_expired" : "",
+          mfa_verification: submitted
+            ? undefined
+            : {
+                token: `challenge-${issued}`,
+                mfa_only: true,
+                recovery_requires_login: true,
+              },
+          reauth_mfa_required: true,
+        },
+      },
+    });
+  });
+  await page.goto("/account/profile");
+  await page.getByRole("button", { name: "切换工作空间" }).click();
+  await page.getByRole("menuitem", { name: "管理工作空间" }).click();
+  await expect(page.getByText("完成双重验证后继续。")).toBeVisible();
+  const code = page.getByLabel("验证器验证码");
+  const verify = page.getByRole("button", { name: "验证并继续" });
+  await code.fill("123456");
+  await verify.click();
+  await expect(page.getByText("验证已超时，请重新发起验证。")).toBeVisible();
+  await expect(code).toBeHidden();
+  await page.getByRole("link", { name: "重新发起验证" }).click();
+  await code.fill("654321");
+  await verify.click();
+  await expect(page).toHaveURL(destination);
+});
+
+test("reauthentication with only stale MFA asks for the authenticator code", async ({
+  page,
+}) => {
+  const redirect = "/account/profile";
+  await mock(page, {
+    "/account/reauth": {
+      view: "SecurityView",
+      data: {
+        layout,
+        csrf_token: "csrf-test",
+        enabled: true,
+        pending: false,
+        has_password: true,
+        codes: [],
+        redirect,
+        mfa_verification: {
+          token: "challenge",
+          mfa_only: true,
+          recovery_requires_login: false,
+        },
+        reauth_mfa_required: true,
+      },
+    },
+  });
+  await page.route("**/account/reauth", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const form = new URLSearchParams(route.request().postData() ?? "");
+    expect(form.get("mfa_challenge")).toBe("challenge");
+    expect(form.has("password")).toBe(false);
+    await route.fulfill({ json: { redirect } });
+  });
+  await page.goto("/account/reauth");
+  await expect(page.getByLabel("当前密码")).toBeHidden();
+  const loginUrl = new URL(
+    (await page
+      .getByRole("link", { name: "登录后使用恢复码" })
+      .getAttribute("href"))!,
+    page.url(),
+  );
+  expect(loginUrl.pathname).toBe("/account/login");
+  expect(loginUrl.searchParams.get("force")).toBe("1");
+  expect(loginUrl.searchParams.get("mfa_recovery")).toBe("1");
+  const recoveryUrl = new URL(loginUrl.searchParams.get("redirect")!, loginUrl);
+  expect(recoveryUrl.pathname).toBe("/sso/mfa");
+  expect(recoveryUrl.searchParams.get("redirect")).toBe(redirect);
+  await page.getByLabel("验证器验证码").fill("123456");
+  await page.getByRole("button", { name: "验证并继续" }).click();
+  await expect(page).toHaveURL(redirect);
+});
+
+test("reauthentication submits the same challenge with the password and OTP", async ({
+  page,
+}) => {
+  const redirect = "/account/profile";
+  await mock(page, {
+    "/account/reauth": {
+      view: "SecurityView",
+      data: {
+        layout,
+        csrf_token: "csrf-test",
+        enabled: true,
+        pending: false,
+        has_password: true,
+        providers: [],
+        codes: [],
+        redirect,
+        mfa_verification: {
+          token: "challenge",
+          mfa_only: false,
+          recovery_requires_login: true,
+        },
+        reauth_mfa_required: true,
+      },
+    },
+  });
+  await page.route("**/account/reauth", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const form = new URLSearchParams(route.request().postData() ?? "");
+    expect(form.get("action")).toBe("reauth");
+    expect(form.get("mfa_challenge")).toBe("challenge");
+    expect(form.get("password")).toBe("Password123!");
+    expect(form.get("code")).toBe("123456");
+    await route.fulfill({ json: { redirect } });
+  });
+  await page.goto("/account/reauth");
+  await page.getByLabel("当前密码").fill("Password123!");
+  await page.getByLabel("验证器验证码").fill("123456");
+  await page.getByRole("button", { name: "保存更改" }).click();
+  await expect(page).toHaveURL(redirect);
+});
+
 test("first administrator enrollment can refresh expired proof and resume its destination", async ({
   page,
 }) => {
@@ -2264,8 +2478,7 @@ test("consent errors from a previous action do not duplicate the next form error
         request_token: "request-test",
         client_name: "示例应用",
         user_name: "lin",
-        user_email: "",
-        scopes: ["openid"],
+        scopes: ["openid", "tenant.manage"],
       },
     },
   });
@@ -2274,6 +2487,7 @@ test("consent errors from a previous action do not duplicate the next form error
     return route.abort("failed");
   });
   await page.goto("/sso/consent");
+  await expect(page.getByText("代表你管理组织和成员")).toBeVisible();
   await page.getByRole("button", { name: "拒绝授权" }).click();
   const errors = page.getByRole("alert").filter({ hasText: "网络连接失败" });
   await expect(errors).toHaveCount(1);

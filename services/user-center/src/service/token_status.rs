@@ -13,8 +13,9 @@ pub struct ActiveAccess {
     pub claims: AccessTokenClaims,
     pub user: users::Model,
     pub client: oauth_clients::Model,
-    pub mfa_verified: bool,
+    pub mfa_verified_at: Option<time::OffsetDateTime>,
     pub sso_session_id: uuid::Uuid,
+    pub client_session_id: uuid::Uuid,
     pub tenant: Option<super::tenant_context::TenantContext>,
 }
 
@@ -135,8 +136,9 @@ pub async fn active_access(
         claims,
         user,
         client,
-        mfa_verified: session.mfa_verified_at.is_some(),
+        mfa_verified_at: session.mfa_verified_at,
         sso_session_id: session.id,
+        client_session_id: sid,
         tenant,
     }))
 }

@@ -49,7 +49,7 @@ impl PasswordIdentityService {
         .await
     }
 
-    /// Serialize all credential changes and reset-token issuance by user, before any token lock.
+    /// Serialize credential changes without blocking foreign-key references to the user.
     pub async fn lock_user<C: ConnectionTrait>(
         db: &C,
         user_id: Uuid,
@@ -57,7 +57,7 @@ impl PasswordIdentityService {
         use crate::db::entity::users;
         users::Entity::find_by_id(user_id)
             .filter(users::Column::DeletedAt.is_null())
-            .lock_exclusive()
+            .lock(sea_orm::sea_query::LockType::NoKeyUpdate)
             .one(db)
             .await?
             .ok_or_else(|| DbErr::RecordNotFound("user not found".into()))

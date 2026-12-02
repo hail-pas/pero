@@ -2,7 +2,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTra
 use uuid::Uuid;
 
 use crate::db::entity::users;
-use crate::db::enums::{IdentityKind, UserStatus};
+use crate::db::enums::UserStatus;
 use crate::service::password::PasswordIdentityService;
 use crate::state::app::AppState;
 
@@ -45,7 +45,6 @@ impl<'a> AccountService<'a> {
         confirm_password: &str,
     ) -> Result<(), super::ManagementError> {
         use super::ManagementError;
-        use crate::db::entity::identities;
         use pero_cache_redis::{
             RateLimitError, enforce_rate_limit, rate_limit_key::rl_change_password,
         };
@@ -70,12 +69,7 @@ impl<'a> AccountService<'a> {
             .validate_password(new_password)
             .map_err(ManagementError::Validation)?;
 
-        let verified = identities::Entity::find()
-            .filter(identities::Column::UserId.eq(session.user_id))
-            .filter(identities::Column::Kind.eq(IdentityKind::Password))
-            .filter(identities::Column::UnboundAt.is_null())
-            .one(&self.state.db)
-            .await?;
+        let verified = PasswordIdentityService::find(&self.state.db, session.user_id).await?;
         if let Some(identity) = &verified
             && !PasswordIdentityService::verify_password_hash(
                 old_password.unwrap_or_default(),
@@ -87,18 +81,12 @@ impl<'a> AccountService<'a> {
         }
         let password_hash = PasswordIdentityService::hash_password(new_password).await?;
         let txn = self.state.db.begin().await?;
-        let user = PasswordIdentityService::lock_user(&txn, session.user_id).await?;
-        let idle_ttl = self.state.config.sso.session_idle_ttl_seconds;
-        if user.status != UserStatus::Active
-            || crate::db::helper::session::lock_active(&txn, session.id, session.user_id, idle_ttl)
-                .await?
-                .is_none()
-        {
-            return Err(ManagementError::Invalid("unauthorized"));
-        }
-        if !super::security::recent(&txn, session.id, idle_ttl).await? {
-            return Err(ManagementError::Invalid("reauth_required"));
-        }
+        let user = super::account_security::lock_recent_account_session(
+            &txn,
+            session,
+            &self.state.config.sso,
+        )
+        .await?;
         let now = time::OffsetDateTime::now_utc();
         if let Some(identity) = verified {
             PasswordIdentityService::ensure_unchanged(&txn, &identity)
@@ -110,11 +98,7 @@ impl<'a> AccountService<'a> {
             PasswordIdentityService::update_hashed(&txn, identity, password_hash, now).await?;
         } else {
             // A concurrent first-password change must not be overwritten without its password.
-            if identities::Entity::find()
-                .filter(identities::Column::UserId.eq(session.user_id))
-                .filter(identities::Column::Kind.eq(IdentityKind::Password))
-                .filter(identities::Column::UnboundAt.is_null())
-                .one(&txn)
+            if PasswordIdentityService::find(&txn, session.user_id)
                 .await?
                 .is_some()
             {

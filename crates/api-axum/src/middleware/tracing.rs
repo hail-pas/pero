@@ -1,3 +1,4 @@
+use axum::extract::MatchedPath;
 use pero_config::blocks::{LogConfig, LogLevel};
 use tower::Layer;
 use tower_http::trace::{
@@ -57,7 +58,7 @@ fn trace_level(config: &LogConfig) -> ::tracing::Level {
     }
 }
 
-/// Route templates keep query and path credentials out of request spans.
+/// Use route templates to keep request-controlled path and query values out of logs.
 #[derive(Debug, Clone)]
 pub struct SanitizedMakeSpan {
     level: ::tracing::Level,
@@ -67,8 +68,8 @@ impl<B> MakeSpan<B> for SanitizedMakeSpan {
     fn make_span(&mut self, request: &axum::http::Request<B>) -> ::tracing::Span {
         let path = request
             .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .map(|path| path.as_str())
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str)
             .unwrap_or("<unmatched>");
         macro_rules! span {
             ($level:expr) => { ::tracing::span!($level, "request", method = %request.method(), path = path, version = ?request.version()) };

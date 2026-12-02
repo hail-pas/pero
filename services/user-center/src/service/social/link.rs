@@ -1,9 +1,9 @@
 //! Account-link state and identity writes for an authenticated local account.
 use super::{SocialLinkError, SocialLoginError, SocialLoginService, SocialUserInfo};
 use crate::{
-    cache::key::social_link,
+    cache::key::{SocialLinkValue, social_link},
     db::{
-        entity::{identities, users},
+        entity::{identities, sso_sessions, users},
         enums::{IdentityKind, UserStatus},
         helper::provider::ProviderWithSecret,
     },
@@ -14,7 +14,16 @@ use uuid::Uuid;
 
 enum LinkProof<'a> {
     Password(&'a identities::Model),
-    Session(&'a crate::state::session::SsoSession),
+    Session { user_id: Uuid, session_id: Uuid },
+}
+
+fn link_profile(link: &SocialLinkValue) -> serde_json::Value {
+    serde_json::json!({
+        "email": link.email,
+        "email_verified": link.email_verified,
+        "name": link.name,
+        "picture": link.avatar_url,
+    })
 }
 
 impl SocialLoginService<'_> {
@@ -27,12 +36,11 @@ impl SocialLoginService<'_> {
         redirect: &str,
     ) -> Result<String, SocialLoginError> {
         let nonce = pero_utils::crypto::generate_token();
-        let value = crate::cache::key::SocialLinkValue {
+        let value = SocialLinkValue {
             redirect: redirect.to_owned(),
             auth_request_id: auth_request_id.map(|id| id.to_string()),
             user_id: user.id.to_string(),
             provider_id: provider.provider.id.to_string(),
-            provider_code: provider.provider.code.clone(),
             provider_name: provider.provider.name.clone(),
             subject: info.sub.clone(),
             email: info.email.clone(),
@@ -56,12 +64,12 @@ impl SocialLoginService<'_> {
     pub async fn load_social_link(
         &self,
         nonce: &str,
-    ) -> Result<Option<crate::cache::key::SocialLinkValue>, SocialLoginError> {
+    ) -> Result<Option<SocialLinkValue>, SocialLoginError> {
         let key = social_link
             .key(nonce)
             .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
         self.cache
-            .get::<crate::cache::key::SocialLinkValue>(key)
+            .get(key)
             .await
             .map_err(|e| SocialLoginError::Internal(e.to_string()))
     }
@@ -70,19 +78,34 @@ impl SocialLoginService<'_> {
         &self,
         verified: &identities::Model,
         provider_id: Uuid,
-        link: &crate::cache::key::SocialLinkValue,
+        link: &SocialLinkValue,
     ) -> Result<Uuid, SocialLinkError> {
-        let profile = serde_json::json!({
-            "email": link.email,
-            "email_verified": link.email_verified,
-            "name": link.name,
-            "picture": link.avatar_url,
-        });
         self.store_social_identity(
             LinkProof::Password(verified),
             provider_id,
             &link.subject,
-            profile,
+            link_profile(link),
+        )
+        .await
+    }
+
+    pub(crate) async fn confirm_social_link(
+        &self,
+        session: &sso_sessions::Model,
+        provider_id: Uuid,
+        link: &SocialLinkValue,
+    ) -> Result<Uuid, SocialLinkError> {
+        if link.user_id.parse::<Uuid>().ok() != Some(session.user_id) {
+            return Err(SocialLinkError::InvalidSession);
+        }
+        self.store_social_identity(
+            LinkProof::Session {
+                user_id: session.user_id,
+                session_id: session.id,
+            },
+            provider_id,
+            &link.subject,
+            link_profile(link),
         )
         .await
     }
@@ -94,7 +117,10 @@ impl SocialLoginService<'_> {
         info: &SocialUserInfo,
     ) -> Result<Uuid, SocialLinkError> {
         self.store_social_identity(
-            LinkProof::Session(session),
+            LinkProof::Session {
+                user_id: session.user_id,
+                session_id: session.id,
+            },
             provider_id,
             &info.sub,
             info.profile(),
@@ -111,7 +137,7 @@ impl SocialLoginService<'_> {
     ) -> Result<Uuid, SocialLinkError> {
         let user_id = match &proof {
             LinkProof::Password(identity) => identity.user_id,
-            LinkProof::Session(session) => session.user_id,
+            LinkProof::Session { user_id, .. } => *user_id,
         };
         let txn = self
             .db
@@ -143,29 +169,19 @@ impl SocialLoginService<'_> {
                     .await
                     .map_err(|e| SocialLinkError::Internal(e.to_string()))?;
             }
-            LinkProof::Session(session) => {
-                if crate::db::helper::session::lock_active(
+            LinkProof::Session { session_id, .. } => {
+                let current = crate::db::helper::session::lock_active(
                     &txn,
-                    session.id,
+                    session_id,
                     user_id,
                     self.sso_config.session_idle_ttl_seconds,
                 )
                 .await
                 .map_err(|e| SocialLinkError::Internal(e.to_string()))?
-                .is_none()
-                {
-                    return Err(SocialLinkError::InvalidSession);
-                }
-                if !crate::service::security::recent(
-                    &txn,
-                    session.id,
-                    self.sso_config.session_idle_ttl_seconds,
-                )
-                .await
-                .map_err(|e| SocialLinkError::Internal(e.to_string()))?
-                {
-                    return Err(SocialLinkError::ReauthenticationRequired);
-                }
+                .ok_or(SocialLinkError::InvalidSession)?;
+                crate::service::security::RecentAuthPolicy::from(self.sso_config)
+                    .require_sensitive(&current, time::OffsetDateTime::now_utc())
+                    .map_err(|_| SocialLinkError::ReauthenticationRequired)?;
             }
         }
         let now = time::OffsetDateTime::now_utc();

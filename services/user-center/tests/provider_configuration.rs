@@ -12,6 +12,16 @@ use user_center::{
     web::dashboard::{dto::ProviderFormData, providers},
 };
 
+fn callback_state_token(authorize_url: &str) -> String {
+    url::Url::parse(authorize_url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned()
+}
+
 #[tokio::test]
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn wechat_configuration_roundtrip_and_activation_validation() {
@@ -156,7 +166,11 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     }
     let service = state.social_service();
     let prepared = service
-        .prepare_login_state(&provider.provider, "wechat", None, "/dashboard", None)
+        .prepare_login_state(
+            &provider.provider,
+            "/dashboard",
+            user_center::service::social::LoginFlow::Login,
+        )
         .await
         .ok()
         .unwrap();
@@ -256,7 +270,6 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         auth_request_id: None,
         user_id: user_id.to_string(),
         provider_id: row.id.to_string(),
-        provider_code: "wechat".into(),
         provider_name: "WeChat".into(),
         subject: "wechat-user".into(),
         email: None,
@@ -295,7 +308,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         axum::http::HeaderMap::new(),
         axum::extract::Query(user_center::web::sso::social::CallbackParams {
             code: Some("one-use-code".into()),
-            state: Some(prepared.state_token),
+            state: Some(callback_state_token(&prepared.authorize_url)),
             error: None,
         }),
     )
@@ -310,10 +323,11 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         let prepared = service
             .prepare_login_state(
                 &provider.provider,
-                "wechat",
-                None,
                 "/account/identities",
-                Some((user_id, session_id)),
+                user_center::service::social::LoginFlow::AccountLink {
+                    user_id,
+                    session_id,
+                },
             )
             .await
             .ok()
@@ -341,7 +355,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
             axum::http::HeaderMap::new(),
             axum::extract::Query(user_center::web::sso::social::CallbackParams {
                 code: Some("link-code".into()),
-                state: Some(prepared.state_token),
+                state: Some(callback_state_token(&prepared.authorize_url)),
                 error: None,
             }),
         )

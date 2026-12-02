@@ -10,7 +10,7 @@ use crate::db::entity::{
     apps, identities, identity_providers, oauth_clients, refresh_tokens, sso_sessions,
     user_app_access, user_consents, users,
 };
-use crate::db::enums::{CommonStatus, IdentityKind, UserStatus};
+use crate::db::enums::{CommonStatus, IdentityKind, IdentityProviderKind, UserStatus};
 
 /// The selection is always intersected with the authenticated user's sessions.
 pub async fn revoke_sessions<C: ConnectionTrait>(
@@ -87,11 +87,12 @@ pub async fn unlink_identity(
 ) -> Result<(), ManagementError> {
     let user_id = session.user_id;
     let txn = db.begin().await?;
-    lock_account_session(&txn, session, config).await?;
-    let identity = identities::Entity::find_by_id(identity_id)
+    let user = lock_recent_account_session(&txn, session, config).await?;
+    let (identity, provider) = identities::Entity::find_by_id(identity_id)
         .filter(identities::Column::UserId.eq(user_id))
         .filter(identities::Column::Kind.eq(IdentityKind::Oauth))
         .filter(identities::Column::UnboundAt.is_null())
+        .find_also_related(identity_providers::Entity)
         .one(&txn)
         .await?
         .ok_or(ManagementError::Invalid("not_found"))?;
@@ -102,23 +103,44 @@ pub async fn unlink_identity(
         .find_also_related(identity_providers::Entity)
         .all(&txn)
         .await?;
-    if !remaining.iter().any(|(identity, provider)| {
-        if identity.kind == IdentityKind::Password {
-            identity
+    let has_password = remaining.iter().any(|(identity, _)| {
+        identity.kind == IdentityKind::Password
+            && identity
                 .password_hash
                 .as_ref()
                 .is_some_and(|hash| !hash.is_empty())
-        } else {
-            provider.as_ref().is_some_and(|provider| provider.enabled)
-        }
-    }) {
+    });
+    if !has_password
+        && !remaining.iter().any(|(identity, provider)| {
+            identity.kind == IdentityKind::Oauth
+                && provider.as_ref().is_some_and(|provider| provider.enabled)
+        })
+    {
         return Err(ManagementError::Invalid("last_login_identity"));
+    }
+    let enabled_oidc = |provider: &identity_providers::Model| {
+        provider.enabled && provider.kind == IdentityProviderKind::Oidc
+    };
+    if !has_password
+        && provider.as_ref().is_some_and(enabled_oidc)
+        && !remaining.iter().any(|(identity, provider)| {
+            identity.kind == IdentityKind::Oauth && provider.as_ref().is_some_and(enabled_oidc)
+        })
+    {
+        return Err(ManagementError::Invalid("last_reauthentication_identity"));
     }
     let now = OffsetDateTime::now_utc();
     let mut active: identities::ActiveModel = identity.into();
     active.unbound_at = Set(Some(now));
     active.updated_at = Set(now);
     active.update(&txn).await?;
+    // A pending OIDC proof belongs to the pre-unlink set of identities.
+    super::security::execute(
+        &txn,
+        "UPDATE sso_sessions SET oidc_reauthenticated_at=NULL WHERE user_id=$1 AND revoked_at IS NULL AND oidc_reauthenticated_at IS NOT NULL",
+        vec![user_id.into()],
+    )
+    .await?;
     revoke_sessions(
         &txn,
         user_id,
@@ -126,10 +148,6 @@ pub async fn unlink_identity(
         "identity_unlinked",
     )
     .await?;
-    let user = crate::db::entity::users::Entity::find_by_id(user_id)
-        .one(&txn)
-        .await?
-        .ok_or(ManagementError::Invalid("not_found"))?;
     super::security::notify(&txn, &user, "identity_unlinked").await?;
     txn.commit().await?;
     Ok(())
@@ -140,19 +158,42 @@ pub(crate) async fn lock_account_session<C: ConnectionTrait>(
     session: &crate::state::session::SsoSession,
     config: &crate::config::SsoConfig,
 ) -> Result<users::Model, ManagementError> {
-    let user = PasswordIdentityService::lock_user(db, session.user_id).await?;
-    if user.status != UserStatus::Active
-        || crate::db::helper::session::lock_active(
-            db,
-            session.id,
-            session.user_id,
-            config.session_idle_ttl_seconds,
-        )
-        .await?
-        .is_none()
-    {
+    Ok(lock_account(db, session, config).await?.0)
+}
+
+pub(super) async fn lock_account<C: ConnectionTrait>(
+    db: &C,
+    session: &crate::state::session::SsoSession,
+    config: &crate::config::SsoConfig,
+) -> Result<(users::Model, sso_sessions::Model), ManagementError> {
+    let user = match PasswordIdentityService::lock_user(db, session.user_id).await {
+        Err(sea_orm::DbErr::RecordNotFound(_)) => {
+            return Err(ManagementError::Invalid("unauthorized"));
+        }
+        result => result?,
+    };
+    if user.status != UserStatus::Active {
         return Err(ManagementError::Invalid("unauthorized"));
     }
+    let session = crate::db::helper::session::lock_active(
+        db,
+        session.id,
+        session.user_id,
+        config.session_idle_ttl_seconds,
+    )
+    .await?
+    .ok_or(ManagementError::Invalid("unauthorized"))?;
+    Ok((user, session))
+}
+
+pub(super) async fn lock_recent_account_session(
+    txn: &sea_orm::DatabaseTransaction,
+    session: &crate::state::session::SsoSession,
+    config: &crate::config::SsoConfig,
+) -> Result<users::Model, ManagementError> {
+    let (user, current) = lock_account(txn, session, config).await?;
+    super::security::RecentAuthPolicy::from(config)
+        .require_sensitive(&current, OffsetDateTime::now_utc())?;
     Ok(user)
 }
 
@@ -249,7 +290,6 @@ pub async fn close_account(
     super::admin::lock_policy(&txn).await?;
     // A concurrent organization creation must commit before the last-owner check.
     super::tenant_policy::lock_creator_creation(&txn, session.user_id).await?;
-    super::tenant::ensure_other_active_owner(&txn, session.user_id).await?;
     let access = user_app_access::Entity::find()
         .filter(user_app_access::Column::UserId.eq(session.user_id))
         .all(&txn)
@@ -263,24 +303,18 @@ pub async fn close_account(
             .one(&txn)
             .await?;
     }
-    lock_account_session(&txn, session, &state.config.sso).await?;
-    if !super::security::recent(&txn, session.id, state.config.sso.session_idle_ttl_seconds).await?
-    {
-        return Err(ManagementError::Invalid("reauth_required"));
-    }
+    let user = lock_recent_account_session(&txn, session, &state.config.sso).await?;
     if super::security::role(&txn, session.user_id)
         .await?
         .is_some()
     {
         return Err(ManagementError::Invalid("remove_admin_role_first"));
     }
-    let user = crate::db::entity::users::Entity::find_by_id(session.user_id)
-        .one(&txn)
-        .await?
-        .ok_or(ManagementError::Invalid("not_found"))?;
     if confirmation != user.username {
         return Err(ManagementError::Invalid("confirmation_mismatch"));
     }
+    // Token issuance takes application, user and session locks before the organization lock.
+    super::tenant::ensure_other_active_owner(&txn, session.user_id).await?;
     SessionService::revoke_all_login_state_for_user_in_db(&txn, user.id, "account_closed").await?;
     super::contact::invalidate_contact_credentials(&txn, user.id, None).await?;
     super::security::execute(&txn,
@@ -367,11 +401,7 @@ pub async fn set_app_mfa(
         .await?
         .filter(|a| a.status == crate::db::enums::CommonStatus::Active)
         .ok_or(ManagementError::Invalid("forbidden"))?;
-    lock_account_session(&txn, session, &state.config.sso).await?;
-    if !super::security::recent(&txn, session.id, state.config.sso.session_idle_ttl_seconds).await?
-    {
-        return Err(ManagementError::Invalid("reauth_required"));
-    }
+    lock_recent_account_session(&txn, session, &state.config.sso).await?;
     if required && !super::security::mfa_enabled(&txn, session.user_id).await? {
         return Err(ManagementError::Invalid("mfa_not_enabled"));
     }

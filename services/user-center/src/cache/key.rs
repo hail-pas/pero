@@ -31,15 +31,29 @@ cache_key_specs! {
 
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingReqValue {
-    pub auth_request_id: String,
+    pub auth_request_id: uuid::Uuid,
+    pub step: PendingReqStep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingReqStep {
+    Login {
+        expected_user: Option<uuid::Uuid>,
+        select_account: bool,
+    },
+    Mfa {
+        user_id: uuid::Uuid,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocialStateValue {
     #[serde(default)]
     pub reauth_session: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub mfa_recovery_session: Option<uuid::Uuid>,
     pub redirect: String,
     #[serde(default)]
     pub auth_request_id: Option<String>,
@@ -59,7 +73,6 @@ pub struct SocialLinkValue {
     pub auth_request_id: Option<String>,
     pub user_id: String,
     pub provider_id: String,
-    pub provider_code: String,
     pub provider_name: String,
     pub subject: String,
     pub email: Option<String>,

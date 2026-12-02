@@ -106,11 +106,14 @@ pub async fn set_status(
     if status != UserStatus::Active {
         // Serialize creation before checking that no organization loses its last owner.
         super::tenant_policy::lock_creator_creation(&txn, id).await?;
+    }
+    let mut active: users::ActiveModel = lock_user(&txn, id).await?.into();
+    if status != UserStatus::Active {
+        // Match token issuance's user-before-organization lock order.
         super::tenant::ensure_other_active_owner(&txn, id).await?;
         super::admin::protect_last_super_admin(&txn, id).await?;
         super::enrollment::invalidate_sponsor(&txn, id).await?;
     }
-    let mut active: users::ActiveModel = lock_user(&txn, id).await?.into();
     active.status = Set(status.clone());
     active.updated_at = Set(time::OffsetDateTime::now_utc());
     active.update(&txn).await?;

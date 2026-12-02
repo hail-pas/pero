@@ -151,16 +151,13 @@ pub async fn post(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let mut prompts = request
+    let prompts = request
         .prompt
         .as_deref()
         .unwrap_or("")
         .split_whitespace()
         .filter(|p| *p != "select_account")
         .collect::<Vec<_>>();
-    if choose_other && !prompts.contains(&"login") {
-        prompts.push("login");
-    }
     let prompt = (!prompts.is_empty()).then(|| prompts.join(" "));
     if choose_other {
         return switch_for_authorization(&state, &jar, session_id, request, prompt)
@@ -170,24 +167,43 @@ pub async fn post(
     let Some(session) = session.filter(|s| !s.recovery_pending) else {
         return pero_api_axum::json_error("invalid_request");
     };
-    let updated = match async {
+    let result = async {
         let txn = state
             .oauth_service()
             .begin_authorization_choice(&request, session.id, session.user_id)
             .await
             .map_err(super::authorize::pending_form_error)?;
         let updated = consume_choice(&txn, request, prompt).await?;
+        // Account selection precedes primary authentication when both are requested.
+        if crate::service::oauth::requires_reauthentication(
+            updated.prompt.as_deref(),
+            updated.max_age,
+            session.reauthenticated_at,
+            session.created_at,
+            updated.created_at,
+            time::OffsetDateTime::now_utc(),
+        ) {
+            let response = super::authorize::pending_login_redirect(
+                &state,
+                &jar,
+                updated.id,
+                Some(session.user_id),
+                false,
+            )
+            .await
+            .map_err(IntoResponse::into_response)?;
+            txn.commit().await.map_err(util::dependency_error)?;
+            return Ok(response.into_response());
+        }
         txn.commit().await.map_err(util::dependency_error)?;
-        Ok::<_, Box<Response>>(updated)
+        Ok::<_, Box<Response>>(
+            super::authorize::resolve_pending_authorization(&state, &jar, &updated)
+                .await
+                .into_response(),
+        )
     }
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return *e,
-    };
-    super::authorize::resolve_pending_authorization(&state, &jar, &updated, true)
-        .await
-        .into_response()
+    .await;
+    result.unwrap_or_else(|response| *response)
 }
 
 async fn consume_choice<C: ConnectionTrait>(
@@ -229,9 +245,10 @@ async fn switch_for_authorization(
     }
     let updated = consume_choice(&txn, request, prompt).await?;
     // Store the continuation only after the request passes validation, and before commit.
-    let (jar, response) = super::authorize::pending_redirect(state, jar, updated.id)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    let (jar, response) =
+        super::authorize::pending_login_redirect(state, jar, updated.id, None, true)
+            .await
+            .map_err(IntoResponse::into_response)?;
     txn.commit().await.map_err(util::dependency_error)?;
     Ok((clear_session_cookie(state, jar), response).into_response())
 }

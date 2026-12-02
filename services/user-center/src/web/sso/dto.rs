@@ -8,13 +8,24 @@ pub struct SocialProvider {
     pub icon: String,
 }
 
+impl From<crate::db::entity::identity_providers::Model> for SocialProvider {
+    fn from(provider: crate::db::entity::identity_providers::Model) -> Self {
+        Self {
+            icon: crate::service::provider::icon_from_settings(&provider.settings).to_owned(),
+            key: provider.code,
+            name: provider.name,
+        }
+    }
+}
+
 /// 登录页模板
 #[derive(Debug, serde::Serialize)]
 pub struct LoginView {
     pub error: String,
     pub providers: Vec<SocialProvider>,
     pub csrf_token: String,
-    pub registration_url: String,
+    pub registration_url: Option<String>,
+    pub auth_request_id: Option<uuid::Uuid>,
 }
 
 /// EP-03: POST /sso/login 表单
@@ -73,12 +84,8 @@ pub struct ConsentView {
     pub csrf_token: String,
     pub request_token: String,
     pub client_name: String,
-    pub client_url: String,
     pub scopes: Vec<String>,
     pub user_name: String,
-    pub user_email: String,
-    pub user_avatar_url: String,
-    pub user_initial: String,
 }
 
 /// EP-11: POST /sso/consent 表单
@@ -99,11 +106,11 @@ pub struct ErrorView {
 #[derive(Debug, serde::Serialize)]
 pub struct SocialLinkView {
     pub has_password: bool,
+    pub can_confirm: bool,
     pub csrf_token: String,
     pub nonce: String,
     pub provider_name: String,
     pub account_email: String,
-    pub display_name: String,
     pub error: String,
 }
 
@@ -112,6 +119,7 @@ pub struct SocialLinkView {
 pub struct SocialLinkForm {
     pub csrf_token: String,
     pub nonce: String,
+    #[serde(default)]
     pub password: String,
 }
 
@@ -127,6 +135,7 @@ pub struct AccountLoginView {
     pub csrf_token: String,
     pub redirect: String,
     pub flow: Option<String>,
+    pub mfa_recovery: bool,
 }
 
 #[derive(Debug, serde::Serialize)]

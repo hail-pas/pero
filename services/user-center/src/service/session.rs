@@ -67,7 +67,7 @@ impl<'a> SessionService<'a> {
         }
         Ok(Some(SsoSession {
             id: session.id,
-            authenticated_at: session.authenticated_at,
+            reauthenticated_at: session.reauthenticated_at,
             created_at: session.created_at,
             user_id: session.user_id,
             identity_id: session.identity_id,
@@ -204,7 +204,6 @@ impl<'a> SessionService<'a> {
                 ip,
                 user_agent: user_agent.clone(),
                 expires_at,
-                authenticated_at: authenticated_at.unwrap_or_else(OffsetDateTime::now_utc),
                 reauthenticated_at: credential_authenticated_at,
             },
         )
@@ -217,10 +216,6 @@ impl<'a> SessionService<'a> {
         txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
             "UPDATE sso_sessions SET mfa_required = (EXISTS(SELECT 1 FROM user_mfa WHERE user_id=$1 AND enabled) OR EXISTS(SELECT 1 FROM admin_roles WHERE user_id=$1)) WHERE id=$2",
             [user_id.into(), session.id.into()])).await.map_err(db_error)?;
-        // Temporarily pause new-login emails and SMS.
-        // super::security::notify(&txn, &user, "new_login")
-        //     .await
-        //     .map_err(db_error)?;
         crate::db::helper::login_event::record(
             &txn,
             crate::db::helper::login_event::RecordParams {

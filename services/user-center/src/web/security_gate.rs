@@ -1,4 +1,4 @@
-use crate::{service::security as sec, state::app::AppState, web::util};
+use crate::{service::security as sec, state::app::AppState, web::account::mfa};
 use axum::{
     body::Body,
     extract::State,
@@ -7,6 +7,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::CookieJar;
+
+#[derive(Clone, Copy)]
+pub(super) struct ReauthenticationRequired;
+
 pub async fn gate(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -17,6 +21,11 @@ pub async fn gate(
     if path.starts_with("/static/") || path.starts_with("/.well-known/") {
         return next.run(req).await;
     }
+    let reauth_target = if req.method() == axum::http::Method::POST {
+        reauth_return_to(path).map(|fallback| return_to(req.headers(), fallback))
+    } else {
+        None
+    };
     let session = match crate::web::session::extract_browser_session(&state, &jar).await {
         Ok(s) => s,
         Err(e) => return e.into_response(),
@@ -30,13 +39,15 @@ pub async fn gate(
                 | "/account/logout"
                 | "/oauth2/session/end"
         ) || path.starts_with("/account/reauth/");
-        // Re-running primary authentication must remain possible after an
-        // expired MFA challenge, including accounts with only an upstream IdP.
+        // Recovery must allow the user to restart primary authentication.
         let primary_login = matches!(
             path,
             "/sso/login"
                 | "/account/login"
                 | "/sso/select-account"
+                | "/sso/error"
+                | "/sso/forgot-password"
+                | "/sso/reset-password"
                 | crate::web::sso::register::LOGIN_PATH
         ) || path.starts_with("/sso/social/")
             && matches!(path.rsplit('/').next(), Some("login" | "callback"));
@@ -44,54 +55,65 @@ pub async fn gate(
         // recovery sessions remain ineligible for protocol access.
         let authorize = path == "/oauth2/authorize";
         if s.recovery_pending && !security && !primary_login && !authorize {
-            let target = "/sso/mfa";
-            let mut url = target.to_string();
-            if req.method() == axum::http::Method::GET {
-                pero_utils::encode::append_query_param(
-                    &mut url,
-                    "redirect",
-                    &req.uri().to_string(),
-                );
+            return if req.method() == axum::http::Method::GET {
+                mfa::redirect_to("/sso/mfa", &req.uri().to_string())
+            } else {
+                Redirect::to("/sso/mfa")
             }
-            return Redirect::to(&url).into_response();
+            .into_response();
         }
-        let sensitive = req.method() == axum::http::Method::POST
-            && (path.starts_with("/dashboard/")
-                || path.starts_with("/account/tenants/")
-                || path == "/account/tenants"
-                || matches!(
-                    path,
-                    "/account/close"
-                        | "/account/profile/change-email"
-                        | "/account/profile/change-phone"
-                        | "/account/profile/verify-contact"
-                        | "/account/change-password"
-                )
-                || path.starts_with("/account/identities/")
-                || (path.starts_with("/account/applications/") && path.ends_with("/mfa")));
-        if sensitive && !security {
-            match sec::recent(&state.db, s.id, state.config.sso.session_idle_ttl_seconds).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let mut url = "/account/reauth".to_string();
-                    let target = if path.starts_with("/dashboard") {
-                        "/dashboard"
-                    } else if path.starts_with("/account/applications/") {
-                        "/account/applications"
-                    } else {
-                        "/account/security"
-                    };
-                    pero_utils::encode::append_query_param(&mut url, "redirect", target);
-                    return Redirect::to(&url).into_response();
-                }
-                Err(e) => return util::dependency_error(e),
-            }
+        if let Some(target) = &reauth_target
+            && !sec::RecentAuthPolicy::from(&state.config.sso)
+                .allows_sensitive(&s, time::OffsetDateTime::now_utc())
+        {
+            return mfa::redirect_to("/account/reauth", target).into_response();
         }
     }
     let mut response = next.run(req).await;
+    if let Some(target) = reauth_target
+        && response
+            .extensions()
+            .get::<ReauthenticationRequired>()
+            .is_some()
+    {
+        response = mfa::redirect_to("/account/reauth", &target).into_response();
+    }
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+pub(super) fn return_to(headers: &axum::http::HeaderMap, fallback: &str) -> String {
+    let area = fallback.split('/').nth(1).unwrap_or_default();
+    headers
+        .get("x-pero-return-to")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| pero_utils::redirect::safe_site_redirect(value, fallback))
+        .filter(|value| {
+            let path = value.split('?').next().unwrap_or_default();
+            path.split('/').nth(1) == Some(area)
+                && !matches!(path, "/account/login" | "/account/reauth")
+        })
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+pub(super) fn reauth_return_to(path: &str) -> Option<&str> {
+    match path {
+        "/account/change-password" | "/account/tenants" => Some(path),
+        "/account/profile/change-email" | "/account/profile/change-phone" => {
+            Some("/account/profile")
+        }
+        "/account/close" => Some("/account/applications"),
+        _ if path.starts_with("/account/applications/") && path.ends_with("/mfa") => {
+            Some("/account/applications")
+        }
+        _ if path.starts_with("/account/tenants/") => {
+            path.match_indices('/').nth(3).map(|(i, _)| &path[..i])
+        }
+        _ if path.starts_with("/account/identities/") => Some("/account/identities"),
+        _ if path.starts_with("/dashboard/") => Some("/dashboard"),
+        _ => None,
+    }
 }

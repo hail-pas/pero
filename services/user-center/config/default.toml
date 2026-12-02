@@ -57,9 +57,15 @@ upstream_jwks_cache_ttl_seconds = 0
 [sso]
 base_url = ""
 session_cookie_name = "pero_sso"
-session_ttl_seconds = 3600
-session_idle_ttl_seconds = 1800
+session_ttl_seconds = 43200
+session_idle_ttl_seconds = 7200
 session_touch_interval_seconds = 10
+# MFA challenge lifetime in seconds from issuance. An active session can start a new challenge after expiry.
+mfa_challenge_ttl_seconds = 300
+# Maximum age in seconds of the last password or verified OIDC authentication for sensitive operations.
+primary_auth_max_age_seconds = 1800
+# Maximum age in seconds of the last successful MFA verification. Also returned as mfa_valid_for_seconds.
+mfa_max_age_seconds = 1800
 cookie_secure = true
 cookie_same_site = "Lax"
 cookie_domain = ""

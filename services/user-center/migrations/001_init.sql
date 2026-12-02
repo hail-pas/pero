@@ -693,7 +693,6 @@ CREATE TABLE sso_sessions (
     user_agent text NULL,
 
     created_at timestamptz NOT NULL DEFAULT now(),
-    authenticated_at timestamptz NOT NULL DEFAULT now(),
     last_seen_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
     revoked_at timestamptz NULL,

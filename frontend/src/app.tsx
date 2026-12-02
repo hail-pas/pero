@@ -52,11 +52,9 @@ export async function pageLoader({ request: navigation }: LoaderFunctionArgs) {
   const sequence = ++loaderSequence;
   try {
     const url = new URL(navigation.url);
-    const result = await request(
-      url.pathname + url.search,
-      undefined,
-      navigation.signal,
-    );
+    const result = await request(url.pathname + url.search, undefined, {
+      signal: navigation.signal,
+    });
     if (!result.view && result.redirect) {
       const target = new URL(result.redirect, window.location.origin);
       return documentNavigation(target)
@@ -231,7 +229,15 @@ export function App() {
     let result;
     pendingRequests.current++;
     try {
-      result = await request(endpoint, { ...values, csrf_token: csrfToken });
+      result = await request(
+        endpoint,
+        { ...values, csrf_token: csrfToken },
+        {
+          returnTo: /^\/(account|dashboard)(?:\/|\?|$)/.test(routeKey)
+            ? routeKey
+            : undefined,
+        },
+      );
     } catch (error) {
       if (activeRoute.current !== sourceRoute) return;
       if (

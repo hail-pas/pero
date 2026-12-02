@@ -1,7 +1,7 @@
 //! Signed, session-bound choice for multi-workspace OAuth grants.
 use crate::{
     db::entity::authorization_requests,
-    service::{access, tenant_context},
+    service::{access, oauth::request_requires_login, tenant_context},
     state::{app::AppState, session::SsoSession},
     web::{error::OAuthError, session::extract_session, util},
 };
@@ -79,6 +79,15 @@ async fn load(
                 && r.expires_at > time::OffsetDateTime::now_utc()
         })
         .ok_or_else(|| Box::new(pero_api_axum::json_error("invalid_request")))?;
+    s.oauth_service()
+        .validate_pending_authorization(&req)
+        .await
+        .map_err(super::authorize::pending_form_error)?;
+    if request_requires_login(&req, &session) {
+        return Err(Box::new(
+            super::authorize::login_required(&req).into_response(),
+        ));
+    }
     Ok((session, req))
 }
 
@@ -147,6 +156,11 @@ pub async fn post(State(s): State<AppState>, jar: CookieJar, Form(p): Form<Choic
             .await
             .map_err(util::dependency_error)?
             .ok_or_else(|| Box::new(pero_api_axum::json_error("invalid_request")))?;
+        if request_requires_login(&updated, &session) {
+            return Err(Box::new(
+                super::authorize::login_required(&updated).into_response(),
+            ));
+        }
         txn.commit().await.map_err(util::dependency_error)?;
         Ok(updated)
     }
@@ -155,7 +169,7 @@ pub async fn post(State(s): State<AppState>, jar: CookieJar, Form(p): Form<Choic
         Ok(updated) => updated,
         Err(response) => return *response,
     };
-    super::authorize::resolve_pending_authorization(&s, &jar, &updated, true)
+    super::authorize::resolve_pending_authorization(&s, &jar, &updated)
         .await
         .into_response()
 }

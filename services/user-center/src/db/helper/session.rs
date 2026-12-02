@@ -15,7 +15,6 @@ pub struct CreateParams {
     pub ip: Option<IpNetwork>,
     pub user_agent: Option<String>,
     pub expires_at: OffsetDateTime,
-    pub authenticated_at: OffsetDateTime,
     pub reauthenticated_at: Option<OffsetDateTime>,
 }
 
@@ -33,7 +32,6 @@ where
         ip: Set(params.ip),
         user_agent: Set(params.user_agent),
         created_at: Set(now),
-        authenticated_at: Set(params.authenticated_at),
         reauthenticated_at: Set(params.reauthenticated_at),
         last_seen_at: Set(now),
         expires_at: Set(params.expires_at),
@@ -175,6 +173,7 @@ pub async fn rotate<C: ConnectionTrait>(
     db: &C,
     id: Uuid,
     token_hash: String,
+    oidc_proof: Option<OffsetDateTime>,
 ) -> Result<Uuid, sea_orm::DbErr> {
     let row = sso_sessions::Entity::find_by_id(id)
         .one(db)
@@ -185,7 +184,7 @@ pub async fn rotate<C: ConnectionTrait>(
     next.id = Set(next_id);
     next.token_hash = Set(token_hash);
     next.last_seen_at = Set(OffsetDateTime::now_utc());
-    next.oidc_reauthenticated_at = Set(None);
+    next.oidc_reauthenticated_at = Set(oidc_proof);
     next.insert(db).await?;
     Ok(next_id)
 }

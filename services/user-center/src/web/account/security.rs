@@ -40,18 +40,21 @@ impl FromRequestParts<AppState> for AccountContext {
             .await
             .map_err(IntoResponse::into_response)?
             .ok_or_else(|| {
-                let mut url = "/account/login".to_owned();
                 // A mutation endpoint cannot be resumed by browser navigation after login.
                 let target = if parts.method == axum::http::Method::POST {
-                    format!(
-                        "/account/{}",
-                        parts.uri.path().split('/').nth(2).unwrap_or("profile")
+                    let path = parts.uri.path();
+                    let section = path
+                        .match_indices('/')
+                        .nth(2)
+                        .map_or(path, |(i, _)| &path[..i]);
+                    crate::web::security_gate::return_to(
+                        &parts.headers,
+                        crate::web::security_gate::reauth_return_to(path).unwrap_or(section),
                     )
                 } else {
                     parts.uri.to_string()
                 };
-                pero_utils::encode::append_query_param(&mut url, "redirect", &target);
-                Redirect::to(&url).into_response()
+                super::mfa::redirect_to("/account/login", &target).into_response()
             })?;
         let user = users::Entity::find_by_id(session.user_id)
             .one(&state.db)
@@ -635,10 +638,11 @@ pub async fn link(
     let prepared = match svc
         .prepare_login_state(
             &provider,
-            &provider.code,
-            None,
             "/account/identities",
-            Some((account.user.id, account.session.id)),
+            crate::service::social::LoginFlow::AccountLink {
+                user_id: account.user.id,
+                session_id: account.session.id,
+            },
         )
         .await
     {
@@ -652,7 +656,7 @@ pub async fn link(
     let cookie = cookies.build_short_lived_cookie(
         &cookies.social_state_cookie_name(),
         &prepared.state_hash,
-        state.config.oauth2.auth_code_ttl_seconds,
+        prepared.ttl_seconds,
     );
     (jar.add(cookie), Redirect::to(&prepared.authorize_url)).into_response()
 }

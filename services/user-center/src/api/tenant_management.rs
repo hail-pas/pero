@@ -24,7 +24,6 @@ async fn actor(
     s: &AppState,
     h: &HeaderMap,
     tenant: Option<Uuid>,
-    allow_disabled_recovery: bool,
 ) -> Result<ActiveAccess, Box<Response>> {
     let token = bearer(h).map_err(|e| Box::new(e.into_response()))?;
     let access = match token_status::active_access(s, token).await {
@@ -32,33 +31,19 @@ async fn actor(
         Ok(None) => return Err(Box::new(StatusCode::UNAUTHORIZED.into_response())),
         Err(e) => return Err(Box::new(util::dependency_error(e))),
     };
-    let ActiveAccess { claims, user, .. } = &access;
-    if !claims
+    if !access
+        .claims
         .scope
         .split_whitespace()
         .any(|scope| scope == "tenant.manage")
+        || tenant.is_some_and(|id| {
+            access
+                .tenant
+                .as_ref()
+                .is_none_or(|space| space.tenant_id != id)
+        })
     {
         return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
-    }
-    if let Some(id) = tenant
-        && claims
-            .tenant_id
-            .as_deref()
-            .and_then(|v| Uuid::parse_str(v).ok())
-            != Some(id)
-    {
-        // A disabled organization cannot issue new tenant-bound tokens.
-        // Only its owner may recover it using a valid personal-workspace token.
-        if !allow_disabled_recovery || claims.tenant_kind.as_deref() != Some("personal") {
-            return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
-        }
-        match svc::get(&s.db, user.id, id).await {
-            Ok(space) if space.status == "disabled" && space.role == "owner" => {}
-            Ok(_) | Err(crate::service::ManagementError::Invalid(_)) => {
-                return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
-            }
-            Err(error) => return Err(Box::new(util::management_response(Err(error)))),
-        }
     }
     Ok(access)
 }
@@ -93,7 +78,7 @@ pub async fn choices(State(s): State<AppState>, h: HeaderMap) -> Response {
 }
 
 pub async fn list(State(s): State<AppState>, h: HeaderMap) -> Response {
-    let user = match actor(&s, &h, None, false).await {
+    let user = match actor(&s, &h, None).await {
         Ok(v) => v.user.id,
         Err(e) => return *e,
     };
@@ -108,17 +93,24 @@ pub struct Create {
     slug: String,
 }
 pub async fn create(State(s): State<AppState>, h: HeaderMap, Json(f): Json<Create>) -> Response {
-    let user = match actor(&s, &h, None, false).await {
-        Ok(v) => v.user.id,
+    let access = match actor(&s, &h, None).await {
+        Ok(v) => v,
         Err(e) => return *e,
     };
-    match svc::create(&s.db, user, &f.name, &f.slug).await {
+    match svc::create(
+        &s.db,
+        svc::Actor::Delegated(&access, &s.config.sso),
+        &f.name,
+        &f.slug,
+    )
+    .await
+    {
         Ok(id) => (StatusCode::CREATED, Json(serde_json::json!({"id":id}))).into_response(),
-        Err(error) => util::management_response(Err(error)),
+        Err(error) => mutation_response(Err(error)),
     }
 }
 pub async fn detail(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid>) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
+    let user = match actor(&s, &h, Some(id)).await {
         Ok(v) => v.user.id,
         Err(e) => return *e,
     };
@@ -128,7 +120,7 @@ pub async fn detail(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid
     }
 }
 pub async fn members(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid>) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
+    let user = match actor(&s, &h, Some(id)).await {
         Ok(v) => v.user.id,
         Err(e) => return *e,
     };
@@ -147,11 +139,20 @@ pub async fn update_member(
     Path((id, target)): Path<(Uuid, Uuid)>,
     Json(f): Json<MemberChange>,
 ) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
-        Ok(v) => v.user.id,
+    let access = match actor(&s, &h, None).await {
+        Ok(v) => v,
         Err(e) => return *e,
     };
-    util::management_response(svc::update_member(&s.db, user, id, target, &f.action).await)
+    mutation_response(
+        svc::update_member(
+            &s.db,
+            svc::Actor::Delegated(&access, &s.config.sso),
+            id,
+            target,
+            &f.action,
+        )
+        .await,
+    )
 }
 #[derive(Deserialize)]
 pub struct Invite {
@@ -163,7 +164,7 @@ pub async fn invitations(
     h: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
+    let user = match actor(&s, &h, Some(id)).await {
         Ok(v) => v.user.id,
         Err(e) => return *e,
     };
@@ -178,11 +179,19 @@ pub async fn revoke_invitation(
     h: HeaderMap,
     Path((id, invitation)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
-        Ok(v) => v.user.id,
+    let access = match actor(&s, &h, None).await {
+        Ok(v) => v,
         Err(e) => return *e,
     };
-    util::management_response(svc::revoke_invite(&s.db, user, id, invitation).await)
+    mutation_response(
+        svc::revoke_invite(
+            &s.db,
+            svc::Actor::Delegated(&access, &s.config.sso),
+            id,
+            invitation,
+        )
+        .await,
+    )
 }
 
 pub async fn invite(
@@ -191,14 +200,14 @@ pub async fn invite(
     Path(id): Path<Uuid>,
     Json(f): Json<Invite>,
 ) -> Response {
-    let access = match actor(&s, &h, Some(id), false).await {
+    let access = match actor(&s, &h, None).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
-    util::management_response(
+    mutation_response(
         svc::invite_from_client(
             &s,
-            access.user.id,
+            svc::Actor::Delegated(&access, &s.config.sso),
             id,
             &f.email,
             &f.role,
@@ -217,18 +226,26 @@ pub async fn rename(
     Path(id): Path<Uuid>,
     Json(f): Json<Rename>,
 ) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
-        Ok(v) => v.user.id,
+    let access = match actor(&s, &h, None).await {
+        Ok(v) => v,
         Err(e) => return *e,
     };
-    util::management_response(svc::rename(&s.db, user, id, &f.name).await)
+    mutation_response(
+        svc::rename(
+            &s.db,
+            svc::Actor::Delegated(&access, &s.config.sso),
+            id,
+            &f.name,
+        )
+        .await,
+    )
 }
 pub async fn leave(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid>) -> Response {
-    let user = match actor(&s, &h, Some(id), false).await {
-        Ok(v) => v.user.id,
+    let access = match actor(&s, &h, None).await {
+        Ok(v) => v,
         Err(e) => return *e,
     };
-    util::management_response(svc::leave(&s.db, user, id).await)
+    mutation_response(svc::leave(&s.db, svc::Actor::Delegated(&access, &s.config.sso), id).await)
 }
 #[derive(Deserialize)]
 pub struct StatusChange {
@@ -240,9 +257,26 @@ pub async fn set_status(
     Path(id): Path<Uuid>,
     Json(f): Json<StatusChange>,
 ) -> Response {
-    let user = match actor(&s, &h, Some(id), f.status == "active").await {
-        Ok(v) => v.user.id,
+    let access = match actor(&s, &h, None).await {
+        Ok(v) => v,
         Err(e) => return *e,
     };
-    util::management_response(svc::set_status(&s.db, user, id, &f.status).await)
+    mutation_response(
+        svc::set_status(
+            &s.db,
+            svc::Actor::Delegated(&access, &s.config.sso),
+            id,
+            &f.status,
+        )
+        .await,
+    )
+}
+
+fn mutation_response(result: Result<(), crate::service::ManagementError>) -> Response {
+    match result {
+        Err(crate::service::ManagementError::Invalid("unauthorized")) => {
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+        result => util::management_response(result),
+    }
 }

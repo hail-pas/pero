@@ -22,7 +22,7 @@ async fn contact_mutations_revalidate_the_authenticated_session() {
     use user_center::service::contact::{ContactChannel, ContactError, ContactVerificationService};
 
     let f = Fixture::new().await;
-    let (_, _, _, raw) = f.login(f.user).await;
+    let (cookies, csrf, id, raw) = f.login(f.user).await;
     let session = f
         .state
         .session_service()
@@ -35,12 +35,90 @@ async fn contact_mutations_revalidate_the_authenticated_session() {
         .create_contact_request(
             &session,
             ContactChannel::Email,
-            "verified-new@example.test".into(),
+            Some("verified-new@example.test".into()),
             None,
         )
         .await
         .ok()
         .unwrap();
+    f.sql(
+        "UPDATE sso_sessions SET reauthenticated_at=NULL WHERE id=$1",
+        vec![id.into()],
+    )
+    .await;
+    let app = user_center::router::build(f.state.clone());
+    let verification_path = format!("/account/profile/verify-contact?nonce={nonce}");
+    let form = [
+        ("csrf_token", csrf.as_str()),
+        ("nonce", &nonce),
+        ("code", &code),
+    ];
+    let verification_requests = [
+        (verification_path.as_str(), None),
+        ("/account/profile/verify-contact", Some(form.as_slice())),
+    ];
+    for challenge in ["/account/reauth", "/sso/mfa"] {
+        if challenge == "/sso/mfa" {
+            f.sql("INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt('GEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')),true)",vec![f.user.into()]).await;
+            f.sql(
+                "UPDATE sso_sessions SET mfa_required=true WHERE id=$1",
+                vec![id.into()],
+            )
+            .await;
+        }
+        for (path, form) in verification_requests {
+            let (_, response, _) = call(&app, &cookies, path, form).await;
+            let redirect = url::Url::parse(&format!(
+                "http://pero.local{}",
+                response["redirect"].as_str().unwrap()
+            ))
+            .unwrap();
+            assert_eq!(redirect.path(), challenge);
+            assert!(
+                redirect
+                    .query_pairs()
+                    .any(|(key, value)| key == "redirect" && value == verification_path)
+            );
+        }
+    }
+    let attempts = pero_cache_redis::rate_limit_key::rl_verify_attempt
+        .key(&f.user.to_string(), &nonce)
+        .unwrap();
+    assert_eq!(f.state.cache.get::<u64>(attempts).await.unwrap(), None);
+    f.sql(
+        "UPDATE sso_sessions SET mfa_required=false WHERE id=$1",
+        vec![id.into()],
+    )
+    .await;
+    f.sql("DELETE FROM user_mfa WHERE user_id=$1", vec![f.user.into()])
+        .await;
+    assert!(matches!(
+        contacts
+            .create_contact_request(
+                &session,
+                ContactChannel::Phone,
+                Some("+15557654321".into()),
+                None
+            )
+            .await,
+        Err(ContactError::ReauthenticationRequired)
+    ));
+    f.sql(
+        "UPDATE users SET phone='+15557654321' WHERE id=$1",
+        vec![f.user.into()],
+    )
+    .await;
+    let (phone_code, phone_nonce) = contacts
+        .create_contact_request(&session, ContactChannel::Phone, None, None)
+        .await
+        .ok()
+        .unwrap();
+    assert!(
+        contacts
+            .verify_contact(&session, &phone_nonce, &phone_code)
+            .await
+            .is_ok()
+    );
     // Model a request that passed HTTP authentication before another request revoked it.
     f.state
         .session_service()
@@ -60,7 +138,7 @@ async fn contact_mutations_revalidate_the_authenticated_session() {
             .create_contact_request(
                 &session,
                 ContactChannel::Phone,
-                "+15557654321".into(),
+                Some("+15557654321".into()),
                 Some("https://issuer.example.test"),
             )
             .await,
@@ -75,7 +153,7 @@ async fn contact_mutations_revalidate_the_authenticated_session() {
         row.try_get::<String>("", "email").unwrap(),
         "member@example.test"
     );
-    assert_eq!(row.try_get::<i64>("", "requests").unwrap(), 1);
+    assert_eq!(row.try_get::<i64>("", "requests").unwrap(), 2);
     assert_eq!(row.try_get::<i64>("", "queued").unwrap(), 0);
     let (_, _, _, raw) = f.login(f.user).await;
     let fresh = f
@@ -282,15 +360,55 @@ async fn organization_invitation_creates_account_and_membership_once() {
         vec![organization.into(), f.user.into()],
     )
     .await;
+    let (_, _, session_id, raw) = f.login(f.user).await;
+    let session = f
+        .state
+        .session_service()
+        .validate(&raw)
+        .await
+        .unwrap()
+        .unwrap();
+    let account = tenant::Actor::Account(&session, &f.state.config.sso);
+    f.sql(
+        "UPDATE sso_sessions SET reauthenticated_at=NULL WHERE id=$1",
+        vec![session_id.into()],
+    )
+    .await;
+    assert!(matches!(
+        tenant::rename(&f.state.db, account, organization, "Denied").await,
+        Err(user_center::service::ManagementError::Invalid(
+            "reauth_required"
+        ))
+    ));
+    f.state
+        .session_service()
+        .revoke_login_state(session_id, "user_revoked")
+        .await
+        .unwrap();
+    assert!(matches!(
+        tenant::rename(&f.state.db, account, organization, "Denied").await,
+        Err(user_center::service::ManagementError::Invalid(
+            "unauthorized"
+        ))
+    ));
+    assert_eq!(
+        tenant::get(&f.state.db, f.user, organization)
+            .await
+            .unwrap()
+            .name,
+        "Invite Org"
+    );
     f.sql(
         "UPDATE oauth_clients SET login_uri='https://client.example.test/login' WHERE id=$1",
         vec![f.client.into()],
     )
     .await;
     let email = format!("invite-{}@example.test", organization.simple());
+    let session = database::account_session(&f.state, f.user).await;
+    let account = tenant::Actor::Account(&session, &f.state.config.sso);
     tenant::invite_from_client(
         &f.state,
-        f.user,
+        account,
         organization,
         &email,
         "member",
@@ -359,10 +477,10 @@ async fn organization_invitation_creates_account_and_membership_once() {
         .await
         .is_err()
     );
-    tenant::invite(&f.state, f.user, organization, &email, "member")
+    tenant::invite(&f.state, account, organization, &email, "member")
         .await
         .unwrap();
-    tenant::update_member(&f.state.db, f.user, organization, result.user_id, "remove")
+    tenant::update_member(&f.state.db, account, organization, result.user_id, "remove")
         .await
         .unwrap();
     let reissued = f.state.db.query_one_raw(Statement::from_sql_and_values(
@@ -379,7 +497,7 @@ async fn organization_invitation_creates_account_and_membership_once() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn delegated_member_roster_retains_rows_beyond_the_first_page() {
-    use user_center::service::tenant::{MemberFilter, members};
+    use user_center::service::{ManagementError, tenant, tenant_context, token_status};
 
     let f = Fixture::new().await;
     let organization = Uuid::now_v7();
@@ -423,7 +541,9 @@ async fn delegated_member_roster_retains_rows_beyond_the_first_page() {
             "tenant.manage",
         )
         .await;
-    let response = user_center::router::build(f.state.clone())
+    let app = user_center::router::build(f.state.clone());
+    let response = app
+        .clone()
         .oneshot(
             Request::get(format!("/api/tenants/{organization}/members"))
                 .header("authorization", format!("Bearer {token}"))
@@ -441,11 +561,75 @@ async fn delegated_member_roster_retains_rows_beyond_the_first_page() {
     assert_eq!(rows.len(), 21);
     assert_eq!(rows[0]["user_id"], f.user.to_string());
 
-    let page = members(&f.state.db, f.user, organization, &MemberFilter::default())
+    let page = tenant::members(&f.state.db, f.user, organization, &Default::default())
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 20);
     assert_eq!(page.total_pages, 2);
+    let updated = app
+        .oneshot(
+            Request::post(format!("/api/tenants/{organization}/rename"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"Renamed Org"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+
+    // Simulate a request that passed HTTP authentication before its credential was revoked.
+    let access = token_status::active_access(&f.state, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    f.state
+        .session_service()
+        .revoke_login_state(sid, "user_revoked")
+        .await
+        .unwrap();
+    let actor = tenant::Actor::Delegated(&access, &f.state.config.sso);
+    assert!(matches!(
+        tenant::rename(&f.state.db, actor, organization, "Denied").await,
+        Err(ManagementError::Invalid("unauthorized"))
+    ));
+
+    let session = database::account_session(&f.state, f.user).await;
+    let personal = tenant_context::choices(&f.state.db, f.user, f.app)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|workspace| workspace.kind == "personal")
+        .unwrap();
+    let personal_token = f
+        .token_for_workspace(
+            session.id,
+            &f.client.to_string(),
+            Some(personal.id),
+            "tenant.manage",
+        )
+        .await;
+    let personal_access = token_status::active_access(&f.state, &personal_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let personal_actor = tenant::Actor::Delegated(&personal_access, &f.state.config.sso);
+    assert!(matches!(
+        tenant::rename(&f.state.db, personal_actor, organization, "Denied").await,
+        Err(ManagementError::Invalid("forbidden"))
+    ));
+    let owner = tenant::Actor::Account(&session, &f.state.config.sso);
+    tenant::set_status(&f.state.db, owner, organization, "disabled")
+        .await
+        .unwrap();
+    tenant::set_status(&f.state.db, personal_actor, organization, "active")
+        .await
+        .unwrap();
+    let space = tenant::get(&f.state.db, f.user, organization)
+        .await
+        .unwrap();
+    assert_eq!(space.status, "active");
+    assert_eq!(space.name, "Renamed Org");
     f.cleanup().await;
 }
 
@@ -1247,7 +1431,7 @@ async fn expired_application_registration_returns_to_initiating_client() {
     )
     .await;
     let target = resume["redirect"].as_str().unwrap();
-    assert!(target.starts_with("/oauth2/authorize/resume?enrollment="));
+    assert!(target.starts_with("/oauth2/authorize/resume?continuation="));
 
     let (_, _, second_headers) = call(&router, "", &uri, None).await;
     let nonce_from = |headers: &axum::http::HeaderMap| {
@@ -1277,6 +1461,84 @@ async fn expired_application_registration_returns_to_initiating_client() {
     let (_, stale, _) = call(&router, &second_nonce, registration_url, None).await;
     assert_eq!(stale["data"]["error"], "enrollment_flow_changed");
 
+    f.sql(
+        "INSERT INTO identity_providers(code,name,kind,authorization_endpoint,token_endpoint,userinfo_endpoint,client_id,issuer,jwks_uri,scopes,settings)
+         VALUES ('registration-oauth2','OAuth2','oauth2','https://idp.example.test/authorize','https://idp.example.test/token','https://idp.example.test/userinfo','pero',NULL,NULL,ARRAY[]::text[],'{\"allow_registration\":true}'),
+                ('registration-oidc','OIDC','oidc','https://idp.example.test/authorize','https://idp.example.test/token','https://idp.example.test/userinfo','pero','https://idp.example.test','https://idp.example.test/jwks',ARRAY['openid'],'{\"allow_registration\":true}')",
+        vec![],
+    )
+    .await;
+    let provider_keys = |view: &Value| {
+        view["data"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|provider| provider["key"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (_, redirect, headers) = call(
+        &router,
+        "",
+        &uri.replace("prompt=create", "prompt=login&max_age=60"),
+        None,
+    )
+    .await;
+    let fresh_nonce = nonce_from(&headers);
+    let (_, login, _) = call(
+        &router,
+        &fresh_nonce,
+        redirect["redirect"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    let (_, entry, headers) = call(
+        &router,
+        &fresh_nonce,
+        login["data"]["registration_url"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    let registration_context = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| !value.contains("Max-Age=0"))
+        .filter_map(|value| value.split(';').next())
+        .find(|value| value.starts_with("pero_enrollment_request="))
+        .unwrap();
+    let fresh_browser = format!("{fresh_nonce}; {registration_context}");
+    let (_, enrollment, _) = call(
+        &router,
+        &fresh_browser,
+        entry["redirect"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(provider_keys(&enrollment), ["registration-oidc"]);
+    let flow = enrollment["data"]["flow"].as_str().unwrap();
+    let (_, existing, _) = call(
+        &router,
+        &fresh_browser,
+        &format!("/sso/register/login?redirect=%2Fsso%2Fregister&flow={flow}"),
+        None,
+    )
+    .await;
+    assert_eq!(provider_keys(&existing), ["registration-oidc"]);
+    let (_, social, _) = call(
+        &router,
+        &fresh_browser,
+        &format!("/sso/social/registration-oidc/login?redirect=%2Fsso%2Fregister&flow={flow}"),
+        None,
+    )
+    .await;
+    let upstream = url::Url::parse(social["redirect"].as_str().unwrap())
+        .unwrap_or_else(|_| panic!("Expected the OIDC authorization URL, got {social}"));
+    assert!(
+        upstream
+            .query_pairs()
+            .any(|(key, value)| key == "max_age" && value == "0")
+    );
+
     let second = with_session(&second_headers);
     let (_, fallback, _) = call(&router, &second, target, None).await;
     assert_eq!(fallback["redirect"], "https://client.example.test/login");
@@ -1303,6 +1565,11 @@ async fn expired_application_registration_returns_to_initiating_client() {
     );
     let (_, page, _) = call(&router, &second, "/sso/register", None).await;
     assert_eq!(page["data"]["app"], f.app.to_string());
+    assert!(
+        provider_keys(&page)
+            .iter()
+            .any(|key| key == "registration-oauth2")
+    );
     for path in [
         "/sso/register?token=invalid",
         "/sso/register?invitation=invalid",
@@ -1773,10 +2040,11 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
         "/sso/mfa?redirect=%2Faccount%2Fapplications"
     );
     let (_, challenge, headers) = call(&router, &cookies, oauth, Some(&join)).await;
-    let resume = "/oauth2/authorize/resume";
-    assert_eq!(
-        challenge["redirect"],
-        "/sso/mfa?redirect=%2Foauth2%2Fauthorize%2Fresume"
+    assert!(
+        challenge["redirect"]
+            .as_str()
+            .unwrap()
+            .starts_with("/sso/mfa?")
     );
     let nonce = headers["set-cookie"]
         .to_str()
@@ -1788,6 +2056,15 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
         .unwrap()
         .generate_current()
         .to_string();
+    let (_, challenge, _) = call(
+        &router,
+        &cookies,
+        challenge["redirect"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    let resume = challenge["data"]["redirect"].as_str().unwrap();
+    assert!(resume.starts_with("/oauth2/authorize/resume?continuation="));
     let (_, verified, headers) = call(
         &router,
         &cookies,
@@ -1797,6 +2074,12 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
             ("action", "verify"),
             ("code", &otp),
             ("redirect", resume),
+            (
+                "mfa_challenge",
+                challenge["data"]["mfa_verification"]["token"]
+                    .as_str()
+                    .unwrap(),
+            ),
         ]),
     )
     .await;
@@ -2263,7 +2546,35 @@ async fn rotation_and_revocation_are_visible_to_online_clients() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn account_selection_preserves_authorization_and_switches_the_session() {
+    use sea_orm::{ColumnTrait, QueryFilter};
+
     let f = Fixture::new().await;
+    let local = user_center::db::entity::identity_providers::Entity::find()
+        .filter(user_center::db::entity::identity_providers::Column::Code.eq("local"))
+        .one(&f.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let password = "AccountSelection123!";
+    for user in [f.user, f.admin] {
+        user_center::service::password::PasswordIdentityService::create(
+            &f.state.db,
+            user,
+            local.id,
+            user.to_string(),
+            password,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    }
+    f.sql(
+        "INSERT INTO identity_providers(code,name,kind,authorization_endpoint,token_endpoint,userinfo_endpoint,client_id,issuer,jwks_uri,scopes)
+         VALUES ('switch-oauth2','OAuth2','oauth2','https://idp.example.test/authorize','https://idp.example.test/token','https://idp.example.test/userinfo','pero',NULL,NULL,ARRAY[]::text[]),
+                ('switch-oidc','OIDC','oidc','https://idp.example.test/authorize','https://idp.example.test/token','https://idp.example.test/userinfo','pero','https://idp.example.test','https://idp.example.test/jwks',ARRAY['openid'])",
+        vec![],
+    )
+    .await;
     user_center::service::access::grant_app(
         &f.state.db,
         &database::management_actor(&f.state.db).await,
@@ -2284,6 +2595,145 @@ async fn account_selection_preserves_authorization_and_switches_the_session() {
         "/oauth2/authorize?client_id={}&redirect_uri=https%3A%2F%2Fclient.example.test%2Fcallback&response_type=code&scope=openid&prompt=select_account&state=preserved&code_challenge={}&code_challenge_method=S256",
         f.client, pkce.code_challenge
     );
+    let (_, redirect, _) = call(
+        &router,
+        &cookies,
+        &uri.replace("prompt=select_account", "prompt=select_account%20login"),
+        None,
+    )
+    .await;
+    let (_, selection, _) = call(
+        &router,
+        &cookies,
+        redirect["redirect"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    let (_, next, headers) = call(
+        &router,
+        &cookies,
+        "/sso/select-account",
+        Some(&[
+            ("csrf_token", &csrf),
+            ("token", selection["data"]["token"].as_str().unwrap()),
+            ("action", "current"),
+        ]),
+    )
+    .await;
+    let login_url = next["redirect"].as_str().unwrap();
+    assert!(login_url.starts_with("/sso/login?auth_request_id="));
+    let pending_cookie = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|header| header.to_str().ok()?.split(';').next())
+        .find(|cookie| cookie.starts_with("pero_sso_nonce="))
+        .unwrap();
+    let login_cookies = format!("{cookies}; {pending_cookie}");
+    let (_, login, _) = call(&router, &login_cookies, login_url, None).await;
+    assert_eq!(login["view"], "LoginView");
+    assert_eq!(login["data"]["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(login["data"]["providers"][0]["key"], "switch-oidc");
+    assert!(login["data"]["registration_url"].is_null());
+    let request_id = login["data"]["auth_request_id"].as_str().unwrap();
+
+    let (_, _, headers) = call(
+        &router,
+        &cookies,
+        &uri.replace("prompt=select_account", "prompt=login"),
+        None,
+    )
+    .await;
+    let newer_nonce = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|header| header.to_str().ok()?.split(';').next())
+        .find(|cookie| cookie.starts_with("pero_sso_nonce="))
+        .unwrap();
+    let newer_cookies = format!("{cookies}; {newer_nonce}");
+    let (_, stale, _) = call(&router, &newer_cookies, login_url, None).await;
+    assert_eq!(
+        stale["redirect"],
+        "/sso/error?code=authorization_flow_changed"
+    );
+    let (_, stale, _) = call(
+        &router,
+        &newer_cookies,
+        "/sso/login",
+        Some(&[
+            ("csrf_token", &csrf),
+            ("auth_request_id", request_id),
+            ("identifier_type", "username"),
+            ("identifier", "workflow_user"),
+            ("password", password),
+        ]),
+    )
+    .await;
+    assert_eq!(stale["error"], "authorization_flow_changed");
+    let (_, stale, _) = call(
+        &router,
+        &newer_cookies,
+        &format!("/sso/social/switch-oidc/login?auth_request_id={request_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        stale["redirect"],
+        "/sso/error?code=authorization_flow_changed"
+    );
+
+    let (admin_cookies, admin_csrf, _, _) = f.login(f.admin).await;
+    let (_, login, _) = call(
+        &router,
+        &format!("{admin_cookies}; {pending_cookie}"),
+        "/sso/login",
+        None,
+    )
+    .await;
+    assert_eq!(login["view"], "LoginView");
+    let (_, rejected, _) = call(
+        &router,
+        &format!("{admin_cookies}; {pending_cookie}"),
+        "/sso/login",
+        Some(&[
+            ("csrf_token", &admin_csrf),
+            ("auth_request_id", request_id),
+            ("identifier_type", "username"),
+            ("identifier", "workflow_admin"),
+            ("password", password),
+        ]),
+    )
+    .await;
+    assert_eq!(rejected["data"]["error"], "invalid_credentials");
+
+    let (_, next, headers) = call(
+        &router,
+        &login_cookies,
+        "/sso/login",
+        Some(&[
+            ("csrf_token", &csrf),
+            ("auth_request_id", request_id),
+            ("identifier_type", "username"),
+            ("identifier", "workflow_user"),
+            ("password", password),
+        ]),
+    )
+    .await;
+    let session_cookie = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|header| header.to_str().ok()?.split(';').next())
+        .find(|cookie| cookie.starts_with("pero_sso="))
+        .unwrap();
+    let (_, callback, _) = call(
+        &router,
+        &format!("{session_cookie}; {pending_cookie}"),
+        next["redirect"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    let target = callback["redirect"].as_str().unwrap();
+    assert!(target.contains("code=") && target.contains("state=preserved"));
+
     let (other_cookies, other_csrf, _, other_raw) = f.login(f.user).await;
     for action in ["current", "other"] {
         let (_, redirect, _) = call(&router, &cookies, &uri, None).await;
@@ -2351,7 +2801,7 @@ async fn account_selection_preserves_authorization_and_switches_the_session() {
             )
             .await;
         }
-        let (_, next, _) = call(
+        let (_, next, headers) = call(
             &router,
             &cookies,
             "/sso/select-account",
@@ -2362,7 +2812,55 @@ async fn account_selection_preserves_authorization_and_switches_the_session() {
             let target = next["redirect"].as_str().unwrap();
             assert!(target.contains("code=") && target.contains("state=preserved"));
         } else {
-            assert_eq!(next["redirect"], "/sso/login");
+            let login_url = next["redirect"].as_str().unwrap();
+            assert!(login_url.starts_with("/sso/login?auth_request_id="));
+            let pending_cookie = headers
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|header| header.to_str().ok()?.split(';').next())
+                .find(|cookie| cookie.starts_with("pero_sso_nonce="))
+                .unwrap();
+            let (_, login, _) = call(&router, pending_cookie, login_url, None).await;
+            assert!(
+                login["data"]["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|provider| provider["key"] == "switch-oauth2")
+            );
+            let (_, login, _) = call(
+                &router,
+                &format!("{other_cookies}; {pending_cookie}"),
+                "/sso/login",
+                None,
+            )
+            .await;
+            assert_eq!(login["view"], "LoginView");
+            for (provider, expected_prompt) in [
+                ("switch-oauth2", None),
+                ("switch-oidc", Some("select_account")),
+            ] {
+                let (_, start, _) = call(
+                    &router,
+                    pending_cookie,
+                    &format!(
+                        "/sso/social/{provider}/login?auth_request_id={}",
+                        login["data"]["auth_request_id"].as_str().unwrap()
+                    ),
+                    None,
+                )
+                .await;
+                let upstream = url::Url::parse(start["redirect"].as_str().unwrap()).unwrap();
+                assert_eq!(upstream.host_str(), Some("idp.example.test"));
+                assert_eq!(
+                    upstream
+                        .query_pairs()
+                        .find(|(key, _)| key == "prompt")
+                        .map(|(_, value)| value.into_owned())
+                        .as_deref(),
+                    expected_prompt
+                );
+            }
             assert!(
                 f.state
                     .session_service()
@@ -2588,35 +3086,36 @@ async fn assisted_recovery_and_admin_session_interventions() {
         .unwrap()
         .unwrap();
     f.sql("UPDATE user_mfa SET assisted_recovery_expires_at=now()-interval '1 second' WHERE user_id=$1",vec![f.user.into()]).await;
+    use user_center::service::mfa::{Action, change};
     assert!(
-        user_center::service::mfa::change(&f.state, &session, "recover", code, "")
+        change(&f.state, &session, Action::Recover, code, "")
             .await
             .is_err()
     );
     f.sql("UPDATE user_mfa SET assisted_recovery_expires_at=now()+interval '15 minutes' WHERE user_id=$1",vec![f.user.into()]).await;
-    let change = user_center::service::mfa::change(&f.state, &session, "recover", code, "")
+    let recovered = change(&f.state, &session, Action::Recover, code, "")
         .await
         .unwrap();
     assert!(
         f.state
             .session_service()
-            .validate(change.token.as_ref().unwrap())
+            .validate(recovered.token.as_ref().unwrap())
             .await
             .unwrap()
             .is_none()
     );
-    let current = user_center::db::entity::sso_sessions::Entity::find_by_id(change.session_id)
+    let current = user_center::db::entity::sso_sessions::Entity::find_by_id(recovered.session_id)
         .one(&f.state.db)
         .await
         .unwrap()
         .unwrap();
     assert!(current.recovery_pending);
     assert!(
-        user_center::service::mfa::change(&f.state, &current, "recover", code, "")
+        change(&f.state, &current, Action::Recover, code, "")
             .await
             .is_err()
     );
-    user_center::service::mfa::change(&f.state, &current, "setup", "", "")
+    change(&f.state, &current, Action::Setup, "", "")
         .await
         .unwrap();
     let draft = security::factor(&f.state.db, f.user)
@@ -2627,7 +3126,7 @@ async fn assisted_recovery_and_admin_session_interventions() {
         .unwrap()
         .generate_current()
         .to_string();
-    let enabled = user_center::service::mfa::change(&f.state, &current, "enable", &otp, "")
+    let enabled = change(&f.state, &current, Action::Enable, &otp, "")
         .await
         .unwrap();
     assert_eq!(enabled.codes.unwrap().len(), 8);
@@ -3808,7 +4307,10 @@ async fn account_sync_lookup_and_search_respect_projection_visibility() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn native_introspection_shares_live_roles_only_with_the_same_app_backend() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
+    std::sync::Arc::make_mut(&mut f.state.config)
+        .sso
+        .mfa_max_age_seconds = 420;
     let native = Uuid::now_v7();
     let sibling = Uuid::now_v7();
     let foreign_app = Uuid::now_v7();
@@ -3885,6 +4387,8 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
     assert_eq!(result["sub"], f.user.to_string());
     assert_eq!(result["is_superadmin"], false);
     assert_eq!(result["mfa_verified"], false);
+    assert_eq!(result.get("mfa_verified_at"), Some(&Value::Null));
+    assert_eq!(result.get("mfa_valid_for_seconds"), Some(&Value::Null));
     assert_eq!(headers["cache-control"], "no-store");
     assert_eq!(inspect(&f.token(sid).await).await.1["active"], true);
 
@@ -3910,9 +4414,11 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
         "/oauth2/authorize?client_id={mfa_client}&redirect_uri=https%3A%2F%2Fclient.example.test%2Fcallback&response_type=code&scope=openid"
     );
     let (_, challenge, headers) = call(&router, &cookies, &authorize, None).await;
-    assert_eq!(
-        challenge["redirect"],
-        "/sso/mfa?redirect=%2Foauth2%2Fauthorize%2Fresume"
+    assert!(
+        challenge["redirect"]
+            .as_str()
+            .unwrap()
+            .starts_with("/sso/mfa?")
     );
     let nonce_name = f.state.cookie_factory().nonce_cookie_name();
     let nonce = headers
@@ -3927,6 +4433,15 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
         .unwrap()
         .generate_current()
         .to_string();
+    let (_, challenge, _) = call(
+        &router,
+        &cookies,
+        challenge["redirect"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    let resume = challenge["data"]["redirect"].as_str().unwrap();
+    assert!(resume.starts_with("/oauth2/authorize/resume?continuation="));
     let (_, verified, headers) = call(
         &router,
         &cookies,
@@ -3935,12 +4450,17 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
             ("csrf_token", &csrf),
             ("action", "verify"),
             ("code", &otp),
-            ("redirect", "/oauth2/authorize/resume"),
+            ("redirect", resume),
+            (
+                "mfa_challenge",
+                challenge["data"]["mfa_verification"]["token"]
+                    .as_str()
+                    .unwrap(),
+            ),
         ]),
     )
     .await;
-    let resume = verified["redirect"].as_str().unwrap();
-    assert_eq!(resume, "/oauth2/authorize/resume");
+    assert_eq!(verified["redirect"], resume);
     assert_eq!(inspect(&token).await.1, json!({"active":false}));
     let session_cookie = Cookie::parse(headers["set-cookie"].to_str().unwrap()).unwrap();
     let resumed_cookies = format!(
@@ -3970,23 +4490,56 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
     .await;
     assert_eq!(status, StatusCode::OK, "{tokens}");
     let new_token = tokens["access_token"].as_str().unwrap();
+    let verified_session = f
+        .state
+        .session_service()
+        .validate(session_cookie.value())
+        .await
+        .unwrap()
+        .unwrap();
+    let mfa_verified_at =
+        user_center::db::entity::sso_sessions::Entity::find_by_id(verified_session.id)
+            .one(&f.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .mfa_verified_at
+            .unwrap()
+            .unix_timestamp();
+    let mfa_window = f.state.config.sso.mfa_max_age_seconds;
     let after_mfa = inspect_for(&mfa_client, new_token).await.1;
     assert_eq!(after_mfa["active"], true);
     assert_eq!(after_mfa["is_superadmin"], true);
     assert_eq!(after_mfa["mfa_verified"], true);
+    assert_eq!(after_mfa["mfa_verified_at"], mfa_verified_at);
+    assert_eq!(after_mfa["mfa_valid_for_seconds"], mfa_window);
     let other_session = inspect(&other_token).await.1;
     assert_eq!(other_session["active"], true);
     assert_eq!(other_session["is_superadmin"], true);
     assert_eq!(other_session["mfa_verified"], false);
+    assert_eq!(other_session.get("mfa_verified_at"), Some(&Value::Null));
 
+    let stale_mfa_at =
+        time::OffsetDateTime::from_unix_timestamp(mfa_verified_at - mfa_window - 1).unwrap();
+    f.sql(
+        "UPDATE sso_sessions SET mfa_verified_at=$2 WHERE id=$1",
+        vec![verified_session.id.into(), stale_mfa_at.into()],
+    )
+    .await;
     f.sql(
         "UPDATE admin_roles SET role='admin' WHERE user_id=$1",
         vec![f.user.into()],
     )
     .await;
     let after_demotion = inspect_for(&mfa_client, new_token).await.1;
+    assert_eq!(after_demotion["active"], true);
     assert_eq!(after_demotion["is_superadmin"], false);
     assert_eq!(after_demotion["mfa_verified"], true);
+    assert_eq!(
+        after_demotion["mfa_verified_at"],
+        stale_mfa_at.unix_timestamp()
+    );
+    assert_eq!(after_demotion["mfa_valid_for_seconds"], mfa_window);
     f.sql(
         "DELETE FROM admin_roles WHERE user_id=$1",
         vec![f.user.into()],
@@ -3997,13 +4550,6 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
         false
     );
 
-    let verified_session = f
-        .state
-        .session_service()
-        .validate(session_cookie.value())
-        .await
-        .unwrap()
-        .unwrap();
     for client in [foreign_native, sibling] {
         assert_eq!(
             inspect(&f.token_for(verified_session.id, &client.to_string()).await)

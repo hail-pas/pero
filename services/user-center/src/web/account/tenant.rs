@@ -44,6 +44,9 @@ pub struct OnlyCsrf {
 fn checked(jar: &CookieJar, csrf: &str, s: &AppState) -> Option<Response> {
     util::verify_csrf_or_json_error(jar, csrf, s)
 }
+fn actor<'a>(state: &'a AppState, account: &'a AccountContext) -> svc::Actor<'a> {
+    svc::Actor::Account(&account.session, &state.config.sso)
+}
 pub async fn list(State(s): State<AppState>, jar: CookieJar, a: AccountContext) -> Response {
     let rows = match svc::list(&s.db, a.user.id).await {
         Ok(v) => v,
@@ -73,7 +76,7 @@ pub async fn create(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    match svc::create(&s.db, a.user.id, &f.name, &f.slug).await {
+    match svc::create(&s.db, actor(&s, &a), &f.name, &f.slug).await {
         Ok(id) => axum::Json(serde_json::json!({"redirect":format!("/account/tenants/{id}")}))
             .into_response(),
         Err(error) => util::management_response(Err(error)),
@@ -152,7 +155,7 @@ pub async fn rename(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    util::management_response(svc::rename(&s.db, a.user.id, id, &f.name).await)
+    util::management_response(svc::rename(&s.db, actor(&s, &a), id, &f.name).await)
 }
 pub async fn member(
     State(s): State<AppState>,
@@ -164,7 +167,7 @@ pub async fn member(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    util::management_response(svc::update_member(&s.db, a.user.id, id, user, &f.action).await)
+    util::management_response(svc::update_member(&s.db, actor(&s, &a), id, user, &f.action).await)
 }
 pub async fn leave(
     State(s): State<AppState>,
@@ -176,7 +179,7 @@ pub async fn leave(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    match svc::leave(&s.db, a.user.id, id).await {
+    match svc::leave(&s.db, actor(&s, &a), id).await {
         Ok(()) => axum::Json(serde_json::json!({"redirect": "/account/tenants"})).into_response(),
         Err(error) => util::management_response(Err(error)),
     }
@@ -191,7 +194,7 @@ pub async fn invite(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    util::management_response(svc::invite(&s, a.user.id, id, &f.email, &f.role).await)
+    util::management_response(svc::invite(&s, actor(&s, &a), id, &f.email, &f.role).await)
 }
 pub async fn revoke_invite(
     State(s): State<AppState>,
@@ -203,7 +206,7 @@ pub async fn revoke_invite(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    util::management_response(svc::revoke_invite(&s.db, a.user.id, id, invitation).await)
+    util::management_response(svc::revoke_invite(&s.db, actor(&s, &a), id, invitation).await)
 }
 #[derive(Deserialize)]
 pub struct StatusChange {
@@ -220,7 +223,7 @@ pub async fn set_status(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    util::management_response(svc::set_status(&s.db, a.user.id, id, &f.status).await)
+    util::management_response(svc::set_status(&s.db, actor(&s, &a), id, &f.status).await)
 }
 
 pub async fn members(
@@ -256,22 +259,7 @@ pub async fn delete(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    match crate::service::security::recent(
-        &s.db,
-        a.session.id,
-        s.config.sso.session_idle_ttl_seconds,
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            return util::management_response(Err(crate::service::ManagementError::Invalid(
-                "reauth_required",
-            )));
-        }
-        Err(error) => return util::dependency_error(error),
-    }
-    match svc::delete(&s.db, a.user.id, id, &f.confirmation).await {
+    match svc::delete(&s, &a.session, id, &f.confirmation).await {
         Ok(()) => axum::Json(serde_json::json!({"redirect": "/account/tenants"})).into_response(),
         Err(error) => util::management_response(Err(error)),
     }
@@ -299,6 +287,6 @@ pub async fn application(
         return e;
     }
     util::management_response(
-        crate::service::tenant_application::change(&s.db, a.user.id, id, app, &f.action).await,
+        crate::service::tenant_application::change(&s.db, actor(&s, &a), id, app, &f.action).await,
     )
 }

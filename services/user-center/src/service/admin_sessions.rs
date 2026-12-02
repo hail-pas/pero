@@ -20,7 +20,6 @@ pub async fn change(
         return Err(ManagementError::Invalid("recovery_reason_required"));
     }
     let txn = state.db.begin().await?;
-    super::admin::lock_policy(&txn).await?;
     super::admin::require_recent_super_admin(&txn, actor, &state.config.sso).await?;
     let user = super::password::PasswordIdentityService::lock_user(&txn, target).await?;
     match action {

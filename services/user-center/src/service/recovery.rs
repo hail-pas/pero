@@ -173,7 +173,6 @@ pub async fn issue_assisted_recovery(
         return Err(super::ManagementError::Invalid("recovery_reason_required"));
     }
     let txn = state.db.begin().await?;
-    super::admin::lock_policy(&txn).await?;
     super::admin::require_recent_super_admin(&txn, actor, &state.config.sso).await?;
     if actor.user_id == target {
         return Err(super::ManagementError::Invalid("cannot_modify_self"));

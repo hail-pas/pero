@@ -76,6 +76,12 @@ impl UserInfo {
 pub fn management_response(result: Result<(), crate::service::ManagementError>) -> Response {
     match result {
         Ok(()) => json_ok(),
+        Err(crate::service::ManagementError::Invalid("reauth_required")) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Extension(super::security_gate::ReauthenticationRequired),
+            json_error("reauth_required"),
+        )
+            .into_response(),
         Err(crate::service::ManagementError::Invalid(code)) => {
             let status = match code {
                 "registration_closed"

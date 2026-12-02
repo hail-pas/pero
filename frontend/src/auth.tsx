@@ -240,10 +240,18 @@ export function Auth({
     );
   } else if (login || forgot || reset) {
     const loginRedirect = "redirect" in data ? data.redirect : "";
+    const authorizationRequestId =
+      view === "LoginView" ? data.auth_request_id : null;
     const registrationLogin = loginRedirect === "/sso/register";
     const registrationFlow = "flow" in data ? data.flow : null;
     const socialParams = new URLSearchParams();
     if (loginRedirect) socialParams.set("redirect", loginRedirect);
+    if (authorizationRequestId) {
+      socialParams.set("auth_request_id", authorizationRequestId);
+    }
+    if (view === "AccountLoginView" && data.mfa_recovery) {
+      socialParams.set("mfa_recovery", "1");
+    }
     if (registrationLogin && registrationFlow) {
       socialParams.set("existing", "true");
       socialParams.set("flow", registrationFlow);
@@ -252,9 +260,11 @@ export function Auth({
     const providers = login ? (data.providers ?? []) : [];
     const registrationRecovery = "registration" in data && data.registration;
     const registrationUrl =
-      "registration_url" in data
-        ? data.registration_url
-        : "/sso/register?entry=platform";
+      view === "AccountLoginView" && data.mfa_recovery
+        ? null
+        : "registration_url" in data
+          ? data.registration_url
+          : "/sso/register?entry=platform";
     let fields: Field[] = login
       ? [
           {
@@ -433,6 +443,7 @@ export function Auth({
                 identifier_type: identifierType,
                 redirect: loginRedirect,
                 flow: registrationFlow,
+                auth_request_id: authorizationRequestId,
               });
             }}
             label={
@@ -441,23 +452,26 @@ export function Auth({
           />
         )}
         <Stack direction="row" sx={{ justifyContent: "space-between", mt: 3 }}>
-          <Button
-            component={RouterLink}
-            to={
-              registrationRecovery || registrationLogin
-                ? "/sso/register"
+          {(registrationRecovery ||
+            registrationLogin ||
+            !login ||
+            registrationUrl) && (
+            <Button
+              component={RouterLink}
+              to={
+                registrationRecovery || registrationLogin
+                  ? "/sso/register"
+                  : (login && registrationUrl) || "/sso/login"
+              }
+              size="small"
+            >
+              {registrationRecovery || registrationLogin
+                ? t("返回本次注册流程")
                 : login
-                  ? registrationUrl
-                  : "/sso/login"
-            }
-            size="small"
-          >
-            {registrationRecovery || registrationLogin
-              ? t("返回本次注册流程")
-              : login
-                ? t("创建账户")
-                : t("返回登录")}
-          </Button>
+                  ? t("创建账户")
+                  : t("返回登录")}
+            </Button>
+          )}
           {login && (
             <Button
               component={RouterLink}
@@ -509,7 +523,14 @@ export function Auth({
         )}
       </>
     );
-  } else if (view === "ConsentView")
+  } else if (view === "ConsentView") {
+    const scopeLabels = new Map([
+      ["openid", t("确认你的身份")],
+      ["profile", t("读取基本资料")],
+      ["email", t("读取邮箱信息")],
+      ["phone", t("读取手机号")],
+      ["tenant.manage", t("代表你管理组织和成员")],
+    ]);
     content = (
       <>
         {data.session_takeover && (
@@ -520,23 +541,14 @@ export function Auth({
           </Typography>
         )}
         <Typography color="text.secondary" sx={{ mb: 3 }}>
-          <strong>{data.client_name}</strong>{" "}
-          {t("希望访问以下账户信息。你当前以")} {data.user_name} {t("登录。")}
+          <strong>{data.client_name}</strong> {t("请求以下权限。你当前以")}{" "}
+          {data.user_name} {t("登录。")}
         </Typography>
         <Stack spacing={1} sx={{ mb: 3 }}>
           {data.scopes?.map((scope) => (
             <Stack direction="row" spacing={1} key={scope}>
               <CheckCircleRounded color="primary" fontSize="small" />
-              <Typography>
-                {(
-                  {
-                    openid: t("确认你的身份"),
-                    profile: t("读取基本资料"),
-                    email: t("读取邮箱信息"),
-                    phone: t("读取手机号"),
-                  } as Record<string, string>
-                )[scope] || scope}
-              </Typography>
+              <Typography>{scopeLabels.get(scope) ?? scope}</Typography>
             </Stack>
           ))}
         </Stack>
@@ -575,30 +587,39 @@ export function Auth({
         />
       </>
     );
-  else if (view === "SocialLinkView")
+  } else if (view === "SocialLinkView")
     content = (
       <>
         <Alert severity="info" sx={{ mb: 3 }}>
           {data.provider_name} {t("登录信息与已有账户")}
           {data.account_email} {t("一致。")}
-          {data.has_password && t("输入该账户密码以关联。")}
+          {data.has_password &&
+            !data.can_confirm &&
+            t("输入该账户密码以关联。")}
         </Alert>
-        {data.has_password ? (
+        {data.can_confirm || data.has_password ? (
           <FieldsForm
             fullWidthSubmit
             serverError={data.error}
-            fields={[
-              {
-                name: "password",
-                label: t("已有账户密码"),
-                autoComplete: "current-password",
-                type: "password",
-                required: true,
-              },
-            ]}
+            fields={
+              data.can_confirm
+                ? []
+                : [
+                    {
+                      name: "password",
+                      label: t("已有账户密码"),
+                      autoComplete: "current-password",
+                      type: "password",
+                      required: true,
+                    },
+                  ]
+            }
             label={t("确认关联")}
-            submit={(values) =>
-              mutate("/sso/social/link", { ...values, nonce: data.nonce })
+            submit={({ password }) =>
+              mutate("/sso/social/link", {
+                nonce: data.nonce,
+                password: data.can_confirm ? undefined : password,
+              })
             }
           />
         ) : (

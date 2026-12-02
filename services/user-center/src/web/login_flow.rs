@@ -57,6 +57,7 @@ pub async fn authenticate_password_form(
     ip: Option<IpNetwork>,
     form: &LoginForm,
     user_agent: Option<String>,
+    expected_user: Option<uuid::Uuid>,
 ) -> Result<String, LoginFormError> {
     if !state.web_security().verify_csrf(jar, &form.csrf_token) {
         return Err(LoginFormError::InvalidCsrf);
@@ -79,6 +80,7 @@ pub async fn authenticate_password_form(
             &form.identifier_type,
             &form.identifier,
             &form.password,
+            expected_user,
         )
         .await
         .map_err(LoginFormError::from)
@@ -142,7 +144,7 @@ impl From<PasswordLoginError> for LoginFormError {
             PasswordLoginError::ServiceUnavailable => Self::ServiceUnavailable,
             PasswordLoginError::InvalidCredentials => Self::InvalidCredentials,
             PasswordLoginError::AccountLocked => Self::AccountLocked,
-            PasswordLoginError::InternalError(_) => Self::Internal,
+            PasswordLoginError::InternalError => Self::Internal,
         }
     }
 }
@@ -210,7 +212,7 @@ pub async fn finish_enrollment(
                     identity.id,
                     identity.provider_id,
                     ip,
-                    None,
+                    result.authenticated_at,
                     user_agent,
                 )
                 .await
@@ -263,7 +265,8 @@ pub async fn finish_enrollment(
             let session_token = jar
                 .get(state.cookie_factory().session_cookie_name())
                 .map(|cookie| cookie.value());
-            match enrollment_resume_target(state, pending, result.tenant_id, session_token) {
+            let binding = session_token.map(ContinuationSession::token);
+            match authorization_resume_target(state, pending, result.tenant_id, binding) {
                 Ok(uri) => {
                     return (
                         crate::web::sso::register::clear_flow(jar),
@@ -309,61 +312,103 @@ pub async fn finish_enrollment(
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct EnrollmentContinuation {
+pub(crate) struct AuthorizationContinuation {
     pub request_id: uuid::Uuid,
     pub client_id: uuid::Uuid,
     pub app_id: uuid::Uuid,
     tenant_id: Option<uuid::Uuid>,
     expires: i64,
-    session_token_hash: Option<String>,
+    session: Option<ContinuationSession>,
 }
 
-impl EnrollmentContinuation {
-    pub(crate) fn requires_session(&self) -> bool {
-        self.session_token_hash.is_some()
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum ContinuationSession {
+    TokenHash(String),
+    User(uuid::Uuid),
+}
+
+impl ContinuationSession {
+    pub(crate) fn token(token: &str) -> Self {
+        Self::TokenHash(pero_utils::crypto::sha256_hex(token))
+    }
+}
+
+impl AuthorizationContinuation {
+    pub(crate) fn matches_pending(&self, pending: &crate::cache::PendingReqValue) -> bool {
+        use crate::cache::PendingReqStep;
+        self.request_id == pending.auth_request_id
+            && match (&self.session, pending.step) {
+                (Some(ContinuationSession::User(expected)), PendingReqStep::Mfa { user_id }) => {
+                    *expected == user_id
+                }
+                (Some(ContinuationSession::TokenHash(_)), PendingReqStep::Login { .. })
+                | (
+                    None,
+                    PendingReqStep::Login {
+                        expected_user: None,
+                        ..
+                    },
+                ) => true,
+                _ => false,
+            }
     }
 
-    pub(crate) fn matches_session(&self, state: &AppState, jar: &CookieJar) -> bool {
-        self.session_token_hash.as_ref().is_none_or(|expected| {
-            jar.get(state.cookie_factory().session_cookie_name())
+    pub(crate) fn requires_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(crate) async fn matches_session(
+        &self,
+        state: &AppState,
+        jar: &CookieJar,
+    ) -> Result<bool, axum::http::StatusCode> {
+        Ok(match &self.session {
+            None => true,
+            Some(ContinuationSession::TokenHash(expected)) => jar
+                .get(state.cookie_factory().session_cookie_name())
                 .is_some_and(|cookie| {
                     let current = pero_utils::crypto::sha256_hex(cookie.value());
                     pero_utils::crypto::constant_time_eq(current.as_bytes(), expected.as_bytes())
-                })
+                }),
+            Some(ContinuationSession::User(expected)) => {
+                crate::web::session::extract_browser_session(state, jar)
+                    .await?
+                    .is_some_and(|session| session.user_id == *expected)
+            }
         })
     }
 }
 
-pub(crate) fn enrollment_resume_target(
+pub(crate) fn authorization_resume_target(
     state: &AppState,
     request: &crate::db::entity::authorization_requests::Model,
     tenant_id: Option<uuid::Uuid>,
-    session_token: Option<&str>,
+    session: Option<ContinuationSession>,
 ) -> Result<String, serde_json::Error> {
-    let value = sign_enrollment_continuation(state, request, tenant_id, session_token)?;
+    let value = sign_authorization_continuation(state, request, tenant_id, session)?;
     let mut uri = "/oauth2/authorize/resume".to_owned();
-    pero_utils::encode::append_query_param(&mut uri, "enrollment", &value);
+    pero_utils::encode::append_query_param(&mut uri, "continuation", &value);
     Ok(uri)
 }
 
-pub(crate) fn sign_enrollment_continuation(
+pub(crate) fn sign_authorization_continuation(
     state: &AppState,
     request: &crate::db::entity::authorization_requests::Model,
     tenant_id: Option<uuid::Uuid>,
-    session_token: Option<&str>,
+    session: Option<ContinuationSession>,
 ) -> Result<String, serde_json::Error> {
-    let target = EnrollmentContinuation {
+    let target = AuthorizationContinuation {
         request_id: request.id,
         client_id: request.client_id,
         app_id: request.app_id,
         tenant_id: tenant_id.or(request.tenant_id),
         expires: request.expires_at.unix_timestamp() + 600,
-        session_token_hash: session_token.map(pero_utils::crypto::sha256_hex),
+        session,
     };
-    pero_utils::crypto::encode_signed_json(&target, enrollment_key(state))
+    pero_utils::crypto::encode_signed_json(&target, continuation_key(state))
 }
 
-fn enrollment_key(state: &AppState) -> &[u8] {
+fn continuation_key(state: &AppState) -> &[u8] {
     state
         .config
         .sso
@@ -372,18 +417,18 @@ fn enrollment_key(state: &AppState) -> &[u8] {
         .as_bytes()
 }
 
-pub(crate) fn enrollment_continuation(
+pub(crate) fn authorization_continuation(
     state: &AppState,
     value: &str,
-) -> Option<EnrollmentContinuation> {
-    let target: EnrollmentContinuation =
-        pero_utils::crypto::decode_signed_json(value, enrollment_key(state)).ok()?;
+) -> Option<AuthorizationContinuation> {
+    let target: AuthorizationContinuation =
+        pero_utils::crypto::decode_signed_json(value, continuation_key(state)).ok()?;
     (target.expires > time::OffsetDateTime::now_utc().unix_timestamp()).then_some(target)
 }
 
-pub(crate) async fn enrollment_fallback(
+pub(crate) async fn authorization_fallback(
     state: &AppState,
-    target: &EnrollmentContinuation,
+    target: &AuthorizationContinuation,
     status: Option<&str>,
 ) -> String {
     use crate::db::entity::oauth_clients;
@@ -391,7 +436,7 @@ pub(crate) async fn enrollment_fallback(
     let client = oauth_clients::Entity::find_by_id(target.client_id)
         .one(&state.db)
         .await
-        .inspect_err(|error| tracing::warn!(%error, "Registration fallback unavailable"))
+        .inspect_err(|error| tracing::warn!(%error, "Authorization fallback unavailable"))
         .ok()
         .flatten()
         .filter(|c| c.app_id == target.app_id);

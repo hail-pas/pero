@@ -219,6 +219,7 @@ async fn formatted_identifiers_keep_their_database_identity() {
             "username",
             &formatted,
             "OriginalPass123!",
+            None,
         )
         .await;
     let token = result.unwrap_or_else(|_| panic!("password login failed"));
@@ -345,6 +346,7 @@ async fn formatted_identifiers_keep_their_database_identity() {
             "phone",
             &formatted_phone,
             "OriginalPass123!",
+            None,
         )
         .await;
     assert!(result.is_err());
@@ -650,7 +652,7 @@ async fn authorization_code_claims_and_scope() {
     let authenticated_at = time::OffsetDateTime::now_utc().unix_timestamp() - 30;
     sql(
         &db,
-        "UPDATE sso_sessions SET authenticated_at=to_timestamp($2) WHERE id=$1",
+        "UPDATE sso_sessions SET reauthenticated_at=to_timestamp($2) WHERE id=$1",
         vec![
             authenticated_session.into(),
             (authenticated_at as f64).into(),
@@ -870,7 +872,7 @@ async fn recovery_and_contact_expiry() {
         .create_contact_request(
             &contact_session,
             ContactChannel::Phone,
-            "+15557654321".into(),
+            Some("+15557654321".into()),
             Some("https://issuer.example.test"),
         )
         .await
@@ -897,7 +899,7 @@ async fn recovery_and_contact_expiry() {
     );
     assert!(
         contacts
-            .load_pending_request(&pending_nonce)
+            .load_pending_request(user, &pending_nonce)
             .await
             .ok()
             .unwrap()
@@ -973,7 +975,7 @@ async fn recovery_and_contact_expiry() {
         .create_contact_request(
             &contact_session,
             ContactChannel::Email,
-            "first@example.test".into(),
+            Some("first@example.test".into()),
             Some("https://issuer.example.test"),
         )
         .await
@@ -984,7 +986,7 @@ async fn recovery_and_contact_expiry() {
             .create_contact_request(
                 &contact_session,
                 ContactChannel::Email,
-                "FIRST@example.test".into(),
+                Some("FIRST@example.test".into()),
                 None,
             )
             .await,
@@ -995,7 +997,7 @@ async fn recovery_and_contact_expiry() {
         .create_contact_request(
             &contact_session,
             ContactChannel::Email,
-            "FIRST@example.test".into(),
+            Some("FIRST@example.test".into()),
             Some("https://issuer.example.test"),
         )
         .await
@@ -1278,7 +1280,7 @@ async fn notification_retries_and_leases() {
                 user_id: user,
                 identity_id: None,
                 created_at: time::OffsetDateTime::now_utc(),
-                authenticated_at: time::OffsetDateTime::now_utc(),
+                reauthenticated_at: Some(time::OffsetDateTime::now_utc()),
             },
             user: crate::db::entity::users::Entity::find_by_id(user)
                 .one(&db)
@@ -2241,7 +2243,7 @@ async fn concurrent_first_consents_both_issue_codes() {
         user_id: fixture.user,
         identity_id: None,
         created_at: now,
-        authenticated_at: now,
+        reauthenticated_at: Some(now),
     };
     let mut requests = Vec::new();
     for scope in ["openid", "profile"] {
@@ -2849,7 +2851,12 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
         avatar_url: None,
         profile_extra: serde_json::json!({}),
     };
-    sql(db,"UPDATE sso_sessions SET authenticated_at=now()-interval '6 minutes',reauthenticated_at=NULL WHERE id=$1",vec![account_session.id.into()]).await;
+    sql(
+        db,
+        "UPDATE sso_sessions SET reauthenticated_at=NULL WHERE id=$1",
+        vec![account_session.id.into()],
+    )
+    .await;
     assert!(matches!(
         state
             .social_service()
@@ -2859,7 +2866,7 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
     ));
     sql(
         db,
-        "UPDATE sso_sessions SET authenticated_at=now(),reauthenticated_at=now() WHERE id=$1",
+        "UPDATE sso_sessions SET reauthenticated_at=now() WHERE id=$1",
         vec![account_session.id.into()],
     )
     .await;
@@ -2882,13 +2889,13 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
         .await
         .unwrap();
     assert!(
-        !crate::service::security::recent(
-            db,
-            linked_session,
-            state.config.sso.session_idle_ttl_seconds
-        )
-        .await
-        .unwrap(),
+        sso_sessions::Entity::find_by_id(linked_session)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .reauthenticated_at
+            .is_none(),
         "A new OAuth callback without auth_time must not establish recent credential authentication"
     );
     let path = format!("/account/identities/{identity}/unlink");
@@ -2900,6 +2907,28 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
     )
     .await;
     assert_eq!(denied["error"], "last_login_identity");
+    let oidc = Uuid::now_v7();
+    sql(
+        db,
+        "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'oidc','OIDC','oidc','https://oidc.example.test')",
+        vec![oidc.into()],
+    )
+    .await;
+    let oidc_identity = state
+        .social_service()
+        .bind_social_identity(&account_session, oidc, &info)
+        .await
+        .ok()
+        .unwrap();
+    let oidc_path = format!("/account/identities/{oidc_identity}/unlink");
+    let (_, denied) = request(
+        &app,
+        &cookies,
+        &oidc_path,
+        Some(vec![("csrf_token", csrf.clone())]),
+    )
+    .await;
+    assert_eq!(denied["error"], "last_reauthentication_identity");
     PasswordIdentityService::create(
         db,
         fixture.user,
@@ -2910,8 +2939,22 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
     )
     .await
     .unwrap();
+    let (_, unlinked) = request(
+        &app,
+        &cookies,
+        &oidc_path,
+        Some(vec![("csrf_token", csrf.clone())]),
+    )
+    .await;
+    assert_eq!(unlinked["code"], 0);
     let (_, linked) = request(&app, &cookies, "/account/identities", None).await;
     assert_eq!(linked["data"]["rows"][0]["id"], identity.to_string());
+    sql(
+        db,
+        "UPDATE sso_sessions SET oidc_reauthenticated_at=now() WHERE id=$1",
+        vec![current.into()],
+    )
+    .await;
     let (_, unlinked) = request(
         &app,
         &cookies,
@@ -2920,6 +2963,15 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
     )
     .await;
     assert_eq!(unlinked["code"], 0);
+    assert!(
+        sso_sessions::Entity::find_by_id(current)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .oidc_reauthenticated_at
+            .is_none()
+    );
     assert!(
         identities::Entity::find_by_id(identity)
             .one(db)
@@ -3458,7 +3510,7 @@ async fn enrollment_invitation_delivery_rotation_and_acceptance() {
         .unwrap();
     let actor = crate::service::permissions::Actor {
         session,
-        idle_ttl_seconds: state.config.sso.session_idle_ttl_seconds,
+        recent_auth: (&state.config.sso).into(),
     };
     let address = format!("invite-{}@example.com", Uuid::now_v7().simple());
     enrollment::invite(
@@ -3608,6 +3660,7 @@ async fn enrollment_social_completion_requires_browser_proof() {
         provider,
         subject: "other-subject".into(),
         proved_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        authenticated_at: None,
         app: None,
         invitation_hash: None,
         enrollment_id: Some(request),
@@ -4386,6 +4439,8 @@ async fn accept_tenant_invitation(
 async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
     let fixture = SecurityFixture::new().await;
     let db = &fixture.state.db;
+    let owner_session = database::account_session(&fixture.state, fixture.user).await;
+    let owner = crate::service::tenant::Actor::Account(&owner_session, &fixture.state.config.sso);
     sql(
         db,
         "UPDATE users SET email='owner@tenant.example',email_verified_at=now() WHERE id=$1",
@@ -4399,7 +4454,7 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
     )
     .await;
     let slug = format!("org-{}", Uuid::now_v7().simple());
-    crate::service::tenant::create(db, fixture.user, "Integration Org", &slug)
+    crate::service::tenant::create(db, owner, "Integration Org", &slug)
         .await
         .unwrap();
     let organization = crate::service::tenant::list(db, fixture.user)
@@ -4471,8 +4526,7 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
     )
     .await;
     assert!(matches!(
-        crate::service::tenant::update_member(db, fixture.user, organization.id, member, "owner")
-            .await,
+        crate::service::tenant::update_member(db, owner, organization.id, member, "owner").await,
         Err(crate::service::ManagementError::Invalid("not_found"))
     ));
     sql(
@@ -4489,6 +4543,16 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
         .create(member, None, None, None, None)
         .await
         .unwrap();
+
+    let member_session = fixture
+        .state
+        .session_service()
+        .validate(&session_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let member_actor =
+        crate::service::tenant::Actor::Account(&member_session, &fixture.state.config.sso);
     let raw = pero_utils::crypto::generate_token();
     let rp_sid = database::client_session(
         db,
@@ -4523,7 +4587,7 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
         ..refresh_form(fixture.client, &raw)
     };
 
-    crate::service::tenant::update_member(db, fixture.user, organization.id, member, "admin")
+    crate::service::tenant::update_member(db, owner, organization.id, member, "admin")
         .await
         .unwrap();
     assert!(matches!(
@@ -4567,12 +4631,18 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
         Some((individual.tenant_version, individual.tenant_member_version))
     );
     assert!(
-        crate::service::tenant::update_member(db, member, organization.id, fixture.user, "remove",)
-            .await
-            .is_err()
+        crate::service::tenant::update_member(
+            db,
+            member_actor,
+            organization.id,
+            fixture.user,
+            "remove",
+        )
+        .await
+        .is_err()
     );
     assert!(matches!(
-        crate::service::tenant::leave(db, fixture.user, organization.id).await,
+        crate::service::tenant::leave(db, owner, organization.id).await,
         Err(crate::service::ManagementError::Invalid(
             "last_tenant_owner"
         ))
@@ -4589,7 +4659,7 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
         ],
     )
     .await;
-    crate::service::tenant::update_member(db, fixture.user, organization.id, member, "remove")
+    crate::service::tenant::update_member(db, owner, organization.id, member, "remove")
         .await
         .unwrap();
     assert!(
@@ -4618,6 +4688,8 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
 async fn tenant_quota_reduction_preserves_organizations_and_membership() {
     let fixture = SecurityFixture::new().await;
     let db = &fixture.state.db;
+    let owner_session = database::account_session(&fixture.state, fixture.user).await;
+    let owner = crate::service::tenant::Actor::Account(&owner_session, &fixture.state.config.sso);
     sql(
         db,
         "UPDATE users SET email='quota-owner@tenant.example',email_verified_at=now() WHERE id=$1",
@@ -4627,7 +4699,7 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
     // A missing policy must deny creation; all quota checks use persisted state.
     let name = format!("quota-{}", Uuid::now_v7().simple());
     assert!(
-        crate::service::tenant::create(db, fixture.user, "Blocked", &name)
+        crate::service::tenant::create(db, owner, "Blocked", &name)
             .await
             .is_err()
     );
@@ -4639,7 +4711,7 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
     .await;
     for label in ["Empty A", "Kept", "Empty B"] {
         let slug = format!("quota-{}", Uuid::now_v7().simple());
-        crate::service::tenant::create(db, fixture.user, label, &slug)
+        crate::service::tenant::create(db, owner, label, &slug)
             .await
             .unwrap();
     }
@@ -4695,7 +4767,7 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
     assert!(organizations.iter().any(|t| t.id == kept.id));
     let slug = format!("quota-{}", Uuid::now_v7().simple());
     assert!(
-        crate::service::tenant::create(db, fixture.user, "Excess", &slug)
+        crate::service::tenant::create(db, owner, "Excess", &slug)
             .await
             .is_err()
     );
@@ -4710,14 +4782,14 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
         .await
         .unwrap();
     // Nonempty organizations can still update their existing members and metadata.
-    crate::service::tenant::rename(db, fixture.user, kept.id, "Still Managed")
+    crate::service::tenant::rename(db, owner, kept.id, "Still Managed")
         .await
         .unwrap();
-    crate::service::tenant::update_member(db, fixture.user, kept.id, member, "admin")
+    crate::service::tenant::update_member(db, owner, kept.id, member, "admin")
         .await
         .unwrap();
     // Removing a member must not delete an organization when its creator is above quota.
-    crate::service::tenant::update_member(db, fixture.user, kept.id, member, "remove")
+    crate::service::tenant::update_member(db, owner, kept.id, member, "remove")
         .await
         .unwrap();
     assert_eq!(
@@ -4736,9 +4808,37 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
         vec![empty.id.into(), fixture.app.into(), fixture.user.into()],
     )
     .await;
-    crate::service::tenant::delete(db, fixture.user, empty.id, empty.slug.as_deref().unwrap())
+    let sessions = fixture.state.session_service();
+    let (raw, _) = sessions
+        .create(fixture.user, None, None, None, None)
         .await
         .unwrap();
+    let session = sessions.validate(&raw).await.unwrap().unwrap();
+    let closure = db.begin().await.unwrap();
+    crate::service::account_security::lock_recent_account_session(
+        &closure,
+        &session,
+        &fixture.state.config.sso,
+    )
+    .await
+    .unwrap();
+    // Organization invitation and request writes take a foreign-key lock after the tenant lock.
+    db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT id FROM users WHERE id=$1 FOR KEY SHARE NOWAIT",
+        [fixture.user.into()],
+    ))
+    .await
+    .unwrap();
+    closure.rollback().await.unwrap();
+    crate::service::tenant::delete(
+        &fixture.state,
+        &session,
+        empty.id,
+        empty.slug.as_deref().unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(
         db.query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,

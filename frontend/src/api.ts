@@ -89,9 +89,12 @@ export async function readJson(response: Response): Promise<unknown> {
 export async function request(
   path: string,
   values?: Values,
-  signal?: AbortSignal,
+  options: { signal?: AbortSignal; returnTo?: string } = {},
 ): Promise<Envelope> {
   const permissions = path.endsWith("/permissions") && values;
+  const headers = new Headers();
+  if (permissions) headers.set("Content-Type", "application/json");
+  if (options.returnTo) headers.set("X-Pero-Return-To", options.returnTo);
   const body =
     values &&
     new URLSearchParams(
@@ -100,7 +103,7 @@ export async function request(
         .map(([k, v]) => [k, String(v)]),
     );
   const response = await fetchApi(path, {
-    headers: permissions ? { "Content-Type": "application/json" } : undefined,
+    headers,
     method: body ? "POST" : "GET",
     body: permissions
       ? JSON.stringify({
@@ -110,7 +113,7 @@ export async function request(
           app_grants: JSON.parse(String(values.app_grants)),
         })
       : body,
-    signal,
+    signal: options.signal,
   });
   // fetch follows HTTP redirects. Resolve the final URL before rendering its
   // view, otherwise the content and the router location disagree.

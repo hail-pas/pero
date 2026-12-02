@@ -166,6 +166,13 @@ export interface ViewDataMap {
     codes: string[];
     redirect: string;
     error: string;
+    mfa_verification?: {
+      token: string;
+      mfa_only: boolean;
+      recovery_requires_login: boolean;
+    };
+    reauth_mfa_required: boolean;
+    oidc_reauth_ready: boolean;
     providers: { key: string; name: string }[];
   };
   UserSecurityView: RowsPage<ViewDataMap["SessionListView"]["rows"][number]> & {
@@ -317,8 +324,15 @@ export interface ViewDataMap {
     username: string;
     redirect: string;
   };
-  LoginView: LoginPage & { registration_url: string };
-  AccountLoginView: LoginPage & { redirect: string; flow: string | null };
+  LoginView: LoginPage & {
+    registration_url: string | null;
+    auth_request_id: string | null;
+  };
+  AccountLoginView: LoginPage & {
+    redirect: string;
+    flow: string | null;
+    mfa_recovery: boolean;
+  };
   EnrollmentView: CsrfPage & {
     mode: string;
     app: string | null;
@@ -402,19 +416,15 @@ export interface ViewDataMap {
     session_takeover: boolean;
     request_token: string;
     client_name: string;
-    client_url: string;
     user_name: string;
-    user_email: string;
-    user_avatar_url: string;
-    user_initial: string;
     scopes: string[];
   };
   SocialLinkView: CsrfPage & {
     has_password: boolean;
+    can_confirm: boolean;
     nonce: string;
     provider_name: string;
     account_email: string;
-    display_name: string;
     error: string;
   };
   ConfirmLogoutView: CsrfPage & {

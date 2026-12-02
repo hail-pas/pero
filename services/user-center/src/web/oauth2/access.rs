@@ -13,7 +13,9 @@ use crate::{
     db::entity::{apps, authorization_requests, oauth_clients, user_app_access, users},
     db::enums::CommonStatus,
     service::{
-        application_request, enrollment::ApplicationSource, oauth::OAuthService,
+        application_request,
+        enrollment::ApplicationSource,
+        oauth::{OAuthService, request_requires_login},
         session::SessionService,
     },
     state::{app::AppState, session::SsoSession},
@@ -100,10 +102,17 @@ async fn load(
                 && request.completed_at.is_none()
                 && request.expires_at > time::OffsetDateTime::now_utc()
         });
-    Ok(match request {
-        Some(request) => RecoveryRequest::Pending(session, Box::new(request)),
-        None => RecoveryRequest::Expired(recovery.source),
-    })
+    match request {
+        Some(request) if request_requires_login(&request, &session) => {
+            state
+                .oauth_service()
+                .validate_pending_authorization(&request)
+                .await?;
+            Err(super::authorize::login_required(&request))
+        }
+        Some(request) => Ok(RecoveryRequest::Pending(session, Box::new(request))),
+        None => Ok(RecoveryRequest::Expired(recovery.source)),
+    }
 }
 
 fn expired(state: &AppState, jar: CookieJar, login_url: Option<String>) -> Response {
@@ -268,11 +277,15 @@ pub async fn post(
             Ok(false) => return get(State(state), jar, Query(Params { token: input.token })).await,
             Err(error @ crate::service::ManagementError::Invalid("unauthorized")) => {
                 return match crate::web::account::mfa::pending_target(&state, &jar).await {
-                    Ok(Some(target)) => {
-                        super::authorize::resume_after_mfa(&state, &jar, request.id, target)
-                            .await
-                            .into_response()
-                    }
+                    Ok(Some(target)) => super::authorize::resume_after_mfa(
+                        &state,
+                        &jar,
+                        &request,
+                        session.user_id,
+                        target,
+                    )
+                    .await
+                    .into_response(),
                     Ok(None) => util::management_response(Err(error)),
                     Err(response) => *response,
                 };
@@ -308,14 +321,15 @@ pub async fn post(
                 return Err(OAuthError::BadRequest("Authorization request ended".into()));
             }
             let (jar, response) =
-                super::authorize::pending_redirect(&state, &jar, request.id).await?;
+                super::authorize::pending_login_redirect(&state, &jar, request.id, None, true)
+                    .await?;
             txn.commit().await.map_err(db_error)?;
             Ok((
                 super::select_account::clear_session_cookie(&state, jar),
                 response,
             ))
         } else {
-            super::authorize::resolve_pending_authorization(&state, &jar, &request, true).await
+            super::authorize::resolve_pending_authorization(&state, &jar, &request).await
         }
     }
     .await;

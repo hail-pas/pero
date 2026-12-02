@@ -24,7 +24,7 @@ impl AdminContext {
     pub fn actor(&self, state: &AppState) -> crate::service::permissions::Actor {
         crate::service::permissions::Actor {
             session: self.session.clone(),
-            idle_ttl_seconds: state.config.sso.session_idle_ttl_seconds,
+            recent_auth: (&state.config.sso).into(),
         }
     }
 }
@@ -73,15 +73,26 @@ pub async fn require_admin_middleware(
     mut req: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
+    let challenge = |path, req: &axum::http::Request<Body>| {
+        let target = if matches!(
+            req.method(),
+            &axum::http::Method::GET | &axum::http::Method::HEAD
+        ) {
+            req.uri().to_string()
+        } else {
+            crate::web::security_gate::return_to(req.headers(), "/dashboard")
+        };
+        crate::web::account::mfa::redirect_to(path, &target).into_response()
+    };
     let session = match extract_session(&state, &jar).await {
         Ok(Some(s)) => s,
-        Ok(None) => return Redirect::to("/account/login?redirect=/dashboard").into_response(),
+        Ok(None) => return challenge("/account/login", &req),
         Err(status) => return status.into_response(),
     };
 
     let user = match find_active_user(&state.db, session.user_id).await {
         Ok(Some(u)) => u,
-        Ok(None) => return Redirect::to("/account/login?redirect=/dashboard").into_response(),
+        Ok(None) => return challenge("/account/login", &req),
         Err(error) => {
             tracing::error!(%error, "Admin user lookup failed");
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -95,7 +106,7 @@ pub async fn require_admin_middleware(
     }
     match crate::service::security::mfa_enabled(&state.db, user.id).await {
         Ok(true) => {}
-        Ok(false) => return admin_challenge("/account/security", req.uri()),
+        Ok(false) => return challenge("/account/security", &req),
         Err(e) => return crate::web::util::dependency_error(e),
     }
     use sea_orm::{ColumnTrait, QueryFilter};
@@ -108,7 +119,7 @@ pub async fn require_admin_middleware(
     .await;
     match assurance {
         Ok(Some(s)) if s.mfa_verified_at.is_some() => {}
-        Ok(_) => return admin_challenge("/sso/mfa", req.uri()),
+        Ok(_) => return challenge("/sso/mfa", &req),
         Err(e) => return crate::web::util::dependency_error(e),
     }
     let access = match crate::service::permissions::load(&state.db, user.id).await {
@@ -121,12 +132,6 @@ pub async fn require_admin_middleware(
         user: user.clone(),
     });
     super::audit::run(&state, req, &user, next).await
-}
-
-fn admin_challenge(path: &str, uri: &axum::http::Uri) -> Response {
-    let mut target = path.to_owned();
-    pero_utils::encode::append_query_param(&mut target, "redirect", &uri.to_string());
-    Redirect::to(&target).into_response()
 }
 
 async fn find_active_user(

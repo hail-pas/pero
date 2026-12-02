@@ -5,22 +5,19 @@ use sea_orm::EntityTrait;
 
 use crate::db::entity::{authorization_requests, oauth_clients, users};
 use crate::db::enums::UserStatus;
+use crate::service::oauth::OAuthError;
 use crate::state::app::AppState;
 use crate::state::session::SsoSession;
 use crate::web::session::extract_session;
 use crate::web::sso::dto::{ConsentForm, ConsentView};
 
-/// Verify the signed request against the session that rendered the consent page.
-struct ConsentContext {
-    auth_request: authorization_requests::Model,
-}
-
+/// Verify the signed request against the session and current client policy.
 async fn resolve_consent_context(
     state: &AppState,
     jar: &CookieJar,
     session: &SsoSession,
     request_token: &str,
-) -> Result<ConsentContext, Box<Response>> {
+) -> Result<(authorization_requests::Model, oauth_clients::Model), Box<Response>> {
     let invalid_request =
         || Box::new(Redirect::to("/sso/error?code=invalid_request").into_response());
     let cookie_value = state
@@ -35,37 +32,45 @@ async fn resolve_consent_context(
     let auth_request = authorization_requests::Entity::find_by_id(cookie_value.auth_request_id)
         .one(&state.db)
         .await
-        .map_err(|_| invalid_request())?
+        .map_err(crate::web::util::dependency_error)?
         .ok_or_else(invalid_request)?;
 
     if auth_request.completed_at.is_some()
-        || auth_request.expires_at < time::OffsetDateTime::now_utc()
+        || auth_request.expires_at <= time::OffsetDateTime::now_utc()
     {
         return Err(invalid_request());
     }
 
-    if crate::service::oauth::requires_reauthentication(
-        auth_request.prompt.as_deref(),
-        auth_request.max_age,
-        session.authenticated_at,
-        session.created_at,
-        auth_request.created_at,
-        time::OffsetDateTime::now_utc(),
-    ) {
-        let response = match crate::web::oauth2::authorize::pending_redirect(
-            state,
-            jar,
-            auth_request.id,
-        )
+    let client = state
+        .oauth_service()
+        .validate_pending_authorization(&auth_request)
         .await
-        {
-            Ok((jar, response)) => (jar, response).into_response(),
-            Err(error) => error.into_response(),
-        };
-        return Err(Box::new(response));
+        .map_err(|error| match error {
+            OAuthError::Internal(error) => Box::new(crate::web::util::dependency_error(error)),
+            _ => invalid_request(),
+        })?;
+    if crate::service::oauth::request_requires_login(&auth_request, session) {
+        return Err(Box::new(
+            (
+                clear_matching_request_cookie(state, jar.clone(), request_token),
+                crate::web::oauth2::authorize::login_required(&auth_request).into_response(),
+            )
+                .into_response(),
+        ));
     }
 
-    Ok(ConsentContext { auth_request })
+    Ok((auth_request, client))
+}
+
+fn clear_matching_request_cookie(state: &AppState, jar: CookieJar, token: &str) -> CookieJar {
+    let cookies = state.cookie_factory();
+    let name = cookies.auth_req_cookie_name();
+    // Another tab may have started a newer authorization.
+    if jar.get(&name).is_some_and(|cookie| cookie.value() == token) {
+        jar.add(cookies.clear_cookie(&name))
+    } else {
+        jar
+    }
 }
 
 /// EP-10: GET /sso/consent
@@ -83,51 +88,27 @@ pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
         return Redirect::to("/sso/error?code=missing_request").into_response();
     };
     let request_token = cookie.value().to_owned();
-    let ctx = match resolve_consent_context(&state, &jar, &session, &request_token).await {
-        Ok(c) => c,
-        Err(r) => return *r,
-    };
-
-    let client = match oauth_clients::Entity::find_by_id(ctx.auth_request.client_id)
-        .one(&state.db)
-        .await
-    {
-        Ok(Some(c)) => c,
-        _ => return Redirect::to("/sso/error?code=invalid_client").into_response(),
-    };
+    let (request, client) =
+        match resolve_consent_context(&state, &jar, &session, &request_token).await {
+            Ok(context) => context,
+            Err(r) => return *r,
+        };
 
     let user = match users::Entity::find_by_id(session.user_id)
         .one(&state.db)
         .await
     {
-        Ok(Some(u)) if u.status == UserStatus::Active => u,
-        _ => return Redirect::to("/sso/login").into_response(),
+        Ok(Some(u)) if u.status == UserStatus::Active && u.deleted_at.is_none() => u,
+        Ok(_) => return Redirect::to("/sso/login").into_response(),
+        Err(error) => return crate::web::util::dependency_error(error),
     };
-
-    let user_name = user
-        .nickname
-        .clone()
-        .unwrap_or_else(|| user.username.clone());
-    let user_email = user.email.clone().unwrap_or_default();
-    let user_avatar_url = user.avatar_url.clone().unwrap_or_default();
-    let user_initial = user_name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
-
-    let client_display_name = client
-        .name
-        .clone()
-        .unwrap_or_else(|| client.identifier.clone());
 
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
 
     let session_takeover = match crate::service::app_session::needs_confirmation(
         &state.db,
         session.user_id,
-        ctx.auth_request.app_id,
+        request.app_id,
         session.id,
         state.config.sso.session_idle_ttl_seconds,
     )
@@ -140,13 +121,9 @@ pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
         session_takeover,
         csrf_token,
         request_token,
-        client_name: client_display_name.clone(),
-        client_url: client_display_name,
-        scopes: ctx.auth_request.scopes,
-        user_name,
-        user_email,
-        user_avatar_url,
-        user_initial,
+        client_name: client.name.unwrap_or(client.identifier),
+        scopes: request.scopes,
+        user_name: user.nickname.unwrap_or(user.username),
     };
 
     (jar, pero_api_axum::form::view("ConsentView", tpl)).into_response()
@@ -172,40 +149,28 @@ pub async fn post(
         Err(status) => return status.into_response(),
     };
 
-    let ctx = match resolve_consent_context(&state, &jar, &session, &form.request_token).await {
-        Ok(c) => c,
-        Err(r) => return *r,
-    };
+    let (request, _) =
+        match resolve_consent_context(&state, &jar, &session, &form.request_token).await {
+            Ok(context) => context,
+            Err(r) => return *r,
+        };
 
-    let cookies = state.cookie_factory();
-    let req_cookie = cookies.auth_req_cookie_name();
-    // Another tab may have started a newer authorization; preserve its cookie.
-    let jar = if jar
-        .get(&req_cookie)
-        .is_some_and(|c| c.value() == form.request_token)
-    {
-        jar.add(cookies.clear_cookie(&req_cookie))
-    } else {
-        jar
-    };
+    let jar = clear_matching_request_cookie(&state, jar, &form.request_token);
 
     let oauth = state.oauth_service();
     if form.action == "deny" {
-        match oauth
-            .deny_authorization_request(&ctx.auth_request, &session)
-            .await
-        {
+        match oauth.deny_authorization_request(&request, &session).await {
             Ok(()) => {}
-            Err(crate::service::oauth::OAuthError::Internal(error)) => {
+            Err(OAuthError::Internal(error)) => {
                 return crate::web::util::dependency_error(error);
             }
             Err(_) => return Redirect::to("/sso/error?code=invalid_request").into_response(),
         }
         let url = pero_utils::oauth::url::build_error_redirect_url(
-            &ctx.auth_request.redirect_uri,
+            &request.redirect_uri,
             "access_denied",
             None,
-            ctx.auth_request.client_state.as_deref(),
+            request.client_state.as_deref(),
         );
         return (jar, Redirect::to(&url)).into_response();
     }
@@ -216,29 +181,26 @@ pub async fn post(
     }
 
     let raw_code = match oauth
-        .issue_auth_code_with_consent(
-            ctx.auth_request.id,
-            &session,
-            true,
-            form.action == "allow_takeover",
-        )
+        .issue_auth_code_with_consent(request.id, &session, true, form.action == "allow_takeover")
         .await
     {
         Ok(code) => code,
-        Err(crate::service::oauth::OAuthError::InteractionRequired) => {
+        Err(OAuthError::LoginRequired) => {
+            return (
+                jar,
+                crate::web::oauth2::authorize::login_required(&request).into_response(),
+            )
+                .into_response();
+        }
+        Err(OAuthError::InteractionRequired) => {
             // A quota change while the page was open requires another explicit confirmation.
-            return match crate::web::oauth2::authorize::pending_redirect(
-                &state,
-                &jar,
-                ctx.auth_request.id,
+            return crate::web::oauth2::authorize::resolve_pending_authorization(
+                &state, &jar, &request,
             )
             .await
-            {
-                Ok((jar, response)) => (jar, response).into_response(),
-                Err(error) => error.into_response(),
-            };
+            .into_response();
         }
-        Err(crate::service::oauth::OAuthError::Internal(e)) => {
+        Err(OAuthError::Internal(e)) => {
             tracing::error!("Auth code issue error: {e}");
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -248,9 +210,9 @@ pub async fn post(
     };
 
     let redirect = pero_utils::oauth::url::build_code_redirect_url(
-        &ctx.auth_request.redirect_uri,
+        &request.redirect_uri,
         &raw_code,
-        ctx.auth_request.client_state.as_deref(),
+        request.client_state.as_deref(),
     );
     (jar, Redirect::to(&redirect)).into_response()
 }

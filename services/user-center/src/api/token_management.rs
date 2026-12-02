@@ -76,7 +76,7 @@ async fn inspect(
         claims,
         user,
         client: owner,
-        mfa_verified,
+        mfa_verified_at,
         tenant,
         ..
     }) = token_status::active_access(state, token).await?
@@ -95,10 +95,13 @@ async fn inspect(
             .split_whitespace()
             .map(String::from)
             .collect::<Vec<_>>();
+        let mfa_verified = mfa_verified_at.is_some();
         let mut response = serde_json::json!({
             "active":true,"client_id":owner.identifier,"sub":claims.sub,"scope":claims.scope,
             "exp":claims.exp,"iat":claims.iat,"iss":claims.iss,"aud":claims.aud,"sid":claims.sid,"token_type":"Bearer",
             "is_superadmin":is_superadmin,"mfa_verified":mfa_verified,
+            "mfa_verified_at": mfa_verified_at.map(time::OffsetDateTime::unix_timestamp),
+            "mfa_valid_for_seconds": mfa_verified.then_some(state.config.sso.mfa_max_age_seconds),
             "tenant_id":claims.tenant_id,"tenant_kind":claims.tenant_kind
         });
         if let Some(context) = tenant {
@@ -240,14 +243,7 @@ pub async fn revoke(
             token_status::active_access(&state, &input.token)
                 .await?
                 .filter(|access| access.client.id == client.id)
-                .and_then(|access| {
-                    access
-                        .claims
-                        .sid
-                        .as_deref()
-                        .and_then(|sid| uuid::Uuid::parse_str(sid).ok())
-                        .map(|sid| (access.user.id, sid))
-                })
+                .map(|access| (access.user.id, access.client_session_id))
         };
         if let Some((user, sid)) = target {
             let txn = state.db.begin().await?;

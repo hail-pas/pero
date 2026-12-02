@@ -7,12 +7,13 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::db::entity::{contact_change_requests as ccr, users};
-use crate::db::enums::{ContactChangeStatus, ContactChangeType, UserStatus};
+use crate::db::entity::{contact_change_requests as ccr, sso_sessions, users};
+use crate::db::enums::{ContactChangeStatus, ContactChangeType};
 
 pub enum ContactError {
     Unauthorized,
-    UserNotFound,
+    ReauthenticationRequired,
+    Invalid(&'static str),
     SamePendingValue,
     ContactTaken,
     RateLimited,
@@ -28,6 +29,15 @@ pub enum ContactError {
 pub enum ContactChannel {
     Email,
     Phone,
+}
+
+impl From<&ContactChangeType> for ContactChannel {
+    fn from(change_type: &ContactChangeType) -> Self {
+        match change_type {
+            ContactChangeType::Email => Self::Email,
+            ContactChangeType::Phone => Self::Phone,
+        }
+    }
 }
 
 impl ContactChannel {
@@ -131,27 +141,22 @@ impl<'a> ContactVerificationService<'a> {
         &self,
         txn: &sea_orm::DatabaseTransaction,
         session: &crate::state::session::SsoSession,
-    ) -> Result<(), ContactError> {
-        super::account_security::lock_account_session(txn, session, self.sso)
+    ) -> Result<(users::Model, sso_sessions::Model), ContactError> {
+        super::account_security::lock_account(txn, session, self.sso)
             .await
-            .map(|_| ())
             .map_err(|error| match error {
                 super::ManagementError::Invalid(_) => ContactError::Unauthorized,
                 _ => ContactError::ServiceUnavailable,
             })
     }
 
-    pub async fn load_active_user(&self, user_id: Uuid) -> Result<users::Model, ContactError> {
-        match users::Entity::find_by_id(user_id).one(self.db).await {
-            Ok(Some(user)) if user.status == UserStatus::Active && user.deleted_at.is_none() => {
-                Ok(user)
-            }
-            Ok(_) => Err(ContactError::UserNotFound),
-            Err(error) => {
-                tracing::error!(%error, "Contact user lookup failed");
-                Err(ContactError::ServiceUnavailable)
-            }
+    fn require_recent(&self, session: &sso_sessions::Model) -> Result<(), ContactError> {
+        if !super::security::RecentAuthPolicy::from(self.sso)
+            .allows_sensitive(session, time::OffsetDateTime::now_utc())
+        {
+            return Err(ContactError::ReauthenticationRequired);
         }
+        Ok(())
     }
 
     pub async fn check_rate_limit(
@@ -165,7 +170,7 @@ impl<'a> ContactVerificationService<'a> {
         map_rate_limit_result(enforce_rate_limit(self.cache, &key, 5).await)
     }
 
-    pub async fn check_verify_attempt_limit(
+    async fn check_verify_attempt_limit(
         &self,
         user_id: Uuid,
         nonce: &str,
@@ -180,7 +185,7 @@ impl<'a> ContactVerificationService<'a> {
         &self,
         session: &crate::state::session::SsoSession,
         channel: ContactChannel,
-        value: String,
+        new_value: Option<String>,
         notification_base_url: Option<&str>,
     ) -> Result<(String, String), ContactError> {
         let txn = self.db.begin().await.map_err(|e| {
@@ -188,7 +193,30 @@ impl<'a> ContactVerificationService<'a> {
             ContactError::Internal("internal_error".into())
         })?;
 
-        self.lock_session(&txn, session).await?;
+        let (user, current) = self.lock_session(&txn, session).await?;
+        let existing = channel.current_value(&user);
+        let value = match new_value {
+            Some(value) => {
+                if existing == Some(value.as_str()) {
+                    return Err(ContactError::Invalid(match channel {
+                        ContactChannel::Email => "same_email",
+                        ContactChannel::Phone => "same_phone",
+                    }));
+                }
+                self.require_recent(&current)?;
+                value
+            }
+            None => {
+                let value = existing.ok_or(ContactError::Invalid(match channel {
+                    ContactChannel::Email => "no_email",
+                    ContactChannel::Phone => "no_phone",
+                }))?;
+                if channel.is_verified(&user) {
+                    return Err(ContactError::Invalid("already_verified"));
+                }
+                value.to_owned()
+            }
+        };
         let verification = Self::create_request_in_transaction(
             &txn,
             session.user_id,
@@ -325,26 +353,6 @@ impl<'a> ContactVerificationService<'a> {
         code: &str,
     ) -> Result<ContactChangeType, ContactError> {
         let user_id = session.user_id;
-        let req = match ccr::Entity::find()
-            .filter(ccr::Column::Nonce.eq(nonce))
-            .filter(ccr::Column::Status.eq(ContactChangeStatus::Pending))
-            .one(self.db)
-            .await
-        {
-            Ok(Some(r)) => r,
-            Ok(None) => return Err(ContactError::InvalidNonce),
-            Err(e) => {
-                tracing::error!("Find change request: {e}");
-                return Err(ContactError::Internal("internal_error".into()));
-            }
-        };
-
-        if req.user_id != user_id {
-            return Err(ContactError::InvalidNonce);
-        }
-
-        self.check_verify_attempt_limit(user_id, nonce).await?;
-
         let txn = match self.db.begin().await {
             Ok(t) => t,
             Err(e) => {
@@ -353,20 +361,11 @@ impl<'a> ContactVerificationService<'a> {
             }
         };
 
-        self.lock_session(&txn, session).await?;
-        let user = match users::Entity::find_by_id(user_id).one(&txn).await {
-            Ok(Some(user)) if user.status == UserStatus::Active && user.deleted_at.is_none() => {
-                user
-            }
-            Ok(_) => return Err(ContactError::UserNotFound),
-            Err(e) => {
-                tracing::error!("Load active user for contact verification: {e}");
-                return Err(ContactError::Internal("internal_error".into()));
-            }
-        };
+        let (user, current) = self.lock_session(&txn, session).await?;
 
         let req = match ccr::Entity::find()
             .filter(ccr::Column::Nonce.eq(nonce))
+            .filter(ccr::Column::UserId.eq(user_id))
             .filter(ccr::Column::Status.eq(ContactChangeStatus::Pending))
             .lock_exclusive()
             .one(&txn)
@@ -380,28 +379,33 @@ impl<'a> ContactVerificationService<'a> {
             }
         };
 
-        if req.user_id != user_id {
-            return Err(ContactError::InvalidNonce);
-        }
-
-        let code_hash = pero_utils::crypto::sha256_hex(code.trim());
-        if req.verification_code_hash != code_hash {
-            return Err(ContactError::InvalidCode);
-        }
-
-        if req.expires_at <= time::OffsetDateTime::now_utc() {
+        let now = time::OffsetDateTime::now_utc();
+        if req.expires_at <= now {
             return Err(ContactError::CodeExpired);
         }
 
-        let now = time::OffsetDateTime::now_utc();
-        let req_id = req.id;
-        let change_type = req.change_type.clone();
-        let new_value = req.new_value.clone();
-        drop(req);
+        let channel = ContactChannel::from(&req.change_type);
+        let contact_changed = channel.current_value(&user) != Some(req.new_value.as_str());
+        if contact_changed {
+            self.require_recent(&current)?;
+        }
 
-        let (channel, contact_column) = match change_type {
-            ContactChangeType::Email => (ContactChannel::Email, users::Column::Email),
-            ContactChangeType::Phone => (ContactChannel::Phone, users::Column::Phone),
+        self.check_verify_attempt_limit(user_id, nonce).await?;
+        let code_hash = pero_utils::crypto::sha256_hex(code.trim());
+        if !pero_utils::crypto::constant_time_eq(
+            req.verification_code_hash.as_bytes(),
+            code_hash.as_bytes(),
+        ) {
+            return Err(ContactError::InvalidCode);
+        }
+
+        let req_id = req.id;
+        let change_type = req.change_type;
+        let new_value = req.new_value;
+
+        let contact_column = match channel {
+            ContactChannel::Email => users::Column::Email,
+            ContactChannel::Phone => users::Column::Phone,
         };
 
         let contact_taken = match users::Entity::find()
@@ -421,10 +425,6 @@ impl<'a> ContactVerificationService<'a> {
             return Err(ContactError::ContactTaken);
         }
 
-        let contact_changed = match change_type {
-            ContactChangeType::Email => user.email.as_deref() != Some(new_value.as_str()),
-            ContactChangeType::Phone => user.phone.as_deref() != Some(new_value.as_str()),
-        };
         let mut user_active: users::ActiveModel = user.clone().into();
         user_active.updated_at = Set(now);
         match change_type {
@@ -533,11 +533,14 @@ impl<'a> ContactVerificationService<'a> {
 
     pub async fn load_pending_request(
         &self,
+        user_id: Uuid,
         nonce: &str,
     ) -> Result<Option<ccr::Model>, ContactError> {
         match ccr::Entity::find()
             .filter(ccr::Column::Nonce.eq(nonce))
+            .filter(ccr::Column::UserId.eq(user_id))
             .filter(ccr::Column::Status.eq(ContactChangeStatus::Pending))
+            .filter(ccr::Column::ExpiresAt.gt(time::OffsetDateTime::now_utc()))
             .one(self.db)
             .await
         {

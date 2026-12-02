@@ -218,6 +218,44 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     assert_eq!(invalid["error"], "invalid_csrf");
     let tampered = request(&app, &cookie, &format!("{recovery}tampered"), None).await;
     assert_eq!(tampered["data"]["expired"], true);
+    execute(
+        &db,
+        "INSERT INTO registration_policies(app_id,mode,approval_required) VALUES($1,'self_service',false)",
+        vec![application.into()],
+    )
+    .await
+    .unwrap();
+    let entry = request(&app, &cookie, &format!("{start}&max_age=60"), None).await;
+    let strict_recovery = entry["redirect"].as_str().unwrap();
+    let view = request(&app, &cookie, strict_recovery, None).await;
+    assert_eq!(view["data"]["can_request"], true);
+    let join = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", &csrf)
+        .append_pair("token", view["data"]["token"].as_str().unwrap())
+        .append_pair("action", "join")
+        .finish();
+    execute(
+        &db,
+        "UPDATE sso_sessions SET reauthenticated_at=now()-interval '2 minutes' WHERE id=$1",
+        vec![sid.into()],
+    )
+    .await
+    .unwrap();
+    let login_required = "com.example.app:/callback?error=login_required&state=preserved-state";
+    assert_eq!(
+        request(&app, &cookie, strict_recovery, None).await["redirect"],
+        login_required
+    );
+    assert_eq!(
+        request(&app, &cookie, "/oauth2/authorize/access", Some(join)).await["redirect"],
+        login_required
+    );
+    assert!(
+        user_center::service::access::active_app_access(&db, user, application)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Silent authorization still sends the protocol error and original state to the client.
     let silent = request(&app, &cookie, &format!("{start}&prompt=none"), None).await;
     let silent_url = url::Url::parse(silent["redirect"].as_str().unwrap()).unwrap();
@@ -415,7 +453,8 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     wait_for_lock(&db, switch_pid).await;
     blocker.commit().await.unwrap();
     let (switched, headers) = switch.await.unwrap();
-    assert_eq!(switched["redirect"], "/sso/login");
+    let login_url = switched["redirect"].as_str().unwrap();
+    assert!(login_url.starts_with("/sso/login?auth_request_id="));
     assert_eq!(
         decline.await.unwrap()["redirect"],
         "/sso/error?code=invalid_request"
@@ -424,22 +463,89 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         request(&app, &cookie, next, None).await["data"]["expired"],
         true
     );
-    let (other_raw, _) = state
-        .session_service()
-        .create(other_user, None, None, None, None)
-        .await
-        .unwrap();
-    let resumed = request(
-        &app,
-        &format!(
-            "pero_sso={other_raw}; {}",
-            cookie_pair(&headers, "pero_sso_nonce")
-        ),
-        "/oauth2/authorize/resume",
-        None,
+    let provider = Uuid::now_v7();
+    execute(
+        &db,
+        "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','https://issuer.example.test')",
+        vec![provider.into()],
     )
-    .await;
-    assert_eq!(resumed["redirect"], "/sso/consent");
+    .await
+    .unwrap();
+    let password = "RecoveryTestPass123!";
+    user_center::service::password::PasswordIdentityService::create(
+        &db,
+        other_user,
+        provider,
+        "other-recovery-member".into(),
+        password,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let nonce = cookie_pair(&headers, "pero_sso_nonce");
+    let (login, login_headers) = request_with_headers(&app, nonce, login_url, None).await;
+    let login_cookie = format!("{nonce}; {}", cookie_pair(&login_headers, "pero_csrf"));
+    let login_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", login["data"]["csrf_token"].as_str().unwrap())
+        .append_pair(
+            "auth_request_id",
+            login["data"]["auth_request_id"].as_str().unwrap(),
+        )
+        .append_pair("identifier_type", "username")
+        .append_pair("identifier", "other-recovery-member")
+        .append_pair("password", password)
+        .finish();
+    let (logged_in, login_headers) =
+        request_with_headers(&app, &login_cookie, "/sso/login", Some(login_form)).await;
+    let resume = logged_in["redirect"].as_str().unwrap();
+    assert!(resume.starts_with("/oauth2/authorize/resume?continuation="));
+    assert_eq!(
+        request(&app, nonce, resume, None).await["redirect"],
+        "/account/applications"
+    );
+    let other_session = cookie_pair(&login_headers, "pero_sso");
+    let jar = axum_extra::extract::CookieJar::new().add(
+        axum_extra::extract::cookie::Cookie::parse(other_session)
+            .unwrap()
+            .into_owned(),
+    );
+    let (_, other_csrf) = state.web_security().ensure_csrf(jar);
+    let other_cookie = format!("{other_session}; pero_csrf={other_csrf}");
+    let resume_cookie = format!("{other_cookie}; {nonce}");
+    let resumed = request_with_headers(&app, &resume_cookie, resume, None).await;
+    let allow = consent_form(&app, &other_cookie, resumed, "allow").await;
+    execute(
+        &db,
+        "UPDATE sso_sessions SET reauthenticated_at=now()-interval '2 minutes' WHERE user_id=$1",
+        vec![other_user.into()],
+    )
+    .await
+    .unwrap();
+    // Simulate crossing max_age while issuance waits for the authorization row lock.
+    let blocker = db.begin().await.unwrap();
+    let pid: i32 = blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE authorization_requests SET max_age=60
+             WHERE client_id=$1 AND tenant_id=$2 AND completed_at IS NULL
+             RETURNING pg_backend_pid() AS pid",
+            [client.into(), workspace.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
+    let submit = tokio::spawn({
+        let app = app.clone();
+        async move { request(&app, &other_cookie, "/sso/consent", Some(allow)).await }
+    });
+    wait_for_lock(&db, pid).await;
+    blocker.commit().await.unwrap();
+    assert_eq!(
+        submit.await.unwrap()["redirect"],
+        "com.example.app:/callback?error=login_required&state=preserved-state"
+    );
     db.close().await.unwrap();
     drop(guard);
     fixture.cleanup().await;
@@ -489,7 +595,7 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     .await
     .unwrap();
     execute(&db,"INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce,account_sync_enabled,account_sync_uri) VALUES($1,$2,'auto-grant-client','hash','confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid'],false,true,'https://client.example.test/sync')",vec![client.into(),application.into()]).await.unwrap();
-    let (raw, _) = state
+    let (raw, session_id) = state
         .session_service()
         .create(user, None, None, None, None)
         .await
@@ -587,13 +693,49 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     )
     .await
     .unwrap();
-    let (challenge, headers) = request_with_headers(&app, &cookie, start, None).await;
-    let resume = "/oauth2/authorize/resume";
-    assert_eq!(
-        challenge["redirect"],
-        "/sso/mfa?redirect=%2Foauth2%2Fauthorize%2Fresume"
-    );
+    execute(
+        &db,
+        "UPDATE sso_sessions SET created_at=now()-interval '20 minutes' WHERE id=$1",
+        vec![session_id.into()],
+    )
+    .await
+    .unwrap();
+    let choice_start = start.replace("auto-grant-state", "workspace-choice");
+    let (challenge, headers) = request_with_headers(&app, &cookie, &choice_start, None).await;
     let pending_cookie = cookie_pair(&headers, "pero_sso_nonce");
+    let path = challenge["redirect"].as_str().unwrap();
+    assert!(path.starts_with("/sso/mfa?"));
+    let challenge = request(&app, &cookie, path, None).await;
+    assert_eq!(challenge["view"], "SecurityView");
+    let resume = challenge["data"]["redirect"].as_str().unwrap();
+    assert!(resume.starts_with("/oauth2/authorize/resume?continuation="));
+    let (other, other_headers) = request_with_headers(&app, &cookie, start, None).await;
+    let other_cookie = cookie_pair(&other_headers, "pero_sso_nonce");
+    let other_url = url::Url::parse(&format!(
+        "http://pero.local{}",
+        other["redirect"].as_str().unwrap()
+    ))
+    .unwrap();
+    let other_resume = other_url
+        .query_pairs()
+        .find(|(name, _)| name == "redirect")
+        .unwrap()
+        .1;
+    assert_ne!(other_resume, resume);
+    let (freshness, freshness_headers) =
+        request_with_headers(&app, &cookie, &format!("{start}&max_age=60"), None).await;
+    let freshness_nonce = cookie_pair(&freshness_headers, "pero_sso_nonce");
+    let freshness_url = url::Url::parse(&format!(
+        "http://pero.local{}",
+        freshness["redirect"].as_str().unwrap()
+    ))
+    .unwrap();
+    assert_eq!(freshness_url.path(), "/sso/mfa");
+    let freshness_resume = freshness_url
+        .query_pairs()
+        .find(|(name, _)| name == "redirect")
+        .unwrap()
+        .1;
     let code = user_center::service::security::totp(factor_secret, "auto-grant-admin")
         .unwrap()
         .generate(time::OffsetDateTime::now_utc().unix_timestamp() as u64)
@@ -603,10 +745,82 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .append_pair("action", "verify")
         .append_pair("code", &code)
         .append_pair("redirect", resume)
+        .append_pair(
+            "mfa_challenge",
+            challenge["data"]["mfa_verification"]["token"]
+                .as_str()
+                .unwrap(),
+        )
         .finish();
     let (verified, headers) = request_with_headers(&app, &cookie, "/sso/mfa", Some(form)).await;
     assert_eq!(verified["redirect"], resume);
     let session_cookie = cookie_pair(&headers, "pero_sso");
+    execute(
+        &db,
+        "UPDATE sso_sessions SET reauthenticated_at=now()-interval '2 minutes' WHERE user_id=$1 AND revoked_at IS NULL",
+        vec![user.into()],
+    )
+    .await
+    .unwrap();
+    let stale = request(
+        &app,
+        &format!("{session_cookie}; {freshness_nonce}"),
+        &freshness_resume,
+        None,
+    )
+    .await;
+    let callback = url::Url::parse(stale["redirect"].as_str().unwrap()).unwrap();
+    assert_eq!(callback.host_str(), Some("client.example.test"));
+    assert_eq!(callback.path(), "/callback");
+    assert_eq!(
+        callback.query_pairs().collect::<Vec<_>>(),
+        [
+            ("error".into(), "login_required".into()),
+            ("state".into(), "auto-grant-state".into()),
+        ]
+    );
+    let other_browser = format!("{session_cookie}; {other_cookie}");
+    let unbound_resume = app
+        .clone()
+        .oneshot(
+            Request::get("/oauth2/authorize/resume")
+                .header("cookie", &other_browser)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbound_resume.status(), axum::http::StatusCode::BAD_REQUEST);
+    let mismatch = request(&app, &other_browser, resume, None).await;
+    assert_eq!(mismatch["redirect"], "/account/applications");
+    let wrong_user = Uuid::now_v7();
+    execute(
+        &db,
+        "INSERT INTO users(id,username) VALUES($1,'wrong-mfa-user')",
+        vec![wrong_user.into()],
+    )
+    .await
+    .unwrap();
+    let (wrong_session, _) = state
+        .session_service()
+        .create(wrong_user, None, None, None, None)
+        .await
+        .unwrap();
+    let wrong_account = request(
+        &app,
+        &format!("pero_sso={wrong_session}; {other_cookie}"),
+        &other_resume,
+        None,
+    )
+    .await;
+    assert_eq!(wrong_account["redirect"], "/account/applications");
+    let other_entry = request(&app, &other_browser, &other_resume, None).await;
+    assert!(
+        other_entry["redirect"]
+            .as_str()
+            .unwrap()
+            .starts_with("/oauth2/authorize/tenant?")
+    );
     let entry = request(
         &app,
         &format!("{session_cookie}; {pending_cookie}"),
@@ -624,6 +838,36 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .append_pair("token", view["data"]["token"].as_str().unwrap())
         .append_pair("tenant_id", &workspace.id.to_string())
         .finish();
+    execute(
+        &db,
+        "UPDATE authorization_requests SET max_age=60 WHERE client_id=$1 AND client_state='workspace-choice'",
+        vec![client.into()],
+    )
+    .await
+    .unwrap();
+    let stale_choice =
+        "https://client.example.test/callback?error=login_required&state=workspace-choice";
+    assert_eq!(
+        request(&app, &cookie, choose, None).await["redirect"],
+        stale_choice
+    );
+    assert_eq!(
+        request(
+            &app,
+            &cookie,
+            "/oauth2/authorize/tenant",
+            Some(choice.clone())
+        )
+        .await["redirect"],
+        stale_choice
+    );
+    execute(
+        &db,
+        "UPDATE authorization_requests SET max_age=NULL WHERE client_id=$1 AND client_state='workspace-choice' AND tenant_id IS NULL",
+        vec![client.into()],
+    )
+    .await
+    .unwrap();
     let policy_change = db.begin().await.unwrap();
     let policy_pid: i32 = policy_change
         .query_one_raw(Statement::from_string(
@@ -663,6 +907,34 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     .await
     .unwrap();
     let entry = request_with_headers(&app, &cookie, "/oauth2/authorize/tenant", Some(choice)).await;
+    let consent_cookie = cookie_pair(&entry.1, "pero_sso_req").to_owned();
+    let consent_request = state
+        .cookie_factory()
+        .decode_auth_request(consent_cookie.split_once('=').unwrap().1)
+        .unwrap();
+    execute(
+        &db,
+        "UPDATE authorization_requests SET max_age=60 WHERE id=$1",
+        vec![consent_request.auth_request_id.into()],
+    )
+    .await
+    .unwrap();
+    let (stale_consent, headers) = request_with_headers(
+        &app,
+        &format!("{cookie}; {consent_cookie}"),
+        "/sso/consent",
+        None,
+    )
+    .await;
+    assert_eq!(stale_consent["redirect"], stale_choice);
+    assert_eq!(cookie_pair(&headers, "pero_sso_req"), "pero_sso_req=");
+    execute(
+        &db,
+        "UPDATE authorization_requests SET max_age=NULL WHERE id=$1",
+        vec![consent_request.auth_request_id.into()],
+    )
+    .await
+    .unwrap();
     let deny = consent_form(&app, &cookie, entry, "deny").await;
     assert!(
         user_app_access::Entity::find_by_id((user, application))
@@ -697,6 +969,16 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     policy_change.commit().await.unwrap();
     assert_eq!(
         denial.await.unwrap()["redirect"],
+        "/sso/error?code=invalid_request"
+    );
+    assert_eq!(
+        request(
+            &app,
+            &format!("{cookie}; {consent_cookie}"),
+            "/sso/consent",
+            None
+        )
+        .await["redirect"],
         "/sso/error?code=invalid_request"
     );
     execute(
@@ -777,9 +1059,14 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     )
     .await
     .unwrap();
-    user_center::service::tenant::set_status(&db, user, organization, "disabled")
-        .await
-        .unwrap();
+    user_center::service::tenant::set_status(
+        &db,
+        user_center::service::tenant::Actor::Account(&session, &state.config.sso),
+        organization,
+        "disabled",
+    )
+    .await
+    .unwrap();
     // Pause approval after it writes the access row, then reactivate another eligible workspace.
     let blocker = db.begin().await.unwrap();
     let blocker_pid: i32 = blocker
@@ -800,9 +1087,15 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         request(&approval_app, &approval_cookie, "/sso/consent", Some(allow)).await
     });
     let approval_pid = wait_for_lock(&db, blocker_pid).await;
-    let tenant_db = db.clone();
+    let tenant_state = state.clone();
     let activation = tokio::spawn(async move {
-        user_center::service::tenant::set_status(&tenant_db, user, organization, "active").await
+        user_center::service::tenant::set_status(
+            &tenant_state.db,
+            user_center::service::tenant::Actor::Account(&session, &tenant_state.config.sso),
+            organization,
+            "active",
+        )
+        .await
     });
     wait_for_lock(&db, approval_pid).await;
     blocker.commit().await.unwrap();

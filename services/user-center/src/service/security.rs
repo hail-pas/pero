@@ -1,9 +1,9 @@
-//! Fixed security policy; credentials never leave enrollment/recovery responses.
+//! Security checks and credential handling.
 use super::ManagementError;
+use crate::{config::SsoConfig, db::entity::sso_sessions};
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, FromQueryResult, Statement};
 use time::OffsetDateTime;
 use uuid::Uuid;
-pub const RECENT_SECONDS: i64 = 900;
 
 pub async fn execute<C: ConnectionTrait>(
     db: &C,
@@ -71,6 +71,32 @@ pub async fn factor<C: ConnectionTrait>(db: &C, user: Uuid) -> Result<Option<Fac
     Factor::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT pgp_sym_decrypt(secret_enc,current_setting('app.encrypt_key')) AS secret, pgp_sym_decrypt(pending_secret_enc,current_setting('app.encrypt_key')) AS pending_secret, setup_session,enabled, setup_expires_at,last_step,recovery_hashes,assisted_recovery_hash,assisted_recovery_expires_at FROM user_mfa WHERE user_id=$1", [user.into()])).one(db).await
 }
+
+#[derive(FromQueryResult)]
+pub(crate) struct EnrollmentStatus {
+    pub enabled: bool,
+    pub recovery_codes_remaining: i32,
+    pub pending_secret: Option<String>,
+}
+
+pub(crate) async fn enrollment_status<C: ConnectionTrait>(
+    db: &C,
+    user: Uuid,
+    setup_session: Option<Uuid>,
+    now: OffsetDateTime,
+) -> Result<Option<EnrollmentStatus>, DbErr> {
+    EnrollmentStatus::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT enabled, CASE WHEN enabled THEN cardinality(recovery_hashes) ELSE 0 END AS recovery_codes_remaining,
+            CASE WHEN setup_session=$2 AND setup_expires_at>$3
+                 THEN pgp_sym_decrypt(pending_secret_enc,current_setting('app.encrypt_key')) END AS pending_secret
+         FROM user_mfa WHERE user_id=$1",
+        [user.into(), setup_session.into(), now.into()],
+    ))
+    .one(db)
+    .await
+}
+
 pub fn totp(secret: &str, account: &str) -> Result<totp_rs::Totp, ManagementError> {
     let secret = totp_rs::Secret::try_from_base32(secret)
         .map_err(|_| ManagementError::Invalid("invalid_request"))?;
@@ -141,27 +167,90 @@ pub fn verified_step(f: &Factor, code: &str) -> Result<i64, ManagementError> {
     }
     Err(ManagementError::Invalid("invalid_mfa_code"))
 }
-pub async fn recent<C: ConnectionTrait>(
-    db: &C,
-    session: Uuid,
-    idle_ttl_seconds: u64,
-) -> Result<bool, DbErr> {
-    use crate::db::{entity::sso_sessions, helper::session::valid_query};
-    use sea_orm::{ColumnTrait, QueryFilter};
-    let now = OffsetDateTime::now_utc();
-    let s = valid_query(now, idle_ttl_seconds)
-        .filter(sso_sessions::Column::Id.eq(session))
-        .one(db)
-        .await?;
-    Ok(s.is_some_and(|s| {
-        !s.recovery_pending
-            && s.reauthenticated_at
-                .is_some_and(|at| at > now - time::Duration::seconds(RECENT_SECONDS))
-            && (!s.mfa_required
-                || s.mfa_verified_at
-                    .is_some_and(|at| at > now - time::Duration::seconds(RECENT_SECONDS)))
-    }))
+pub(super) fn within_max_age(
+    at: OffsetDateTime,
+    now: OffsetDateTime,
+    max_age_seconds: i64,
+) -> bool {
+    at <= now && now - at < time::Duration::seconds(max_age_seconds)
 }
+
+#[derive(Clone, Copy)]
+pub struct RecentAuthPolicy {
+    idle_ttl_seconds: u64,
+    primary_max_age_seconds: i64,
+    mfa_max_age_seconds: i64,
+}
+
+impl From<&SsoConfig> for RecentAuthPolicy {
+    fn from(config: &SsoConfig) -> Self {
+        Self {
+            idle_ttl_seconds: config.session_idle_ttl_seconds,
+            primary_max_age_seconds: config.primary_auth_max_age_seconds,
+            mfa_max_age_seconds: config.mfa_max_age_seconds,
+        }
+    }
+}
+
+impl RecentAuthPolicy {
+    pub(super) fn valid_sessions(
+        self,
+        now: OffsetDateTime,
+    ) -> sea_orm::Select<sso_sessions::Entity> {
+        crate::db::helper::session::valid_query(now, self.idle_ttl_seconds)
+    }
+
+    pub(crate) fn recent_primary(self, session: &sso_sessions::Model, now: OffsetDateTime) -> bool {
+        session
+            .reauthenticated_at
+            .is_some_and(|at| within_max_age(at, now, self.primary_max_age_seconds))
+    }
+
+    pub(crate) fn recent_mfa(self, session: &sso_sessions::Model, now: OffsetDateTime) -> bool {
+        session
+            .mfa_verified_at
+            .is_some_and(|at| within_max_age(at, now, self.mfa_max_age_seconds))
+    }
+
+    pub(crate) fn pending_oidc_proof(
+        self,
+        session: &sso_sessions::Model,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        session
+            .oidc_reauthenticated_at
+            .filter(|at| within_max_age(*at, now, self.primary_max_age_seconds))
+    }
+
+    pub(crate) fn allows_enrollment(
+        self,
+        session: &sso_sessions::Model,
+        now: OffsetDateTime,
+    ) -> bool {
+        session.recovery_pending
+            || self.recent_primary(session, now)
+            || self.pending_oidc_proof(session, now).is_some()
+    }
+
+    pub fn allows_sensitive(self, session: &sso_sessions::Model, now: OffsetDateTime) -> bool {
+        !session.recovery_pending
+            && self.recent_primary(session, now)
+            && (!session.mfa_required || self.recent_mfa(session, now))
+    }
+
+    pub(super) fn require_sensitive(
+        self,
+        session: &sso_sessions::Model,
+        now: OffsetDateTime,
+    ) -> Result<(), ManagementError> {
+        if self.allows_sensitive(session, now) {
+            Ok(())
+        } else {
+            Err(ManagementError::Invalid("reauth_required"))
+        }
+    }
+}
+
 pub async fn codes<C: ConnectionTrait>(db: &C, user: Uuid) -> Result<Vec<String>, DbErr> {
     let codes: Vec<_> = (0..8)
         .map(|_| pero_utils::crypto::generate_nonce())

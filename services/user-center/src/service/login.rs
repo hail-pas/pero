@@ -13,7 +13,7 @@ pub enum PasswordLoginError {
     ServiceUnavailable,
     InvalidCredentials,
     AccountLocked,
-    InternalError(String),
+    InternalError,
 }
 
 pub struct LoginService<'a> {
@@ -142,6 +142,7 @@ impl<'a> LoginService<'a> {
         identifier_type: &str,
         identifier: &str,
         password: &str,
+        expected_user: Option<Uuid>,
     ) -> Result<String, PasswordLoginError> {
         let identifier = identifier.trim();
         self.check_rate_limit(ip, identifier).await?;
@@ -150,11 +151,11 @@ impl<'a> LoginService<'a> {
             match crate::db::helper::user::find_by_identifier(self.db, identifier_type, identifier)
                 .await
             {
-                Ok(Some(u)) => u,
-                Ok(None) => return Err(PasswordLoginError::InvalidCredentials),
+                Ok(Some(u)) if expected_user.is_none_or(|id| id == u.id) => u,
+                Ok(_) => return Err(PasswordLoginError::InvalidCredentials),
                 Err(e) => {
                     tracing::error!("User query error: {e}");
-                    return Err(PasswordLoginError::InternalError(e.to_string()));
+                    return Err(PasswordLoginError::InternalError);
                 }
             };
 
@@ -189,7 +190,7 @@ impl<'a> LoginService<'a> {
             .await
             .map_err(|e| {
                 tracing::error!("Session create error: {e}");
-                PasswordLoginError::InternalError(e.to_string())
+                PasswordLoginError::InternalError
             })?;
 
         self.clear_failures(user.id).await;

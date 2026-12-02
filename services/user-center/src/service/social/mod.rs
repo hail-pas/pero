@@ -29,6 +29,24 @@ pub struct SocialLoginService<'a> {
     oauth2_config: &'a crate::config::OAuth2Config,
 }
 
+pub enum LoginFlow<'a> {
+    Login,
+    Authorize {
+        request: &'a crate::db::entity::authorization_requests::Model,
+        select_account: bool,
+    },
+    AccountLink {
+        user_id: Uuid,
+        session_id: Uuid,
+    },
+    Reauthenticate {
+        session_id: Uuid,
+    },
+    MfaRecovery {
+        session_id: Uuid,
+    },
+}
+
 pub enum SocialLoginError {
     ProviderNotFound,
     ProviderMisconfigured,
@@ -50,6 +68,7 @@ pub enum IdentityResolution {
 pub enum LoginPurpose {
     Login,
     ExistingAccount,
+    BoundAccount(Uuid),
     Registration,
 }
 
@@ -89,9 +108,9 @@ pub enum SocialLinkError {
 }
 
 pub struct PreparedLoginState {
-    pub state_token: String,
     pub state_hash: String,
     pub authorize_url: String,
+    pub ttl_seconds: u64,
 }
 
 pub struct ValidatedCallbackState {

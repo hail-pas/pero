@@ -77,10 +77,10 @@ impl<'a> OAuthService<'a> {
     pub(crate) async fn validate_pending_authorization(
         &self,
         request: &authorization_requests::Model,
-    ) -> Result<(), OAuthError> {
+    ) -> Result<oauth_clients::Model, OAuthError> {
         let client = pending_client(self.db, request, false).await?;
         self.validate_app(&client).await?;
-        Ok(())
+        Ok(client)
     }
 
     /// Keep the callback and application policy stable until the request mutation commits.
@@ -274,7 +274,7 @@ impl<'a> OAuthService<'a> {
             .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?
             .ok_or(OAuthError::AccessDenied)?;
 
-        if !crate::db::helper::session::app_query(
+        let live_session = crate::db::helper::session::app_query(
             OffsetDateTime::now_utc(),
             self.sso_config.session_idle_ttl_seconds,
             request.app_id,
@@ -285,10 +285,8 @@ impl<'a> OAuthService<'a> {
         .one(&txn)
         .await
         .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?
-        .is_some_and(|live_session| !opened_access || live_session.mfa_verified_at.is_some())
-        {
-            return Err(OAuthError::AccessDenied);
-        }
+        .filter(|live_session| !opened_access || live_session.mfa_verified_at.is_some())
+        .ok_or(OAuthError::AccessDenied)?;
 
         if !super::tenant_context::lock_context(&txn, session.user_id, request.tenant_id)
             .await
@@ -341,12 +339,12 @@ impl<'a> OAuthService<'a> {
         if requires_reauthentication(
             auth_request.prompt.as_deref(),
             auth_request.max_age,
-            session.authenticated_at,
-            session.created_at,
+            live_session.reauthenticated_at,
+            live_session.created_at,
             auth_request.created_at,
             now,
         ) {
-            return Err(OAuthError::AccessDenied);
+            return Err(OAuthError::LoginRequired);
         }
 
         let tenant = match (access.app.system, auth_request.tenant_id) {
@@ -511,7 +509,10 @@ impl<'a> OAuthService<'a> {
     }
 
     /// 将 authorization_request ID 存入 Redis（短命 pending），返回 nonce 作为 cookie 值
-    pub async fn store_pending_request(&self, auth_request_id: Uuid) -> Result<String, OAuthError> {
+    pub(crate) async fn store_pending_request(
+        &self,
+        pending: PendingReqValue,
+    ) -> Result<String, OAuthError> {
         let nonce = pero_utils::crypto::generate_nonce();
         let key = pending_req
             .key_with_ttl(
@@ -525,64 +526,41 @@ impl<'a> OAuthService<'a> {
             })?;
 
         self.cache
-            .set(
-                key,
-                &PendingReqValue {
-                    auth_request_id: auth_request_id.to_string(),
-                },
-            )
+            .set(key, &pending)
             .await
             .map_err(OAuthError::Internal)?;
 
         Ok(nonce)
     }
 
-    pub async fn pending_request_requires_login(
+    pub(crate) async fn active_authorization_request(
         &self,
-        nonce: &str,
-        session: &SsoSession,
-    ) -> Result<bool, AppError> {
-        let Some(value) = self.cache.get(pending_req.key(nonce)?).await? else {
-            return Ok(false);
-        };
-        let id = Uuid::parse_str(&value.auth_request_id).map_err(|_| {
-            AppError::bad_request("invalid_pending_request", "Invalid pending request")
-        })?;
-        let request = authorization_requests::Entity::find_by_id(id)
+        request_id: Uuid,
+    ) -> Result<Option<authorization_requests::Model>, sea_orm::DbErr> {
+        let request = authorization_requests::Entity::find_by_id(request_id)
             .one(self.db)
-            .await
-            .map_err(crate::db::error::to_app_error)?;
-        Ok(request.is_some_and(|request| {
-            requires_reauthentication(
-                request.prompt.as_deref(),
-                request.max_age,
-                session.authenticated_at,
-                session.created_at,
-                request.created_at,
-                OffsetDateTime::now_utc(),
-            )
+            .await?;
+        Ok(request.filter(|request| {
+            request.completed_at.is_none() && request.expires_at > OffsetDateTime::now_utc()
         }))
     }
 
-    /// 消费 pending request（Redis GETDEL），返回 authorization_request ID
-    pub async fn consume_pending_request(&self, nonce: &str) -> Result<Option<Uuid>, AppError> {
-        let key = pending_req.key(nonce)?;
-        let value = self.cache.take(key).await?;
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        Uuid::parse_str(&value.auth_request_id)
-            .map(Some)
-            .map_err(|e| {
-                AppError::bad_request("invalid_pending_request", "Invalid pending request")
-                    .with_source(e)
-            })
+    /// Atomically consume the authorization continuation (Redis GETDEL).
+    pub(crate) async fn consume_pending_request(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<PendingReqValue>, AppError> {
+        self.cache.take(pending_req.key(nonce)?).await
     }
 
-    pub async fn has_pending_request(&self, nonce: &str) -> Result<bool, AppError> {
-        let key = pending_req.key(nonce)?;
-        let value: Option<PendingReqValue> = self.cache.get(key).await?;
-        Ok(value.is_some())
+    pub(crate) async fn pending_request(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<PendingReqValue>, AppError> {
+        let Ok(key) = pending_req.key(nonce) else {
+            return Ok(None);
+        };
+        self.cache.get(key).await
     }
 }
 
@@ -647,6 +625,7 @@ pub enum OAuthError {
     InvalidRedirectUri,
     InvalidScope(String),
     AccessDenied,
+    LoginRequired,
     InteractionRequired,
     Internal(AppError),
 }
@@ -664,6 +643,9 @@ impl From<OAuthError> for AppError {
             OAuthError::AccessDenied => {
                 AppError::forbidden("access_denied", "Access denied to this application")
             }
+            OAuthError::LoginRequired => {
+                AppError::bad_request("login_required", "Primary authentication expired")
+            }
             OAuthError::InteractionRequired => {
                 AppError::bad_request("interaction_required", "Device confirmation required")
             }
@@ -676,26 +658,42 @@ pub fn has_prompt(prompt: Option<&str>, expected: &str) -> bool {
     prompt.is_some_and(|p| p.split_whitespace().any(|value| value == expected))
 }
 
+pub(crate) fn requires_credential_time(request: &authorization_requests::Model) -> bool {
+    has_prompt(request.prompt.as_deref(), "login") || request.max_age.is_some()
+}
+
+pub(crate) fn request_requires_login(
+    request: &authorization_requests::Model,
+    session: &SsoSession,
+) -> bool {
+    requires_reauthentication(
+        request.prompt.as_deref(),
+        request.max_age,
+        session.reauthenticated_at,
+        session.created_at,
+        request.created_at,
+        OffsetDateTime::now_utc(),
+    )
+}
+
 pub fn requires_reauthentication(
     prompt: Option<&str>,
     max_age: Option<i64>,
-    authenticated_at: OffsetDateTime,
+    credential_at: Option<OffsetDateTime>,
     session_created_at: OffsetDateTime,
     requested_at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> bool {
     if (has_prompt(prompt, "login") || max_age == Some(0))
         && (session_created_at < requested_at
-            || authenticated_at.unix_timestamp() < requested_at.unix_timestamp())
+            || credential_at.is_none_or(|at| at.unix_timestamp() < requested_at.unix_timestamp()))
     {
         return true;
     }
     max_age.is_some_and(|age| {
         age > 0
-            && now
-                .unix_timestamp()
-                .saturating_sub(authenticated_at.unix_timestamp())
-                > age
+            && credential_at
+                .is_none_or(|at| now.unix_timestamp().saturating_sub(at.unix_timestamp()) > age)
     })
 }
 
@@ -710,7 +708,7 @@ mod tests {
         assert!(requires_reauthentication(
             Some("login consent"),
             None,
-            old,
+            Some(old),
             old,
             request,
             request
@@ -718,7 +716,7 @@ mod tests {
         assert!(requires_reauthentication(
             None,
             Some(0),
-            old,
+            Some(old),
             old,
             request,
             request
@@ -726,7 +724,7 @@ mod tests {
         assert!(requires_reauthentication(
             Some("none"),
             Some(10),
-            old,
+            Some(old),
             old,
             request,
             request
@@ -734,7 +732,7 @@ mod tests {
         assert!(!requires_reauthentication(
             None,
             Some(60),
-            old,
+            Some(old),
             old,
             request,
             request
@@ -742,21 +740,37 @@ mod tests {
         assert!(!requires_reauthentication(
             Some("login"),
             Some(0),
-            fresh,
+            Some(fresh),
             fresh,
             request,
             fresh + time::Duration::seconds(10)
         ));
         assert!(!requires_reauthentication(
-            None, None, old, old, request, request
+            None, None, None, old, request, request
         ));
         assert!(requires_reauthentication(
             None,
             Some(1),
-            fresh,
+            Some(fresh),
             fresh,
             request,
             fresh + time::Duration::seconds(2)
+        ));
+        assert!(requires_reauthentication(
+            Some("none"),
+            Some(60),
+            None,
+            fresh,
+            request,
+            fresh
+        ));
+        assert!(requires_reauthentication(
+            Some("login"),
+            None,
+            None,
+            fresh,
+            request,
+            fresh
         ));
     }
 }

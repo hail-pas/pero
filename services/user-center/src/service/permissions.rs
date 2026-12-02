@@ -258,7 +258,7 @@ fn validate(g: &Grants) -> Result<(), ManagementError> {
 #[derive(Clone)]
 pub struct Actor {
     pub session: crate::state::session::SsoSession,
-    pub idle_ttl_seconds: u64,
+    pub recent_auth: sec::RecentAuthPolicy,
 }
 pub async fn authorize(
     db: &sea_orm::DatabaseTransaction,
@@ -273,21 +273,24 @@ pub async fn authorize(
         .one(db)
         .await?
         .ok_or(ManagementError::Invalid("forbidden"))?;
-    if user.status != crate::db::enums::UserStatus::Active
-        || user.deleted_at.is_some()
-        || !sec::mfa_enabled(db, user.id).await?
-        || !sec::recent(db, actor.session.id, actor.idle_ttl_seconds).await?
+    if user.status != crate::db::enums::UserStatus::Active || !sec::mfa_enabled(db, user.id).await?
     {
         return Err(ManagementError::Invalid("forbidden"));
     }
-    // recent() validates expiry/revocation; bind its row to this user and require MFA assurance.
-    let session = crate::db::entity::sso_sessions::Entity::find_by_id(actor.session.id)
+    use crate::db::entity::sso_sessions;
+    let now = time::OffsetDateTime::now_utc();
+    let policy = actor.recent_auth;
+    let session = policy
+        .valid_sessions(now)
+        .filter(sso_sessions::Column::Id.eq(actor.session.id))
+        .filter(sso_sessions::Column::UserId.eq(user.id))
+        .lock_shared()
         .one(db)
-        .await?
-        .ok_or(ManagementError::Invalid("forbidden"))?;
-    if session.user_id != user.id || session.mfa_verified_at.is_none() {
+        .await?;
+    let Some(session) = session.filter(|s| s.mfa_required) else {
         return Err(ManagementError::Invalid("forbidden"));
-    }
+    };
+    policy.require_sensitive(&session, time::OffsetDateTime::now_utc())?;
     load(db, user.id).await
 }
 pub async fn require_super(

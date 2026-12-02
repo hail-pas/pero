@@ -121,8 +121,7 @@ pub async fn update(
     util::management_response(
         crate::service::admin::update_role(
             &state.db,
-            &admin.session,
-            state.config.sso.session_idle_ttl_seconds,
+            &admin.actor(&state),
             &input.username,
             &input.role,
         )

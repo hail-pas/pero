@@ -80,7 +80,9 @@ impl<'a> TokenIssuer<'a> {
                 client_identifier: &self.client.identifier,
                 nonce: claims.nonce,
                 tenant_id: tenant_id.as_deref(),
-                auth_time: Some(session.authenticated_at.unix_timestamp()),
+                auth_time: session
+                    .reauthenticated_at
+                    .map(time::OffsetDateTime::unix_timestamp),
                 at_hash: Some(&access_hash),
                 c_hash: Some(&code_hash),
                 user: &id_user,

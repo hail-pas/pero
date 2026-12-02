@@ -27,6 +27,21 @@ pub(crate) async fn extract_browser_session(
     state: &AppState,
     jar: &CookieJar,
 ) -> Result<Option<crate::db::entity::sso_sessions::Model>, StatusCode> {
+    Ok(extract_browser_account(state, jar)
+        .await?
+        .map(|(session, _)| session))
+}
+
+pub(crate) async fn extract_browser_account(
+    state: &AppState,
+    jar: &CookieJar,
+) -> Result<
+    Option<(
+        crate::db::entity::sso_sessions::Model,
+        crate::db::entity::users::Model,
+    )>,
+    StatusCode,
+> {
     use crate::db::{
         entity::{sso_sessions, users},
         enums::UserStatus,
@@ -50,6 +65,6 @@ pub(crate) async fn extract_browser_session(
     })?;
     Ok(row.and_then(|(s, u)| {
         u.filter(|u| u.deleted_at.is_none() && u.status == UserStatus::Active)
-            .map(|_| s)
+            .map(|u| (s, u))
     }))
 }

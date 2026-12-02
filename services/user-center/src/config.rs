@@ -25,6 +25,9 @@ pub struct SsoConfig {
     pub session_ttl_seconds: u64,
     pub session_idle_ttl_seconds: u64,
     pub session_touch_interval_seconds: u64,
+    pub mfa_challenge_ttl_seconds: i64,
+    pub primary_auth_max_age_seconds: i64,
+    pub mfa_max_age_seconds: i64,
     pub cookie_secure: bool,
     pub cookie_same_site: String,
     pub cookie_domain: String,
@@ -40,6 +43,9 @@ impl Default for SsoConfig {
             session_ttl_seconds: 86400,
             session_idle_ttl_seconds: 1800,
             session_touch_interval_seconds: 0,
+            mfa_challenge_ttl_seconds: 300,
+            primary_auth_max_age_seconds: 1800,
+            mfa_max_age_seconds: 1800,
             cookie_secure: false,
             cookie_same_site: "Lax".to_owned(),
             cookie_domain: String::new(),
@@ -66,6 +72,17 @@ impl Validatable for SsoConfig {
             "range",
             "touch interval must not exceed 30 seconds or 1% of idle TTL",
         )?;
+        pero_validate_core::min(
+            self.mfa_challenge_ttl_seconds,
+            1,
+            "sso.mfa_challenge_ttl_seconds",
+        )?;
+        pero_validate_core::min(
+            self.primary_auth_max_age_seconds,
+            1,
+            "sso.primary_auth_max_age_seconds",
+        )?;
+        pero_validate_core::min(self.mfa_max_age_seconds, 1, "sso.mfa_max_age_seconds")?;
         pero_validate_core::not_blank(&self.cookie_same_site, "sso.cookie_same_site")?;
         pero_validate_core::one_of(
             &self.cookie_same_site.as_str(),

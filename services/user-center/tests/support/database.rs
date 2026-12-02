@@ -48,6 +48,16 @@ impl DatabaseFixture {
     }
 }
 
+#[allow(dead_code)]
+pub async fn account_session(
+    state: &user_center::state::app::AppState,
+    user: Uuid,
+) -> user_center::state::session::SsoSession {
+    let sessions = state.session_service();
+    let (raw, _) = sessions.create(user, None, None, None, None).await.unwrap();
+    sessions.validate(&raw).await.unwrap().unwrap()
+}
+
 /// Real authenticated administrator for service-level mutation tests.
 #[allow(dead_code)]
 pub async fn management_actor(db: &DatabaseConnection) -> user_center::service::permissions::Actor {
@@ -86,9 +96,13 @@ pub async fn management_actor(db: &DatabaseConnection) -> user_center::service::
             user_id: user,
             identity_id: None,
             created_at: time::OffsetDateTime::now_utc(),
-            authenticated_at: time::OffsetDateTime::now_utc(),
+            reauthenticated_at: Some(time::OffsetDateTime::now_utc()),
         },
-        idle_ttl_seconds: 3600,
+        recent_auth: (&user_center::config::SsoConfig {
+            session_idle_ttl_seconds: 3600,
+            ..Default::default()
+        })
+            .into(),
     }
 }
 

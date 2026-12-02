@@ -3,6 +3,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use uuid::Uuid;
 
+use crate::cache::{PendingReqStep, PendingReqValue};
 use crate::db::entity::authorization_requests;
 use crate::db::entity::users;
 use crate::db::enums::{CodeChallengeMethod, OauthClientType, UserStatus};
@@ -247,13 +248,14 @@ async fn authorize_request(
             return Err(params.redirect_err("login_required", None));
         };
 
+        let now = time::OffsetDateTime::now_utc();
         if crate::service::oauth::requires_reauthentication(
             params.prompt.as_deref(),
             params.max_age,
-            session.authenticated_at,
+            session.reauthenticated_at,
             session.created_at,
-            time::OffsetDateTime::now_utc(),
-            time::OffsetDateTime::now_utc(),
+            now,
+            now,
         ) {
             return Err(params.redirect_err("login_required", None));
         }
@@ -320,6 +322,19 @@ async fn authorize_request(
             return Err(params.redirect_err("consent_required", None));
         }
 
+        if crate::service::app_session::needs_confirmation(
+            &state.db,
+            session.user_id,
+            app.id,
+            session.id,
+            state.config.sso.session_idle_ttl_seconds,
+        )
+        .await
+        .map_err(|_| OAuthError::Unavailable)?
+        {
+            return Err(params.redirect_err("interaction_required", None));
+        }
+
         // 所有检查通过：创建 auth_request → 生成 code → 302
         let auth_request = oauth
             .create_authorization_request(CreateAuthorizationRequestParams {
@@ -338,23 +353,14 @@ async fn authorize_request(
             })
             .await?;
 
-        if crate::service::app_session::needs_confirmation(
-            &state.db,
-            session.user_id,
-            client.app_id,
-            session.id,
-            state.config.sso.session_idle_ttl_seconds,
-        )
-        .await
-        .map_err(|_| OAuthError::Unavailable)?
-        {
-            return Err(params.redirect_err("interaction_required", None));
-        }
         let code = match oauth
             .issue_auth_code_with_consent(auth_request.id, &session, false, false)
             .await
         {
             Ok(code) => code,
+            Err(crate::service::oauth::OAuthError::LoginRequired) => {
+                return Err(params.redirect_err("login_required", None));
+            }
             Err(crate::service::oauth::OAuthError::InteractionRequired) => {
                 return Err(params.redirect_err("interaction_required", None));
             }
@@ -407,17 +413,10 @@ async fn authorize_request(
     resolve_authorization(&state, &jar, &auth_request).await
 }
 
-/// GET /oauth2/authorize/resume
-///
-/// 登录成功后的恢复入口：
-/// login/social callback → 302 到此接口 → consume nonce cookie → 加载 auth_request →
-/// 进入 resolve_authorization
-///
-/// 安全设计：不直接从 URL 读取 request_id，而是通过 nonce cookie
-/// 消费 Redis pending request 获取 auth_request_id，防止 request_id 被枚举
+/// 登录或 MFA 完成后，校验签名续办凭据和浏览器 nonce，再恢复原授权请求。
 #[derive(serde::Deserialize)]
 pub struct ResumeQuery {
-    enrollment: Option<String>,
+    continuation: Option<String>,
 }
 
 pub async fn resume(
@@ -426,22 +425,19 @@ pub async fn resume(
     Query(query): Query<ResumeQuery>,
 ) -> Result<(CookieJar, Response), OAuthError> {
     let target = query
-        .enrollment
+        .continuation
         .as_deref()
-        .map(|raw| {
-            crate::web::login_flow::enrollment_continuation(&state, raw)
-                .ok_or_else(|| OAuthError::BadRequest("Invalid registration continuation".into()))
-        })
-        .transpose()?;
-    if let Some(target) = target
-        .as_ref()
-        .filter(|target| !target.matches_session(&state, &jar))
+        .and_then(|raw| crate::web::login_flow::authorization_continuation(&state, raw))
+        .ok_or_else(|| OAuthError::BadRequest("Invalid authorization continuation".into()))?;
+    if !target
+        .matches_session(&state, &jar)
+        .await
+        .map_err(|_| OAuthError::Unavailable)?
     {
-        let uri = crate::web::login_flow::enrollment_fallback(&state, target, None).await;
+        let uri = crate::web::login_flow::authorization_fallback(&state, &target, None).await;
         return Ok((jar, Redirect::to(&uri).into_response()));
     }
-    let expected_request = target.as_ref().map(|target| target.request_id);
-    let request = take_pending_authorization(&state, &jar, expected_request).await;
+    let request = take_pending_authorization(&state, &jar, &target).await;
     let jar = if request.is_ok() {
         let cookies = state.cookie_factory();
         jar.add(cookies.clear_cookie(&cookies.nonce_cookie_name()))
@@ -450,33 +446,34 @@ pub async fn resume(
     };
     let result = match request {
         Ok(request) => {
-            let require_session = target
-                .as_ref()
-                .is_some_and(|target| target.requires_session());
-            resolve_pending_authorization(&state, &jar, &request, require_session).await
+            let session = if target.requires_session() {
+                SessionRequirement::Bound
+            } else {
+                SessionRequirement::Optional
+            };
+            resolve_authorization_inner(&state, &jar, &request, session).await
         }
         Err(error) => Err(error),
     };
     match result {
-        Err(OAuthError::BadRequest(_)) if let Some(target) = target => {
-            let uri = crate::web::login_flow::enrollment_fallback(&state, &target, None).await;
+        Err(OAuthError::BadRequest(_)) => {
+            let uri = crate::web::login_flow::authorization_fallback(&state, &target, None).await;
             Ok((jar, Redirect::to(&uri).into_response()))
         }
         result => result,
     }
 }
 
-pub(super) async fn resolve_pending_authorization(
+pub(crate) async fn resolve_pending_authorization(
     state: &AppState,
     jar: &CookieJar,
     request: &authorization_requests::Model,
-    require_session: bool,
 ) -> Result<(CookieJar, Response), OAuthError> {
     state
         .oauth_service()
         .validate_pending_authorization(request)
         .await?;
-    resolve_authorization_inner(state, jar, request, require_session).await
+    resolve_authorization_inner(state, jar, request, SessionRequirement::Bound).await
 }
 
 pub(super) fn pending_form_error(error: crate::service::oauth::OAuthError) -> Box<Response> {
@@ -491,47 +488,39 @@ pub(super) fn pending_form_error(error: crate::service::oauth::OAuthError) -> Bo
 async fn take_pending_authorization(
     state: &AppState,
     jar: &CookieJar,
-    expected_request: Option<Uuid>,
+    continuation: &crate::web::login_flow::AuthorizationContinuation,
 ) -> Result<authorization_requests::Model, OAuthError> {
     let nonce_name = state.cookie_factory().nonce_cookie_name();
     let nonce = jar
         .get(&nonce_name)
         .ok_or_else(|| OAuthError::BadRequest("Missing authentication nonce".into()))?;
 
-    // Check a bound continuation before consuming the nonce for a different request.
-    let prefetched = if let Some(id) = expected_request {
-        Some(
-            crate::web::sso::register::active_request(state, jar)
-                .await
-                .map_err(|_| OAuthError::Unavailable)?
-                .filter(|request| request.id == id)
-                .ok_or_else(|| {
-                    OAuthError::BadRequest("Registration authorization changed or expired".into())
-                })?,
-        )
-    } else {
-        None
-    };
-    let id = state
-        .oauth_service()
-        .consume_pending_request(nonce.value())
+    let oauth = state.oauth_service();
+    // Leave a different tab's nonce intact.
+    let pending = oauth
+        .pending_request(nonce.value())
         .await
         .map_err(OAuthError::Internal)?
-        .ok_or_else(|| OAuthError::BadRequest("Invalid or expired pending request".into()))?;
-    let request = if let Some(request) = prefetched {
-        if request.id != id {
-            return Err(OAuthError::BadRequest(
-                "Registration authorization changed".into(),
-            ));
-        }
-        request
-    } else {
-        authorization_requests::Entity::find_by_id(id)
-            .one(&state.db)
+        .filter(|pending| continuation.matches_pending(pending))
+        .ok_or_else(|| OAuthError::BadRequest("Pending authorization changed or expired".into()))?;
+    if let PendingReqStep::Login {
+        expected_user: Some(user_id),
+        ..
+    } = pending.step
+        && !crate::web::session::extract_browser_session(state, jar)
             .await
-            .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?
-            .ok_or_else(|| OAuthError::BadRequest("Authorization request not found".into()))?
-    };
+            .map_err(|_| OAuthError::Unavailable)?
+            .is_some_and(|session| session.user_id == user_id)
+    {
+        return Err(OAuthError::BadRequest(
+            "Authorization account changed".into(),
+        ));
+    }
+    let request = authorization_requests::Entity::find_by_id(pending.auth_request_id)
+        .one(&state.db)
+        .await
+        .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?
+        .ok_or_else(|| OAuthError::BadRequest("Authorization request not found".into()))?;
     if request.completed_at.is_some() {
         return Err(OAuthError::BadRequest(
             "Authorization request already completed".into(),
@@ -542,6 +531,14 @@ async fn take_pending_authorization(
             "Authorization request expired".into(),
         ));
     }
+    // Keep retryable database failures from consuming the browser's continuation.
+    oauth.validate_pending_authorization(&request).await?;
+    oauth
+        .consume_pending_request(nonce.value())
+        .await
+        .map_err(OAuthError::Internal)?
+        .filter(|value| value == &pending)
+        .ok_or_else(|| OAuthError::BadRequest("Invalid or expired pending request".into()))?;
     Ok(request)
 }
 
@@ -558,14 +555,30 @@ pub(crate) async fn resolve_authorization(
     jar: &CookieJar,
     auth_request: &authorization_requests::Model,
 ) -> Result<(CookieJar, Response), OAuthError> {
-    resolve_authorization_inner(state, jar, auth_request, false).await
+    resolve_authorization_inner(state, jar, auth_request, SessionRequirement::Optional).await
+}
+
+#[derive(PartialEq, Eq)]
+enum SessionRequirement {
+    Optional,
+    Bound,
+}
+
+/// Build an OIDC error response after validating the pending client's callback.
+pub(crate) fn login_required(request: &authorization_requests::Model) -> OAuthError {
+    OAuthError::redirect(
+        &request.redirect_uri,
+        "login_required",
+        None,
+        request.client_state.as_deref(),
+    )
 }
 
 async fn resolve_authorization_inner(
     state: &AppState,
     jar: &CookieJar,
     auth_request: &authorization_requests::Model,
-    require_session: bool,
+    session_requirement: SessionRequirement,
 ) -> Result<(CookieJar, Response), OAuthError> {
     let session = extract_session(state, jar)
         .await
@@ -580,7 +593,7 @@ async fn resolve_authorization_inner(
         ));
     }
     let Some(session) = session else {
-        if require_session {
+        if session_requirement == SessionRequirement::Bound {
             return Err(OAuthError::BadRequest(
                 "Authorization session expired".into(),
             ));
@@ -588,14 +601,11 @@ async fn resolve_authorization_inner(
         return pending_redirect(state, jar, auth_request.id).await;
     };
 
-    if crate::service::oauth::requires_reauthentication(
-        auth_request.prompt.as_deref(),
-        auth_request.max_age,
-        session.authenticated_at,
-        session.created_at,
-        auth_request.created_at,
-        time::OffsetDateTime::now_utc(),
-    ) {
+    if crate::service::oauth::request_requires_login(auth_request, &session) {
+        if session_requirement == SessionRequirement::Bound {
+            // Return to the client if primary authentication expires during an account-bound step.
+            return Ok((jar.clone(), login_required(auth_request).into_response()));
+        }
         return pending_redirect(state, jar, auth_request.id).await;
     }
 
@@ -677,7 +687,7 @@ async fn resolve_authorization_inner(
         } else {
             "/account/security"
         };
-        return resume_after_mfa(state, jar, auth_request.id, target).await;
+        return resume_after_mfa(state, jar, auth_request, session.user_id, target).await;
     }
 
     let bound_request;
@@ -730,6 +740,9 @@ async fn resolve_authorization_inner(
                 );
                 return Ok((jar.clone(), Redirect::to(&redirect).into_response()));
             }
+            Err(crate::service::oauth::OAuthError::LoginRequired) => {
+                return Ok((jar.clone(), login_required(auth_request).into_response()));
+            }
             Err(crate::service::oauth::OAuthError::InteractionRequired) => {}
             Err(error) => return Err(error.into()),
         }
@@ -759,12 +772,32 @@ async fn resolve_authorization_inner(
 pub(super) async fn resume_after_mfa(
     state: &AppState,
     jar: &CookieJar,
-    request_id: Uuid,
+    request: &authorization_requests::Model,
+    user_id: Uuid,
     target: &str,
 ) -> Result<(CookieJar, Response), OAuthError> {
-    // MFA rotates the browser session, so resume through the pending OAuth nonce.
-    let (jar, _) = pending_redirect(state, jar, request_id).await?;
-    let redirect = crate::web::account::mfa::redirect_to(target, "/oauth2/authorize/resume");
+    // MFA rotates the session. Keep the OAuth request and account bound through the rotation.
+    use crate::web::login_flow::{ContinuationSession, authorization_resume_target};
+    let resume = authorization_resume_target(
+        state,
+        request,
+        None,
+        Some(ContinuationSession::User(user_id)),
+    )
+    .map_err(|error| {
+        tracing::error!(%error, "Failed to sign MFA authorization continuation");
+        OAuthError::Unavailable
+    })?;
+    let jar = set_pending_request(
+        state,
+        jar,
+        PendingReqValue {
+            auth_request_id: request.id,
+            step: PendingReqStep::Mfa { user_id },
+        },
+    )
+    .await?;
+    let redirect = crate::web::account::mfa::redirect_to(target, &resume);
     Ok((jar, redirect.into_response()))
 }
 
@@ -792,8 +825,38 @@ pub(crate) async fn pending_redirect(
     jar: &CookieJar,
     auth_request_id: Uuid,
 ) -> Result<(CookieJar, Response), OAuthError> {
-    let oauth = state.oauth_service();
-    let nonce = oauth.store_pending_request(auth_request_id).await?;
+    pending_login_redirect(state, jar, auth_request_id, None, false).await
+}
+
+pub(super) async fn pending_login_redirect(
+    state: &AppState,
+    jar: &CookieJar,
+    auth_request_id: Uuid,
+    expected_user: Option<Uuid>,
+    select_account: bool,
+) -> Result<(CookieJar, Response), OAuthError> {
+    let jar = set_pending_request(
+        state,
+        jar,
+        PendingReqValue {
+            auth_request_id,
+            step: PendingReqStep::Login {
+                expected_user,
+                select_account,
+            },
+        },
+    )
+    .await?;
+    let target = crate::web::sso::login::authorization_login_url(auth_request_id);
+    Ok((jar, Redirect::to(&target).into_response()))
+}
+
+async fn set_pending_request(
+    state: &AppState,
+    jar: &CookieJar,
+    pending: PendingReqValue,
+) -> Result<CookieJar, OAuthError> {
+    let nonce = state.oauth_service().store_pending_request(pending).await?;
     let cookies = state.cookie_factory();
     let nonce_name = cookies.nonce_cookie_name();
     let cookie = cookies.build_short_lived_cookie(
@@ -801,10 +864,7 @@ pub(crate) async fn pending_redirect(
         &nonce,
         state.config.oauth2.authorization_request_ttl_seconds,
     );
-    Ok((
-        jar.clone().add(cookie),
-        Redirect::to("/sso/login").into_response(),
-    ))
+    Ok(jar.clone().add(cookie))
 }
 
 /// 将 validator 校验错误转换为 OAuthError

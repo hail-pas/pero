@@ -58,10 +58,9 @@ type TenantPage = ViewEnvelope<
 
 export function Tenants({
   page,
-  mutate,
   ask,
   editor,
-}: { page: TenantPage } & Actions) {
+}: { page: TenantPage } & Pick<Actions, "ask" | "editor">) {
   useLocale();
   const { view, data } = page;
   const navigate = useNavigate();

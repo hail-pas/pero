@@ -50,8 +50,7 @@ pub async fn protect_last_super_admin<C: ConnectionTrait>(
 }
 pub async fn update_role(
     db: &DatabaseConnection,
-    actor: &SsoSession,
-    idle_ttl_seconds: u64,
+    actor: &super::permissions::Actor,
     username: &str,
     role: &str,
 ) -> Result<(), ManagementError> {
@@ -59,14 +58,7 @@ pub async fn update_role(
         return Err(ManagementError::Invalid("invalid_request"));
     }
     let txn = db.begin().await?;
-    let access = super::permissions::authorize(
-        &txn,
-        &super::permissions::Actor {
-            session: actor.clone(),
-            idle_ttl_seconds,
-        },
-    )
-    .await?;
+    let access = super::permissions::authorize(&txn, actor).await?;
     if !access.super_admin {
         return Err(ManagementError::Invalid("forbidden"));
     }
@@ -80,7 +72,7 @@ pub async fn update_role(
         .one(&txn)
         .await?
         .ok_or(ManagementError::Invalid("not_found"))?;
-    if user.id == actor.user_id {
+    if user.id == actor.session.user_id {
         return Err(ManagementError::Invalid("cannot_change_own_admin_role"));
     }
     super::password::PasswordIdentityService::lock_user(&txn, user.id).await?;
@@ -117,18 +109,18 @@ pub async fn update_role(
     Ok(())
 }
 
-/// Call inside a transaction under the policy lock for administrative security interventions.
+/// Authorize administrative security interventions under the same policy as other writes.
 pub async fn require_recent_super_admin(
     db: &sea_orm::DatabaseTransaction,
     actor: &SsoSession,
     config: &crate::config::SsoConfig,
 ) -> Result<(), ManagementError> {
-    super::account_security::lock_account_session(db, actor, config).await?;
-    if sec::role(db, actor.user_id).await?.as_deref() != Some("super_admin") {
-        return Err(ManagementError::Invalid("forbidden"));
-    }
-    if !sec::recent(db, actor.id, config.session_idle_ttl_seconds).await? {
-        return Err(ManagementError::Invalid("reauth_required"));
-    }
-    Ok(())
+    super::permissions::require_super(
+        db,
+        &super::permissions::Actor {
+            session: actor.clone(),
+            recent_auth: config.into(),
+        },
+    )
+    .await
 }

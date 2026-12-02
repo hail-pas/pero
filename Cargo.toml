@@ -64,7 +64,7 @@ time = { version = "0.3.55", features = ["serde-well-known"] }
 ipnetwork = { version = "0.21", features = ["serde"] }
 
 # Database
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-postgres", "with-uuid", "with-time", "with-json", "with-ipnetwork"] }
 
 # Logging

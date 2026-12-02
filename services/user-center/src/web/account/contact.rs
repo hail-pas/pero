@@ -2,11 +2,13 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 
-use crate::db::enums::ContactChangeType;
 use crate::service::contact::{ContactChannel, ContactError, ContactVerificationService};
+use crate::service::security::RecentAuthPolicy;
 use crate::state::app::AppState;
 use crate::web::session::extract_session;
 use pero_api_axum::{json_ok, json_ok_with_data, json_ok_with_error};
+
+use super::mfa::{pending_session_target, pending_target, redirect_to};
 
 #[derive(Debug, serde::Deserialize)]
 pub struct SendVerifyForm {
@@ -80,15 +82,35 @@ pub async fn verify_contact(
 
     let session = match extract_session(&state, &jar).await {
         Ok(Some(s)) => s,
-        Ok(None) => return json_ok_with_error("unauthorized"),
+        Ok(None) => {
+            return redirect_to("/account/login", &contact_verification_url(&form.nonce))
+                .into_response();
+        }
         Err(status) => return status.into_response(),
     };
 
     let svc = ContactVerificationService::new(&state);
     match svc.verify_contact(&session, &form.nonce, &form.code).await {
         Ok(_) => json_ok(),
+        Err(ContactError::ReauthenticationRequired) => {
+            redirect_to("/account/reauth", &contact_verification_url(&form.nonce)).into_response()
+        }
+        Err(ContactError::Unauthorized) => match pending_target(&state, &jar).await {
+            Ok(target) => redirect_to(
+                target.unwrap_or("/account/login"),
+                &contact_verification_url(&form.nonce),
+            )
+            .into_response(),
+            Err(response) => *response,
+        },
         Err(e) => contact_error_response(&e),
     }
+}
+
+fn contact_verification_url(nonce: &str) -> String {
+    let mut target = "/account/profile/verify-contact".to_owned();
+    pero_utils::encode::append_query_param(&mut target, "nonce", nonce);
+    target
 }
 
 pub async fn verify_contact_get(
@@ -96,49 +118,42 @@ pub async fn verify_contact_get(
     jar: CookieJar,
     axum::extract::Query(query): axum::extract::Query<VerifyContactQuery>,
 ) -> Response {
-    let session = match extract_session(&state, &jar).await {
-        Ok(Some(s)) => s,
+    let (session, user) = match crate::web::session::extract_browser_account(&state, &jar).await {
+        Ok(Some(account)) => account,
         Ok(None) => {
-            let mut target = "/account/profile/verify-contact".to_owned();
-            pero_utils::encode::append_query_param(&mut target, "nonce", &query.nonce);
-            let mut login = "/account/login".to_owned();
-            pero_utils::encode::append_query_param(&mut login, "redirect", &target);
-            return Redirect::to(&login).into_response();
+            return redirect_to("/account/login", &contact_verification_url(&query.nonce))
+                .into_response();
         }
         Err(status) => return status.into_response(),
     };
 
     let svc = ContactVerificationService::new(&state);
 
-    let req = match svc.load_pending_request(&query.nonce).await {
+    let req = match svc
+        .load_pending_request(session.user_id, &query.nonce)
+        .await
+    {
         Ok(Some(r)) => r,
         Ok(None) => return Redirect::to("/account/profile").into_response(),
         Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
-    if req.user_id != session.user_id {
-        return Redirect::to("/account/profile").into_response();
+    match pending_session_target(&state, &session).await {
+        Ok(Some(target)) => {
+            return redirect_to(target, &contact_verification_url(&query.nonce)).into_response();
+        }
+        Ok(None) => {}
+        Err(response) => return *response,
     }
 
-    if req.expires_at < time::OffsetDateTime::now_utc() {
-        return Redirect::to("/account/profile").into_response();
+    let channel = ContactChannel::from(&req.change_type);
+    if channel.current_value(&user) != Some(req.new_value.as_str())
+        && !RecentAuthPolicy::from(&state.config.sso)
+            .allows_sensitive(&session, time::OffsetDateTime::now_utc())
+    {
+        return redirect_to("/account/reauth", &contact_verification_url(&query.nonce))
+            .into_response();
     }
-
-    let user = match svc.load_active_user(session.user_id).await {
-        Ok(u) => u,
-        Err(ContactError::UserNotFound) => return Redirect::to("/account/login").into_response(),
-        Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-
-    let masked_value = match req.change_type {
-        ContactChangeType::Email => ContactChannel::Email.mask(&req.new_value),
-        ContactChangeType::Phone => ContactChannel::Phone.mask(&req.new_value),
-    };
-
-    let change_type_label = match req.change_type {
-        ContactChangeType::Email => "email",
-        ContactChangeType::Phone => "phone",
-    };
 
     let layout = match super::dto::AccountLayout::from_user(&state.db, &user).await {
         Ok(layout) => layout,
@@ -150,8 +165,8 @@ pub async fn verify_contact_get(
     let tpl = crate::web::account::dto::VerifyContactView {
         layout,
         csrf_token,
-        change_type: change_type_label.to_owned(),
-        masked_value,
+        change_type: channel.key().to_owned(),
+        masked_value: channel.mask(&req.new_value),
         nonce: req.nonce,
     };
     (jar, pero_api_axum::form::view("VerifyContactView", tpl)).into_response()
@@ -195,22 +210,7 @@ async fn send_current_contact_verification(
         Err(status) => return status.into_response(),
     };
 
-    let svc = ContactVerificationService::new(state);
-    let user = match svc.load_active_user(session.user_id).await {
-        Ok(u) => u,
-        Err(e) => return contact_error_response(&e),
-    };
-
-    let value = match channel.current_value(&user) {
-        Some(v) => v.to_owned(),
-        None => return json_ok_with_error(no_value_error(channel)),
-    };
-
-    if channel.is_verified(&user) {
-        return json_ok_with_error("already_verified");
-    }
-
-    create_and_send_contact_request(state, &svc, &session, channel, value).await
+    create_and_send_contact_request(state, &session, channel, None).await
 }
 
 async fn change_contact(
@@ -238,37 +238,32 @@ async fn change_contact(
         Err(status) => return status.into_response(),
     };
 
-    let svc = ContactVerificationService::new(state);
-    let user = match svc.load_active_user(session.user_id).await {
-        Ok(u) => u,
-        Err(e) => return contact_error_response(&e),
-    };
-
-    if channel.current_value(&user) == Some(new_value.as_str()) {
-        return json_ok_with_error(same_value_error(channel));
-    }
-
-    create_and_send_contact_request(state, &svc, &session, channel, new_value).await
+    create_and_send_contact_request(state, &session, channel, Some(new_value)).await
 }
 
 async fn create_and_send_contact_request(
     state: &AppState,
-    svc: &ContactVerificationService<'_>,
     session: &crate::state::session::SsoSession,
     channel: ContactChannel,
-    value: String,
+    new_value: Option<String>,
 ) -> Response {
     if !state.config.notification.available(channel.key()) {
         return crate::web::util::management_response(Err(
             crate::service::ManagementError::Invalid("notification_disabled"),
         ));
     }
+    let svc = ContactVerificationService::new(state);
     if let Err(e) = svc.check_rate_limit(session.user_id, channel.key()).await {
         return contact_error_response(&e);
     }
 
     let (_, nonce) = match svc
-        .create_contact_request(session, channel, value, Some(&state.config.sso.base_url))
+        .create_contact_request(
+            session,
+            channel,
+            new_value,
+            Some(&state.config.sso.base_url),
+        )
         .await
     {
         Ok(r) => r,
@@ -278,24 +273,10 @@ async fn create_and_send_contact_request(
     json_ok_with_data(serde_json::json!({"nonce": nonce}))
 }
 
-fn no_value_error(channel: ContactChannel) -> &'static str {
-    match channel {
-        ContactChannel::Email => "no_email",
-        ContactChannel::Phone => "no_phone",
-    }
-}
-
 fn required_error(channel: ContactChannel) -> &'static str {
     match channel {
         ContactChannel::Email => "email_required",
         ContactChannel::Phone => "phone_required",
-    }
-}
-
-fn same_value_error(channel: ContactChannel) -> &'static str {
-    match channel {
-        ContactChannel::Email => "same_email",
-        ContactChannel::Phone => "same_phone",
     }
 }
 
@@ -306,33 +287,31 @@ fn format_error(channel: ContactChannel) -> &'static str {
     }
 }
 
-fn contact_error_to_json(e: &ContactError) -> &'static str {
-    match e {
-        ContactError::Unauthorized => "unauthorized",
-        ContactError::UserNotFound => "user_not_found",
+fn contact_error_response(e: &ContactError) -> Response {
+    let code = match e {
+        ContactError::Unauthorized => {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({"error":"unauthorized"})),
+            )
+                .into_response();
+        }
+        ContactError::ReauthenticationRequired => {
+            return crate::web::util::management_response(Err(
+                crate::service::ManagementError::Invalid("reauth_required"),
+            ));
+        }
+        ContactError::ServiceUnavailable | ContactError::SendFailed => {
+            return crate::web::util::dependency_error("Contact verification unavailable");
+        }
+        ContactError::Internal(error) => return crate::web::util::dependency_error(error),
+        ContactError::Invalid(code) => code,
         ContactError::SamePendingValue => "same_pending_value",
         ContactError::ContactTaken => "contact_taken",
         ContactError::RateLimited => "rate_limited",
-        ContactError::ServiceUnavailable => "service_unavailable",
         ContactError::InvalidNonce => "invalid_nonce",
         ContactError::InvalidCode => "invalid_code",
         ContactError::CodeExpired => "code_expired",
-        ContactError::SendFailed => "send_failed",
-        ContactError::Internal(_) => "internal_error",
-    }
-}
-
-fn contact_error_response(e: &ContactError) -> Response {
-    match e {
-        ContactError::Unauthorized => (
-            axum::http::StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({"error":"unauthorized"})),
-        )
-            .into_response(),
-        ContactError::ServiceUnavailable | ContactError::SendFailed => {
-            crate::web::util::dependency_error("Contact verification unavailable")
-        }
-        ContactError::Internal(error) => crate::web::util::dependency_error(error),
-        _ => json_ok_with_error(contact_error_to_json(e)),
-    }
+    };
+    json_ok_with_error(code)
 }

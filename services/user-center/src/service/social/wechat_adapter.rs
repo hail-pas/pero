@@ -12,11 +12,7 @@ pub struct WechatAdapter;
 fn check_error(json: &Value) -> Result<(), String> {
     let errcode = json.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
     if errcode != 0 {
-        let errmsg = json
-            .get("errmsg")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown wechat error");
-        Err(format!("wechat api error {errcode}: {errmsg}"))
+        Err(format!("wechat api error {errcode}"))
     } else {
         Ok(())
     }

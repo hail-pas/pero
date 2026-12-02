@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 pub async fn change(
     db: &DatabaseConnection,
-    actor: Uuid,
+    actor: super::tenant::Actor<'_>,
     tenant: Uuid,
     app: Uuid,
     action: &str,
@@ -18,17 +18,12 @@ pub async fn change(
     txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "SELECT id FROM apps WHERE id=$1 AND status='active' AND NOT system AND tenant_mode IN ('organization','both') AND organization_access='restricted' FOR SHARE",
         [app.into()])).await?.ok_or(Error::Invalid("invalid_app"))?;
-    txn.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT id FROM tenants WHERE id=$1 AND kind='organization' AND status='active' FOR UPDATE",
-        [tenant.into()],
-    ))
-    .await?
-    .ok_or(Error::Invalid("not_found"))?;
-    let owner = txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT 1 FROM tenant_members m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1 AND m.user_id=$2 AND m.role='owner' AND m.status='active' AND u.status='active' AND u.deleted_at IS NULL",
-        [tenant.into(),actor.into()])).await?.is_some();
-    if !owner {
+    let actor = actor.authorize(&txn, Some(tenant)).await?.id;
+    let organization = super::tenant::get(&txn, actor, tenant).await?;
+    if organization.status != "active" {
+        return Err(Error::Invalid("not_found"));
+    }
+    if organization.role != "owner" {
         return Err(Error::Invalid("forbidden"));
     }
     if action == "request" {

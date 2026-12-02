@@ -61,10 +61,8 @@ impl<'a> SocialLoginService<'a> {
     pub async fn prepare_login_state(
         &self,
         provider: &ip::Model,
-        provider_code: &str,
-        auth_request_id: Option<Uuid>,
         redirect: &str,
-        binding: Option<(Uuid, Uuid)>,
+        flow: LoginFlow<'_>,
     ) -> Result<PreparedLoginState, SocialLoginError> {
         crate::service::provider::validate_configuration(
             provider,
@@ -86,42 +84,62 @@ impl<'a> SocialLoginService<'a> {
 
         let nonce =
             (provider.kind == IdentityProviderKind::Oidc).then(pero_utils::crypto::generate_nonce);
-        let mut force_login = false;
-        let mut reauthenticate_after = None;
-        if let Some(id) = auth_request_id {
-            let request = crate::db::entity::authorization_requests::Entity::find_by_id(id)
-                .one(self.db)
-                .await
-                .map_err(|e| SocialLoginError::Internal(e.to_string()))?
-                .ok_or(SocialLoginError::InvalidState)?;
-            force_login = crate::service::oauth::has_prompt(request.prompt.as_deref(), "login")
-                || request.max_age.is_some();
-            if force_login {
-                reauthenticate_after = Some(request.created_at.unix_timestamp());
-            }
-            if force_login && provider.kind != IdentityProviderKind::Oidc {
-                return Err(SocialLoginError::ProviderMisconfigured);
-            }
-        }
-        let social_value = crate::cache::key::SocialStateValue {
+        let mut social_value = crate::cache::key::SocialStateValue {
             reauth_session: None,
+            mfa_recovery_session: None,
             redirect: pero_utils::redirect::safe_site_redirect(redirect, "/account/profile"),
-            auth_request_id: auth_request_id.map(|id| id.to_string()),
+            auth_request_id: None,
             provider_id: provider.id.to_string(),
             nonce: nonce.clone(),
             code_verifier: pkce.as_ref().map(|p| p.code_verifier.clone()),
-            reauthenticate_after,
-            account_link: binding,
+            reauthenticate_after: None,
+            account_link: None,
         };
-
-        if let Ok(key) = social_state.key_with_ttl(
-            Duration::from_secs(self.oauth2_config.authorization_request_ttl_seconds),
-            &state_hash,
-        ) {
-            self.cache
-                .set(key, &social_value)
-                .await
-                .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+        let authorization_ttl = self.oauth2_config.authorization_request_ttl_seconds;
+        let ttl_seconds = match &flow {
+            LoginFlow::Reauthenticate { .. } | LoginFlow::MfaRecovery { .. } => {
+                authorization_ttl.min(300)
+            }
+            LoginFlow::AccountLink { .. } => {
+                authorization_ttl.min(self.oauth2_config.auth_code_ttl_seconds)
+            }
+            _ => authorization_ttl,
+        };
+        let select_account = matches!(
+            flow,
+            LoginFlow::Authorize {
+                select_account: true,
+                ..
+            }
+        ) && nonce.is_some();
+        match flow {
+            LoginFlow::Login => {}
+            LoginFlow::Authorize { request, .. } => {
+                social_value.auth_request_id = Some(request.id.to_string());
+                if crate::service::oauth::requires_credential_time(request) {
+                    social_value.reauthenticate_after = Some(request.created_at.unix_timestamp());
+                }
+            }
+            LoginFlow::AccountLink {
+                user_id,
+                session_id,
+            } => {
+                social_value.account_link = Some((user_id, session_id));
+            }
+            LoginFlow::Reauthenticate { session_id } => {
+                social_value.reauth_session = Some(session_id);
+                social_value.reauthenticate_after =
+                    Some(time::OffsetDateTime::now_utc().unix_timestamp());
+            }
+            LoginFlow::MfaRecovery { session_id } => {
+                social_value.mfa_recovery_session = Some(session_id);
+                social_value.reauthenticate_after =
+                    Some(time::OffsetDateTime::now_utc().unix_timestamp());
+            }
+        }
+        let force_login = social_value.reauthenticate_after.is_some();
+        if force_login && provider.kind != IdentityProviderKind::Oidc {
+            return Err(SocialLoginError::ProviderMisconfigured);
         }
 
         let auth_endpoint = provider.authorization_endpoint.as_deref().unwrap_or("");
@@ -132,7 +150,7 @@ impl<'a> SocialLoginService<'a> {
         }
 
         let client_id = provider.client_id.as_deref().unwrap_or("");
-        let redirect_uri = helper::social_callback_url(&self.sso_config.base_url, provider_code);
+        let redirect_uri = helper::social_callback_url(&self.sso_config.base_url, &provider.code);
         let provider_scopes = provider.scopes.join(" ");
 
         let adapter = Self::adapter_for(&provider.kind);
@@ -141,22 +159,38 @@ impl<'a> SocialLoginService<'a> {
             client_id: client_id.to_owned(),
             redirect_uri,
             scope: provider_scopes,
-            state: state_token.clone(),
+            state: state_token,
             code_challenge: pkce.map(|p| p.code_challenge),
         });
 
         if let Some(nonce) = nonce {
             pero_utils::encode::append_query_param(&mut authorize_url, "nonce", &nonce);
         }
+        let prompt = match (force_login, select_account) {
+            (true, true) => Some("login select_account"),
+            (true, false) => Some("login"),
+            (false, true) => Some("select_account"),
+            (false, false) => None,
+        };
+        if let Some(prompt) = prompt {
+            pero_utils::encode::append_query_param(&mut authorize_url, "prompt", prompt);
+        }
         if force_login {
-            pero_utils::encode::append_query_param(&mut authorize_url, "prompt", "login");
             pero_utils::encode::append_query_param(&mut authorize_url, "max_age", "0");
         }
 
+        let key = social_state
+            .key_with_ttl(Duration::from_secs(ttl_seconds), &state_hash)
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+        self.cache
+            .set(key, &social_value)
+            .await
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+
         Ok(PreparedLoginState {
-            state_token,
             state_hash,
             authorize_url,
+            ttl_seconds,
         })
     }
 
@@ -269,7 +303,8 @@ impl<'a> SocialLoginService<'a> {
         let authenticated_at = oidc_claims
             .as_ref()
             .and_then(|claims| claims.get("auth_time")?.as_i64())
-            .and_then(|value| time::OffsetDateTime::from_unix_timestamp(value).ok());
+            .and_then(|value| time::OffsetDateTime::from_unix_timestamp(value).ok())
+            .map(|at| at.min(time::OffsetDateTime::now_utc()));
         if let Some(claims) = oidc_claims
             && claims.get("sub").and_then(serde_json::Value::as_str)
                 != Some(adapter_info.sub.as_str())
@@ -385,6 +420,10 @@ impl<'a> SocialLoginService<'a> {
         if let Some(identity) = existing {
             if purpose == LoginPurpose::Registration {
                 return Ok(IdentityResolution::AlreadyBound);
+            }
+            if matches!(purpose, LoginPurpose::BoundAccount(user_id) if identity.user_id != user_id)
+            {
+                return Ok(IdentityResolution::NeedsRegistration);
             }
             let user = users::Entity::find_by_id(identity.user_id)
                 .one(self.db)

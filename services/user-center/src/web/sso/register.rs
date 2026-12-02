@@ -103,18 +103,16 @@ fn signing_key(state: &AppState) -> &[u8] {
         .as_bytes()
 }
 
-pub(super) async fn login_registration_url(
+pub(super) fn login_registration_url(
     state: &AppState,
-    jar: &CookieJar,
+    request: Option<&authorization_requests::Model>,
 ) -> Result<String, crate::service::ManagementError> {
-    let Some(request) = active_request(state, jar)
-        .await?
-        .filter(|request| request.diagnostic_session_id.is_none())
-    else {
+    let Some(request) = request.filter(|request| request.diagnostic_session_id.is_none()) else {
         return Ok("/sso/register?entry=platform".to_owned());
     };
-    let source = crate::web::login_flow::sign_enrollment_continuation(state, &request, None, None)
-        .map_err(|_| crate::service::ManagementError::Invalid("enrollment_unavailable"))?;
+    let source =
+        crate::web::login_flow::sign_authorization_continuation(state, request, None, None)
+            .map_err(|_| crate::service::ManagementError::Invalid("enrollment_unavailable"))?;
     let mut url = "/sso/register?entry=application".to_owned();
     pero_utils::encode::append_query_param(&mut url, "source", &source);
     Ok(url)
@@ -235,27 +233,10 @@ pub(crate) async fn active_request(
     state: &AppState,
     jar: &CookieJar,
 ) -> Result<Option<authorization_requests::Model>, crate::service::ManagementError> {
-    let cookies = state.cookie_factory();
-    let Some(cookie) = jar.get(&cookies.nonce_cookie_name()) else {
-        return Ok(None);
-    };
-    let Ok(key) = crate::cache::key::pending_req.key(cookie.value()) else {
-        return Ok(None);
-    };
-    let Some(value) = state
-        .cache
-        .get::<crate::cache::key::PendingReqValue>(key)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let Ok(id) = Uuid::parse_str(&value.auth_request_id) else {
-        return Ok(None);
-    };
-    Ok(authorization_requests::Entity::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .filter(|r| r.completed_at.is_none() && r.expires_at > time::OffsetDateTime::now_utc()))
+    let (_, pending) = super::login::pending_authorization(state, jar.clone()).await?;
+    Ok(pending
+        .filter(|pending| pending.expected_user.is_none())
+        .map(|pending| pending.request))
 }
 
 pub(crate) fn tenant_token(jar: &CookieJar) -> Option<&str> {
@@ -312,7 +293,8 @@ pub async fn get(
         let Some(source) = query
             .source
             .as_deref()
-            .and_then(|value| crate::web::login_flow::enrollment_continuation(&state, value))
+            .and_then(|value| crate::web::login_flow::authorization_continuation(&state, value))
+            .filter(|source| !source.requires_session())
         else {
             return render(&state, jar, None, "enrollment_request_expired").await;
         };
@@ -335,9 +317,12 @@ pub async fn get(
             }
             Ok(Some(_)) => render(&state, jar, None, "enrollment_flow_changed").await,
             Ok(None) => {
-                let target =
-                    crate::web::login_flow::enrollment_fallback(&state, &source, Some("expired"))
-                        .await;
+                let target = crate::web::login_flow::authorization_fallback(
+                    &state,
+                    &source,
+                    Some("expired"),
+                )
+                .await;
                 (jar, Redirect::to(&target)).into_response()
             }
             Err(e) => util::management_response(Err(e)),
@@ -357,7 +342,6 @@ async fn render_current(state: &AppState, jar: CookieJar, error: &str) -> Respon
         Ok(request) => request,
         Err(e) => return util::management_response(Err(e)),
     };
-    let app = request.as_ref().map(|r| r.app_id);
     if request.is_none()
         && flow_token(&jar).is_none()
         && progress_claim(state, &jar).is_none()
@@ -374,7 +358,7 @@ async fn render_current(state: &AppState, jar: CookieJar, error: &str) -> Respon
     } else {
         error
     };
-    render(state, jar, app, error).await
+    render(state, jar, request.as_ref(), error).await
 }
 
 pub(crate) async fn application_context_cookie(
@@ -442,7 +426,12 @@ pub(crate) async fn enter_enrollment(state: &AppState, jar: CookieJar, token: St
     (jar, Redirect::to("/sso/register")).into_response()
 }
 
-async fn render(state: &AppState, jar: CookieJar, app: Option<Uuid>, error: &str) -> Response {
+async fn render(
+    state: &AppState,
+    jar: CookieJar,
+    request: Option<&authorization_requests::Model>,
+    error: &str,
+) -> Response {
     let mut can_act = false;
     let progress = progress_claim(state, &jar);
     let row = if let Some(token) = flow_token(&jar) {
@@ -480,7 +469,10 @@ async fn render(state: &AppState, jar: CookieJar, app: Option<Uuid>, error: &str
         jar
     };
     let may_disclose = can_act || progress.as_ref().is_some_and(|p| p.verified);
-    let app = row.as_ref().map(|r| r.app_id).unwrap_or(app);
+    let app = row
+        .as_ref()
+        .map(|r| r.app_id)
+        .unwrap_or_else(|| request.map(|request| request.app_id));
     let terminal = row.as_ref().is_some_and(|r| {
         matches!(
             r.status.as_str(),
@@ -547,7 +539,8 @@ async fn render(state: &AppState, jar: CookieJar, app: Option<Uuid>, error: &str
             && !entry_blocked
     };
     let providers = if offer_providers {
-        match registration_providers(state, row.as_ref().and_then(|r| r.provider_id)).await {
+        match registration_providers(state, row.as_ref().and_then(|r| r.provider_id), request).await
+        {
             Ok(v) => v,
             Err(e) => return util::dependency_error(e),
         }
@@ -676,22 +669,20 @@ async fn render(state: &AppState, jar: CookieJar, app: Option<Uuid>, error: &str
 async fn registration_providers(
     state: &AppState,
     only: Option<Uuid>,
+    request: Option<&authorization_requests::Model>,
 ) -> Result<Vec<super::dto::SocialProvider>, sea_orm::DbErr> {
     let providers = crate::service::provider::enabled_social(&state.db).await?;
     Ok(providers
         .into_iter()
         .filter(|p| {
             only.is_none_or(|id| p.id == id)
+                && super::utility::supports_authorization(&p.kind, request)
                 && p.settings
                     .get("allow_registration")
                     .and_then(|v| v.as_bool())
                     == Some(true)
         })
-        .map(|p| super::dto::SocialProvider {
-            key: p.code,
-            name: p.name,
-            icon: String::new(),
-        })
+        .map(Into::into)
         .collect())
 }
 
@@ -772,7 +763,7 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
     let closed = policy.emergency_stop || (existing.is_none() && policy.mode == "closed");
     let providers =
         if invite.status == "pending" && !closed && existing.is_none() && session.is_none() {
-            match registration_providers(state, None).await {
+            match registration_providers(state, None, None).await {
                 Ok(v) => v,
                 Err(e) => return util::dependency_error(e),
             }
@@ -967,6 +958,7 @@ async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
                     .then_some(enrollment::EnrollmentResult {
                         user_id: session.user_id,
                         identity: None,
+                        authenticated_at: None,
                         app_id: invite.app_id,
                         client_id: invite.client_id,
                         auth_request_id: None,
@@ -1105,7 +1097,9 @@ pub async fn post(
         && let Some(request) = &request
         && !has_registration(&state, &jar)
     {
-        return match crate::web::login_flow::enrollment_resume_target(&state, request, None, None) {
+        return match crate::web::login_flow::authorization_resume_target(
+            &state, request, None, None,
+        ) {
             Ok(uri) => (clear_flow(jar), Redirect::to(&uri)).into_response(),
             Err(error) => util::dependency_error(error),
         };
@@ -1119,7 +1113,7 @@ pub async fn post(
     if input.action == "resend" {
         return match claim {
             Some(claim) => match enrollment::resend(&state, claim.id, claim.verified).await {
-                Ok(()) => render(&state, jar, app, "").await,
+                Ok(()) => render(&state, jar, request.as_ref(), "").await,
                 Err(e) => util::management_response(Err(e)),
             },
             None => util::management_response(Err(crate::service::ManagementError::Invalid(
@@ -1136,18 +1130,18 @@ pub async fn post(
             };
             match enrollment::verify(&state, token).await {
                 Ok(id) => match with_progress(&state, jar, id, true) {
-                    Ok(jar) => render(&state, jar, app, "").await,
+                    Ok(jar) => render(&state, jar, request.as_ref(), "").await,
                     Err(error) => util::management_response(Err(error)),
                 },
                 Err(crate::service::ManagementError::Invalid("enrollment_unavailable")) => {
-                    render(&state, jar, app, "").await
+                    render(&state, jar, request.as_ref(), "").await
                 }
                 Err(error) => util::management_response(Err(error)),
             }
         }
         "finalize" => {
             let Some(token) = flow_token(&jar) else {
-                return render(&state, jar, app, "").await;
+                return render(&state, jar, request.as_ref(), "").await;
             };
             let session = match registration_session(&state, &jar).await {
                 Ok(session) => session,
@@ -1179,7 +1173,7 @@ pub async fn post(
                     .await
                 }
                 Err(crate::service::ManagementError::Invalid("enrollment_unavailable")) => {
-                    render(&state, jar, app, "").await
+                    render(&state, jar, request.as_ref(), "").await
                 }
                 Err(error) => util::management_response(Err(error)),
             }
@@ -1232,7 +1226,7 @@ pub async fn post(
                 Ok(jar) => jar,
                 Err(e) => return util::management_response(Err(e)),
             };
-            render(&state, jar, app, "").await
+            render(&state, jar, request.as_ref(), "").await
         }
         _ => util::management_response(Err(crate::service::ManagementError::Invalid(
             "invalid_request",
@@ -1257,6 +1251,7 @@ pub async fn social(
         provider,
         subject: info.sub.clone(),
         proved_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        authenticated_at: info.authenticated_at,
         app,
         enrollment_id: None,
     };
