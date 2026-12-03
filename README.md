@@ -40,7 +40,7 @@ UI 源码与公共资源位于 `frontend/`。本地配置示例让 Rust 服务�
 
 已有本地数据库、Redis、密钥及 `services/user-center/config/local.toml` 配置并完成迁移和 bootstrap 后，可在仓库根目录执行 `make dev`。命令构建前端并启动 user-center，默认通过 `http://127.0.0.1:8080` 查看，按 Ctrl+C 停止；数据库和 Redis 使用本地配置中的地址。此命令只监听本机回环地址，不重复初始化数据。
 
-本机通过 `scripts/build-docker-image.sh` 构建并导出 Linux amd64 镜像。服务器加载镜像后，在 `/root/projects/pero/runtime` 运行 Docker Compose。首次部署、更新与回退见 [Linux Docker 部署指南](deploy/pero/README.md)。
+GitHub Actions 在 `main` 检查通过后构建 Linux amd64 镜像，并通过 SSH 发布到阿里云 ECS 上的 Docker Compose。[自动发布配置](deploy/pero/README.md#github-actions-自动发布) · [手动部署和回退](deploy/pero/README.md)
 
 本地开发、发布和 CI 的脚本清单见 [脚本说明](scripts/README.md)。
 

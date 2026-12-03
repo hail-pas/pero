@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test private-config packaging without Docker, Rust, Zig, or storage access."""
+"""Test config packaging and release scripts without real Docker or storage access."""
 
 import gzip
 import hashlib
@@ -335,6 +335,77 @@ elif args[:2]==['image','save']:
         self.assertEqual(Path(str(self.archive) + ".sha256").read_bytes(), checksum)
         self.assertEqual(self.image_env.read_bytes(), previous_env)
         self.assertEqual(list((self.root / "deploy").glob(".pero-image.*")), [])
+
+
+class ProductionDeployTest(unittest.TestCase):
+    def test_ssh_loads_image_and_starts_compose(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "pero's runtime"
+            release = root / "deploy"
+            bin_dir = root / "bin"
+            for directory in (runtime / "config", release / "pero", bin_dir):
+                directory.mkdir(parents=True)
+
+            (runtime / "compose.yaml").write_text("# previous Compose\n")
+            (runtime / ".env").write_text("PERO_IMAGE_TAG=git-0123456789ab\n")
+            config = runtime / "config/production.toml"
+            config.write_text("# existing production config\n")
+            compose = ROOT / "deploy/pero/compose.yaml"
+            shutil.copy2(compose, release / "pero/compose.yaml")
+            image_env = "PERO_IMAGE_TAG=git-abcdef123456\n"
+            (release / "pero-image.env").write_text(image_env)
+            archive = release / "pero-user-center-linux-amd64.tar.gz"
+            archive.write_bytes(b"fixture image")
+            archive.with_suffix(".gz.sha256").write_text(
+                f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
+            )
+
+            ssh = bin_dir / "ssh"
+            ssh.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "os.execv('/bin/sh', ['sh', '-c', sys.argv[-1]])\n"
+            )
+            docker = bin_dir / "docker"
+            docker.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                'if [ "$1" = image ]; then test -s "$4"; fi\n'
+                'printf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"\n'
+            )
+            for executable in (ssh, docker):
+                executable.chmod(0o755)
+            calls = root / "docker.log"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/deploy-docker-over-ssh.py"), str(release)],
+                env={
+                    **os.environ,
+                    "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                    "FAKE_DOCKER_LOG": str(calls),
+                    "PERO_SSH_HOST": "fixture",
+                    "PERO_SSH_USER": "fixture",
+                    "PERO_SSH_PRIVATE_KEY": "fixture",
+                    "PERO_SSH_KNOWN_HOSTS": "fixture",
+                    "PERO_DEPLOY_DIR": str(runtime),
+                },
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((runtime / ".env").read_text(), image_env)
+            self.assertEqual((runtime / "compose.yaml").read_bytes(), compose.read_bytes())
+            self.assertEqual(config.read_text(), "# existing production config\n")
+            image_load, compose_up = calls.read_text().splitlines()
+            self.assertTrue(image_load.startswith("image load -i .pero-incoming."))
+            self.assertEqual(
+                compose_up,
+                "compose --env-file .env -f compose.yaml up -d --no-build "
+                "--wait --wait-timeout 120 pero",
+            )
+            self.assertEqual(list(runtime.glob(".pero-incoming.*")), [])
 
 
 class InitializeTest(unittest.TestCase):
