@@ -129,7 +129,9 @@ test("registration completion and flow reset cannot run together", async ({
   await page.goto("/sso/register");
   const finalize = page.getByRole("button", { name: "创建账号" });
   const reset = page.getByRole("button", { name: "退出本次注册流程" });
-  await page.getByRole("textbox", { name: "用户名", exact: true }).fill("member");
+  await page
+    .getByRole("textbox", { name: "用户名", exact: true })
+    .fill("member");
   await page.getByLabel(/^密码\s*\*?$/).fill("ValidPass123!");
   await finalize.click();
   await expect(reset).toBeDisabled();
@@ -300,7 +302,9 @@ test("phone registration localizes verification, approval, and an unknown resend
   ).toBeVisible();
 });
 
-test("stale manual invitations direct the user to the administrator", async ({ page }) => {
+test("stale manual invitations direct the user to the administrator", async ({
+  page,
+}) => {
   await mock(page, {
     "/sso/register": {
       view: "EnrollmentView",
@@ -317,7 +321,9 @@ test("stale manual invitations direct the user to the administrator", async ({ p
   });
   await page.goto("/sso/register");
   const notice = page.getByRole("alert");
-  await expect(notice).toHaveText("请联系发出邀请的管理员，获取最新的邀请链接。");
+  await expect(notice).toHaveText(
+    "请联系发出邀请的管理员，获取最新的邀请链接。",
+  );
   await page.getByRole("button", { name: "切换语言" }).click();
   await page.getByRole("menuitem", { name: /English/ }).click();
   await expect(notice).toHaveText(
@@ -364,7 +370,9 @@ test("social registration localizes callback failures and requires email for ver
   ).toHaveCount(0);
 });
 
-test("the invitation registration form submits optional contact details", async ({ page }) => {
+test("the invitation registration form submits optional contact details", async ({
+  page,
+}) => {
   await mock(page, {
     "/sso/register": {
       view: "EnrollmentView",
@@ -388,7 +396,9 @@ test("the invitation registration form submits optional contact details", async 
   await phone.fill("+8613800000000");
   const submitted = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "创建账号" }).click();
-  expect(Object.fromEntries(new URLSearchParams((await submitted).postData()!))).toMatchObject({
+  expect(
+    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
+  ).toMatchObject({
     action: "finalize",
     email: "invitee@example.test",
     phone: "+8613800000000",
@@ -568,7 +578,9 @@ test("invitation delivery controls whether the email is shown and submitted", as
   await page.goto(path);
   const delivery = page.getByRole("combobox", { name: "交付方式" });
   const email = page.getByRole("textbox", { name: "邀请邮箱" });
-  const exception = page.getByRole("checkbox", { name: "允许此邀请超出域名限制" });
+  const exception = page.getByRole("checkbox", {
+    name: "允许此邀请超出域名限制",
+  });
   const exceptionReason = page.getByRole("textbox", { name: "域名例外理由" });
   const note = page.getByRole("textbox", { name: "邀请说明" });
   await expect(email).toHaveAttribute("required", "");
@@ -593,12 +605,16 @@ test("invitation delivery controls whether the email is shown and submitted", as
   await expect(email).toHaveCount(0);
   await expect(exception).not.toBeChecked();
   await page.getByRole("button", { name: "创建邀请" }).click();
-  await expect(exception).toHaveAccessibleDescription("请勾选域名例外后再创建邀请。");
+  await expect(exception).toHaveAccessibleDescription(
+    "请勾选域名例外后再创建邀请。",
+  );
   await exception.check();
   await exceptionReason.fill("临时开户");
   const submitted = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "创建邀请" }).click();
-  const values = Object.fromEntries(new URLSearchParams((await submitted).postData()!));
+  const values = Object.fromEntries(
+    new URLSearchParams((await submitted).postData()!),
+  );
   expect(values).toEqual({
     delivery: "account_link",
     domain_exception: "true",
@@ -606,11 +622,15 @@ test("invitation delivery controls whether the email is shown and submitted", as
     csrf_token: "csrf-test",
   });
   const dialog = page.getByRole("dialog", { name: "邀请激活链接" });
-  await expect(dialog.getByRole("textbox", { name: "激活链接" })).toHaveValue(link);
+  await expect(dialog.getByRole("textbox", { name: "激活链接" })).toHaveValue(
+    link,
+  );
   await expect(dialog.getByRole("button", { name: "复制" })).toBeVisible();
 });
 
-test("app details issue account links scoped to the application", async ({ page }) => {
+test("app details issue account links scoped to the application", async ({
+  page,
+}) => {
   const path = "/dashboard/apps/app-1";
   const link = "https://sso.example.test/sso/register?token=account-link";
   await mock(page, {
@@ -618,19 +638,32 @@ test("app details issue account links scoped to the application", async ({ page 
       view: "AppDetailView",
       data: {
         ...base,
-        app: { id: "app-1", code: "app", name: "App", status: "active", tenant_mode: "personal" },
+        app: {
+          id: "app-1",
+          code: "app",
+          name: "App",
+          status: "active",
+          tenant_mode: "personal",
+        },
         clients: [],
         invitation_domains: ["example.test"],
       },
     },
   });
-  await page.route("**/dashboard/invitations", (route) => route.fulfill({
-    json: { code: 0, data: { secret: link, purpose: "invitation_activation" } },
-  }));
+  await page.route("**/dashboard/invitations", (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: { secret: link, purpose: "invitation_activation" },
+      },
+    }),
+  );
   await page.goto(path);
   await page.getByRole("button", { name: "邀请开户" }).click();
   const editor = page.getByRole("dialog", { name: "邀请开户" });
-  await editor.getByRole("checkbox", { name: "允许此邀请超出域名限制" }).check();
+  await editor
+    .getByRole("checkbox", { name: "允许此邀请超出域名限制" })
+    .check();
   await editor.getByRole("textbox", { name: "域名例外理由" }).fill("临时开户");
   const submitted = page.waitForRequest((r) => r.method() === "POST");
   await editor.getByRole("button", { name: "保存更改" }).click();
@@ -642,7 +675,9 @@ test("app details issue account links scoped to the application", async ({ page 
     reason: "临时开户",
     csrf_token: "csrf-test",
   });
-  await expect(page.getByRole("textbox", { name: "激活链接" })).toHaveValue(link);
+  await expect(page.getByRole("textbox", { name: "激活链接" })).toHaveValue(
+    link,
+  );
 });
 
 test("approval filtering, rejection reasons and owner progress use the expected requests", async ({
@@ -816,6 +851,14 @@ test("members, audit details and account selection render their actions", async 
   expect(new URLSearchParams((await granted).postData()!).get("username")).toBe(
     "another",
   );
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("用户名 · member")).toBeVisible();
+  const revoked = page.waitForRequest((r) => r.method() === "POST");
+  await dialog.getByRole("button", { name: "确认" }).click();
+  const revocation = new URLSearchParams((await revoked).postData()!);
+  expect(revocation.get("user_id")).toBe("user-1");
+  expect(revocation.get("username")).toBeNull();
   await page.goto("/dashboard/audit/event-1");
   await expect(page.getByText('"旧名称"')).toBeVisible();
   await expect(page.getByText('"新名称"')).toBeVisible();
@@ -1126,7 +1169,10 @@ test("permission assignment checks dependencies and submits explicit application
   });
   await page.goto("/dashboard/admins");
   await page.getByRole("button", { name: "分配权限 · operator" }).click();
-  const appPicker = page.getByRole("combobox", { name: "选择应用", exact: true });
+  const appPicker = page.getByRole("combobox", {
+    name: "选择应用",
+    exact: true,
+  });
   const emptyWidth = await appPicker.evaluate((element) => element.clientWidth);
   expect(emptyWidth).toBeGreaterThan(200);
   await appPicker.click();

@@ -594,7 +594,8 @@ export function EnrollmentAdmin({
               name: "domains",
               label: t("允许的邮箱域名"),
               group: "准入规则",
-              visibleWhen: (values) => !values.inherit && values.mode !== "closed",
+              visibleWhen: (values) =>
+                !values.inherit && values.mode !== "closed",
               hint: t(
                 "逗号分隔，精确匹配域名。自助访问要求账号使用符合条件的已验证邮箱。签发不符合条件的邀请时须填写域名例外理由。",
               ),
@@ -1134,8 +1135,12 @@ export function AppMembers({
             status: params.get("status") || "",
           }}
           submit={(v) => {
-            const next = new URLSearchParams();
-            Object.entries(v).forEach(([k, v]) => v && next.set(k, String(v)));
+            const next = new URLSearchParams(params);
+            next.delete("page");
+            Object.entries(v).forEach(([key, value]) => {
+              if (value) next.set(key, String(value));
+              else next.delete(key);
+            });
             setParams(next, { flushSync: true });
             return Promise.resolve();
           }}
@@ -1237,8 +1242,8 @@ export function AppMembers({
                       {
                         action: r.status === "active" ? "revoke" : "restore",
                         user_id: r.user_id,
-                        username: r.username,
                       },
+                      () => `${t("用户名")} · ${r.username}`,
                     )
                   }
                 >

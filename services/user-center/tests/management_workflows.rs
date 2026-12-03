@@ -2193,6 +2193,17 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
     .await;
     let (_, approved, _) = call(&router, &admin, &members, Some(&approve)).await;
     assert_eq!(approved["code"], 0);
+    let member_target = format!("{members}/{}", f.user);
+    let (_, audit, _) = call(
+        &router,
+        &admin,
+        &format!("/dashboard/audit?target={member_target}&outcome=success"),
+        None,
+    )
+    .await;
+    let events = audit["data"]["rows"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["target"], member_target);
     let (_, continued, _) = call(
         &router,
         &cookies,
@@ -2391,7 +2402,23 @@ async fn approval_progress_members_and_audit_share_existing_security() {
         None,
     )
     .await;
-    let id = events["data"]["rows"][0]["id"].as_str().unwrap();
+    let events = events["data"]["rows"].as_array().unwrap();
+    assert!(events.iter().any(|event| {
+        event["action"] == "app_access_revoked"
+            && event["target"] == format!("{}/{}", f.app, f.user)
+    }));
+    let member_target = format!("{members}/{}", f.user);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event["action"] == "/dashboard/apps/{id}/members"
+                    && event["target"] == member_target
+            })
+            .count(),
+        2
+    );
+    let id = events[0]["id"].as_str().unwrap();
     let (_, detail, _) = call(&router, &admin, &format!("/dashboard/audit/{id}"), None).await;
     assert_eq!(
         detail["data"]["event"]["details"]["name"],
@@ -3690,7 +3717,17 @@ async fn dynamic_permissions_are_scoped_versioned_and_revoke_sessions() {
         .unwrap()
         .grants
         .revision;
-    let mut input = json!({"csrf_token":super_csrf,"revision":initial,"global_permissions":["users.read","users.update"],"app_grants":[{"app_id":f.app,"permissions":["apps.read","clients.read","clients.manage"]}]});
+    let mut input = json!({
+        "csrf_token": super_csrf,
+        "revision": initial,
+        "global_permissions": ["users.read", "users.update", "audit.read"],
+        "app_grants": [{
+            "app_id": f.app,
+            "permissions": [
+                "apps.read", "clients.read", "clients.manage", "apps.members.read", "apps.members.manage"
+            ]
+        }]
+    });
     assert_eq!(
         save(&router, &super_cookie, f.user, input.clone()).await.0,
         StatusCode::OK
@@ -3764,6 +3801,71 @@ async fn dynamic_permissions_are_scoped_versioned_and_revoke_sessions() {
         vec![target.into()],
     )
     .await;
+    f.sql(
+        "INSERT INTO user_app_access(user_id,app_id,status)
+         VALUES ($1,$4,'active'), ($2,$4,'disabled'), ($3,$4,'active')",
+        vec![f.admin.into(), f.user.into(), target.into(), f.app.into()],
+    )
+    .await;
+    let members = format!("/dashboard/apps/{}/members", f.app);
+    for (cookies, filters, expected) in [
+        (
+            &super_cookie,
+            "",
+            vec![
+                ("ordinary_target", "active"),
+                ("workflow_admin", "active"),
+                ("workflow_user", "disabled"),
+            ],
+        ),
+        (
+            &super_cookie,
+            "?status=disabled",
+            vec![("workflow_user", "disabled")],
+        ),
+        (&cookie, "", vec![("ordinary_target", "active")]),
+        (&cookie, "?status=disabled", vec![]),
+    ] {
+        let (status, list, _) = call(&router, cookies, &format!("{members}{filters}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut rows: Vec<_> = list["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["username"].as_str().unwrap(),
+                    row["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+        assert_eq!(list["data"]["total_pages"], u64::from(!expected.is_empty()));
+    }
+    let (status, _, _) = call(
+        &router,
+        &cookie,
+        &members,
+        Some(&[
+            ("csrf_token", &csrf),
+            ("action", "grant"),
+            ("username", "workflow_admin"),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, events, _) = call(
+        &router,
+        &cookie,
+        &format!("/dashboard/audit?target={members}&outcome=failure"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = events["data"]["rows"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["target"], members);
     let (_, users, _) = call(&router, &cookie, "/dashboard/users", None).await;
     assert_eq!(users["data"]["users"].as_array().unwrap().len(), 1);
     assert_eq!(users["data"]["users"][0]["email"], "***");

@@ -9,25 +9,6 @@ use super::ManagementError;
 use crate::db::entity::{apps as apps_entity, user_app_access as uaa, users};
 use crate::db::enums::CommonStatus;
 
-async fn lock_app_for_access_change(
-    txn: &DatabaseTransaction,
-    user_id: Uuid,
-    app_id: Uuid,
-) -> Result<users::Model, ManagementError> {
-    // Match token issuance's app -> access lock order.
-    apps_entity::Entity::find_by_id(app_id)
-        .lock_shared()
-        .one(txn)
-        .await?
-        .ok_or(ManagementError::Invalid("invalid_app_id"))?;
-    let user = users::Entity::find_by_id(user_id)
-        .filter(users::Column::DeletedAt.is_null())
-        .one(txn)
-        .await?
-        .ok_or(ManagementError::Invalid("not_found"))?;
-    Ok(user)
-}
-
 pub async fn grant_app(
     db: &DatabaseConnection,
     actor: &Actor,
@@ -346,8 +327,35 @@ pub async fn revoke_app(
     permissions::app(&txn, &access, app_id, P::AppsMembersManage).await?;
     permissions::protect_user(&txn, &access, user_id).await?;
 
-    lock_app_for_access_change(&txn, user_id, app_id).await?;
-    revoke_explicit(&txn, user_id, app_id, "app_access_revoked").await?;
+    // Match token issuance's app -> access lock order.
+    apps_entity::Entity::find_by_id(app_id)
+        .select_only()
+        .column(apps_entity::Column::Id)
+        .lock_shared()
+        .into_tuple::<Uuid>()
+        .one(&txn)
+        .await?
+        .ok_or(ManagementError::Invalid("invalid_app_id"))?;
+    users::Entity::find_by_id(user_id)
+        .select_only()
+        .column(users::Column::Id)
+        .filter(users::Column::DeletedAt.is_null())
+        .into_tuple::<Uuid>()
+        .one(&txn)
+        .await?
+        .ok_or(ManagementError::Invalid("not_found"))?;
+
+    let action = "app_access_revoked";
+    revoke_explicit(&txn, user_id, app_id, action).await?;
+    audit(
+        &txn,
+        actor.session.user_id,
+        user_id,
+        app_id,
+        action,
+        serde_json::json!({}),
+    )
+    .await?;
     txn.commit().await?;
     Ok(())
 }

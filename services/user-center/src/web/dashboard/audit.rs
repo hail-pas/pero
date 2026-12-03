@@ -18,6 +18,9 @@ use crate::{db::entity::audit_events, state::app::AppState, web::util};
 #[derive(Clone, Copy)]
 pub struct AuditId(pub Uuid);
 
+#[derive(Clone)]
+pub(super) struct ResolvedTarget(pub String);
+
 fn pending_event(
     req: &Request<Body>,
     actor: &crate::db::entity::users::Model,
@@ -74,8 +77,9 @@ pub async fn run(
         Err(error) => return util::dependency_error(error),
     };
     req.extensions_mut().insert(AuditId(event.id));
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
     let status = response.status();
+    let resolved_target = response.extensions_mut().remove::<ResolvedTarget>();
     let after = match snapshot(&state.db, &target).await {
         Ok(v) => v,
         Err(e) => {
@@ -87,6 +91,7 @@ pub async fn run(
         target.starts_with("/dashboard/admins/") && target.ends_with("/permissions");
     let result = audit_events::ActiveModel {
         id: Set(event.id),
+        target: resolved_target.map_or(sea_orm::ActiveValue::NotSet, |target| Set(target.0)),
         outcome: Set(if status.is_success() {
             "success"
         } else {
@@ -255,7 +260,7 @@ async fn snapshot(
         return Ok(serde_json::json!({}));
     };
     let sql = match parts.get(2).copied() {
-        Some("apps") => {
+        Some("apps") if parts.get(4) != Some(&"members") => {
             "SELECT jsonb_build_object('name',name,'code',code,'status',status,'homepage_url',homepage_url) AS value FROM apps WHERE id=$1"
         }
         Some("users") => {

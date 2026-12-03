@@ -4,7 +4,9 @@ use crate::{
     db::entity::users,
     state::{app::AppState, session::SsoSession},
 };
-use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait,
+};
 use uuid::Uuid;
 
 // Both the portal and authenticated request flow evaluate the effective registration policy.
@@ -233,14 +235,14 @@ pub async fn pending<C: ConnectionTrait>(
 }
 
 pub async fn review(
-    state: &AppState,
+    db: &DatabaseConnection,
     actor: &permissions::Actor,
     app: Uuid,
     request: Uuid,
     approve: bool,
     reason: &str,
-) -> Result<(), Error> {
-    let txn = state.db.begin().await?;
+) -> Result<Uuid, Error> {
+    let txn = db.begin().await?;
     let permission = permissions::authorize(&txn, actor).await?;
     permissions::app(
         &txn,
@@ -310,5 +312,5 @@ pub async fn review(
         .await?;
     }
     txn.commit().await?;
-    Ok(())
+    Ok(user)
 }
