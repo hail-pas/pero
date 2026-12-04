@@ -55,6 +55,7 @@
   "private_key_required_for_active_signing_key": "激活的签名密钥需要提供私钥",
   "invalid_url": "URL 格式不正确",
   "secret_required": "客户端密钥不能为空",
+  "client_secret_generated_only": "客户端密钥必须由服务端生成",
   "invalid_credentials": "账号或密码错误",
   "session_expired": "会话已过期",
   "password_mismatch": "密码不匹配",

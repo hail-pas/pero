@@ -97,9 +97,11 @@ pub async fn post(
     {
         Ok(token) => token,
         Err(LoginFormError::ServiceUnavailable) => {
+            tracing::error!("Password login dependency unavailable");
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         Err(LoginFormError::Internal) => {
+            tracing::error!("Password login failed internally");
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         Err(error) => {

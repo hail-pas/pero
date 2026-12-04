@@ -973,13 +973,6 @@ export const clientFields: Field[] = [
     hint: "机密客户端由服务端保管密钥；公开客户端（SPA、移动应用）不使用密钥，必须配合 PKCE。",
   },
   {
-    ...text("secret", "Client Secret"),
-    group: "授权配置",
-    type: "password",
-    visibleWhen: (values) => values.client_type !== "public",
-    hint: "新建时留空则自动生成；编辑时留空则保留",
-  },
-  {
     ...text("redirect_uris", "回调地址", true),
     group: "授权配置",
     multiline: true,

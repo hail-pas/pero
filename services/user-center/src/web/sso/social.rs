@@ -615,9 +615,11 @@ pub async fn link_post(
             match verify_password_for_user(&state, ip, &user, &form.password).await {
                 Ok(identity) => identity,
                 Err(LoginFormError::ServiceUnavailable) => {
+                    tracing::error!("Social account link password dependency unavailable");
                     return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 Err(LoginFormError::Internal) => {
+                    tracing::error!("Social account link password verification failed internally");
                     return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
                 Err(error) => {
@@ -850,7 +852,10 @@ async fn render_social_link(state: &AppState, jar: CookieJar, error: &str) -> Re
     {
         Ok(identity) => identity
             .is_some_and(|identity| identity.password_hash.is_some_and(|hash| !hash.is_empty())),
-        Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => {
+            tracing::error!("Social account link password identity lookup unavailable");
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
     let tpl = SocialLinkView {

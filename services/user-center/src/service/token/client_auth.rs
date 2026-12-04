@@ -17,7 +17,10 @@ impl TokenService<'_> {
             .await
             .map_err(|error| {
                 tracing::error!(%error, "Client policy check unavailable");
-                TokenEndpointError::error(OAuth2ErrorCode::TemporarilyUnavailable)
+                TokenEndpointError::error_desc(
+                    OAuth2ErrorCode::TemporarilyUnavailable,
+                    "Client policy check unavailable",
+                )
             })?;
         if current.as_ref() != Some(authenticated) {
             return Err(TokenEndpointError::unauthorized(
@@ -38,7 +41,10 @@ impl TokenService<'_> {
             .await
             .map_err(|e| {
                 tracing::error!("Client query: {e}");
-                TokenEndpointError::error(OAuth2ErrorCode::TemporarilyUnavailable)
+                TokenEndpointError::error_desc(
+                    OAuth2ErrorCode::TemporarilyUnavailable,
+                    "OAuth client lookup unavailable",
+                )
             })?
             .ok_or_else(|| TokenEndpointError::unauthorized("Client not found"))?;
 
@@ -53,8 +59,16 @@ impl TokenService<'_> {
                 let verify = |hash: String| async move {
                     pero_utils::crypto::verify_secret_async(secret, &hash)
                         .await
-                        .map_err(|_| {
-                            TokenEndpointError::error(OAuth2ErrorCode::TemporarilyUnavailable)
+                        .map_err(|error| {
+                            tracing::error!(
+                                client_id = %client_identifier,
+                                reason = error.code(),
+                                "OAuth client secret verification unavailable"
+                            );
+                            TokenEndpointError::error_desc(
+                                OAuth2ErrorCode::TemporarilyUnavailable,
+                                "Client secret verification unavailable",
+                            )
                         })
                 };
                 let mut valid = !hash.is_empty() && verify(hash).await?;

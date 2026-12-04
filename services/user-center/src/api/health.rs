@@ -45,6 +45,13 @@ pub async fn ready(State(state): State<AppState>) -> Response {
 
 fn readiness_response(dependencies: Dependencies) -> Response {
     let up = dependencies.database && dependencies.redis;
+    if !up {
+        tracing::warn!(
+            database = dependencies.database,
+            redis = dependencies.redis,
+            "Readiness check failed"
+        );
+    }
     (
         if up {
             StatusCode::OK

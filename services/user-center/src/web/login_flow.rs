@@ -16,7 +16,10 @@ pub async fn check_login_start_rate_limit(
 
     let key = rl_login_start_ip
         .key(&source.for_rate_limit())
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| {
+            tracing::error!("Login-start rate-limit key could not be built");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
     match enforce_rate_limit(&state.cache, &key, 60).await {
         Ok(()) => Ok(()),
         Err(RateLimitError::Denied { .. }) => Err(StatusCode::TOO_MANY_REQUESTS),

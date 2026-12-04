@@ -82,6 +82,7 @@ pub(crate) async fn save_security_change(
 
 pub struct ClientInput {
     pub client_type: OauthClientType,
+    /// Must be empty. Kept so stale callers receive a validation error.
     pub secret: String,
     pub name: Option<String>,
     pub login_uri: Option<String>,
@@ -103,6 +104,9 @@ pub(crate) fn valid_login_uri(uri: &str) -> bool {
 
 impl ClientInput {
     fn validate(&self) -> Result<(), ManagementError> {
+        if !self.secret.is_empty() {
+            return Err(ManagementError::Invalid("client_secret_generated_only"));
+        }
         if self
             .grant_types
             .iter()
@@ -119,9 +123,6 @@ impl ClientInput {
         }
         if self.access_token_ttl <= 0 || self.refresh_token_ttl <= 0 || self.id_token_ttl <= 0 {
             return Err(ManagementError::Invalid("invalid_token_ttl"));
-        }
-        if self.client_type == OauthClientType::Public && !self.secret.is_empty() {
-            return Err(ManagementError::Invalid("invalid_request"));
         }
         if self.redirect_uris.is_empty() {
             return Err(ManagementError::Invalid("invalid_redirect_uri"));
@@ -196,16 +197,11 @@ pub async fn create(
     {
         return Err(ManagementError::Invalid("identifier_exists"));
     }
-    let (secret, hash) = match input.client_type {
-        OauthClientType::Public => (None, None),
-        OauthClientType::Confidential if input.secret.is_empty() => {
-            let (secret, hash) = pero_utils::crypto::generate_client_secret();
-            (Some(secret), Some(hash))
-        }
-        OauthClientType::Confidential => (
-            Some(input.secret.clone()),
-            Some(pero_utils::crypto::hash_secret_async(&input.secret).await?),
-        ),
+    let (secret, hash) = if input.client_type == OauthClientType::Confidential {
+        let (secret, hash) = pero_utils::crypto::generate_client_secret();
+        (Some(secret), Some(hash))
+    } else {
+        (None, None)
     };
     let mut active = oauth_clients::ActiveModel {
         id: Set(uuid::Uuid::now_v7()),
@@ -233,30 +229,30 @@ pub async fn update(
     actor: &Actor,
     id: uuid::Uuid,
     input: ClientInput,
-) -> Result<(), ManagementError> {
+) -> Result<Option<String>, ManagementError> {
     input.validate()?;
     let current = find(db, id).await?;
     let public = input.client_type == OauthClientType::Public;
-    if !public && current.secret_hash.is_none() && input.secret.is_empty() {
-        return Err(ManagementError::Invalid("secret_required"));
-    }
+    let generates_secret =
+        !public && (current.r#type == OauthClientType::Public || current.secret_hash.is_none());
     let changed = current.r#type != input.client_type
-        || !input.secret.is_empty()
+        || generates_secret
         || !same_set(&current.scopes, &input.scopes)
         || !same_set(&current.grant_types, &input.grant_types)
         || current.redirect_uris != input.redirect_uris
         || current.require_pkce != (input.require_pkce || public);
     let mut active: oauth_clients::ActiveModel = current.clone().into();
-    if public || !input.secret.is_empty() {
+    let mut generated_secret = None;
+    if public {
         active.previous_secret_hash = Set(None);
         active.previous_secret_expires_at = Set(None);
-    }
-    if public {
         active.secret_hash = Set(None);
-    } else if !input.secret.is_empty() {
-        active.secret_hash = Set(Some(
-            pero_utils::crypto::hash_secret_async(&input.secret).await?,
-        ));
+    } else if generates_secret {
+        let (secret, hash) = pero_utils::crypto::generate_client_secret();
+        active.secret_hash = Set(Some(hash));
+        active.previous_secret_hash = Set(None);
+        active.previous_secret_expires_at = Set(None);
+        generated_secret = Some(secret);
     }
     input.apply(&mut active);
     save_security_change(
@@ -268,7 +264,7 @@ pub async fn update(
         changed.then_some("client_security_changed"),
     )
     .await?;
-    Ok(())
+    Ok(generated_secret)
 }
 
 fn same_set(left: &[String], right: &[String]) -> bool {

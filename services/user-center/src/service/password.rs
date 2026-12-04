@@ -28,9 +28,7 @@ impl PasswordIdentityService {
     ) -> Result<pero_utils::crypto::password::PasswordHashResult, pero_error::AppError> {
         let password = password.to_owned();
         pero_utils::crypto::run_crypto(move || {
-            pero_utils::crypto::password::hash_password(&password).map_err(|_| {
-                pero_error::AppError::internal("password_hash_failed", "Password hashing failed")
-            })
+            Ok(pero_utils::crypto::password::hash_password(&password))
         })
         .await
     }
@@ -39,8 +37,8 @@ impl PasswordIdentityService {
         password: &str,
         hash: Option<&str>,
     ) -> Result<bool, pero_error::AppError> {
-        // Use the same Argon2 cost when an identifier has no password identity.
-        const DUMMY_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        // Use the same PBKDF2 cost when an identifier has no password identity.
+        const DUMMY_HASH: &str = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let hash = hash.filter(|value| !value.is_empty());
         let present = hash.is_some();
         let hash = hash.unwrap_or(DUMMY_HASH).to_owned();

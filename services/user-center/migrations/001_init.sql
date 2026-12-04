@@ -333,7 +333,7 @@ COMMENT ON COLUMN oauth_clients.identifier IS
 'OAuth client_id，对外暴露给子应用。区分大小写，全局唯一。';
 
 COMMENT ON COLUMN oauth_clients.secret_hash IS
-'Client Secret 哈希。confidential client 必须配置；public client 可为空。推荐使用 bcrypt 或 SHA-256。';
+'Client Secret 的 SHA-256 摘要。confidential client 必须配置；public client 可为空。密钥仅由服务端生成。';
 
 COMMENT ON COLUMN oauth_clients.name IS
 'Client 展示名称。';
@@ -654,7 +654,7 @@ COMMENT ON COLUMN identities.password_hash IS
 '密码哈希。仅 kind=password 时存在。';
 
 COMMENT ON COLUMN identities.password_algorithm IS
-'密码哈希算法标识，例如 argon2id、bcrypt。仅 kind=password 时存在。';
+'密码哈希算法标识，例如 pbkdf2-sha256。仅 kind=password 时存在。';
 
 COMMENT ON COLUMN identities.password_updated_at IS
 '密码最近更新时间。';

@@ -862,8 +862,7 @@ function ClientActions({
                 .filter(
                   (field) =>
                     field.name !== "identifier" &&
-                    (field.name !== "secret" ||
-                      canRotateSecret(client.account_sync_enabled)),
+                    field.name !== "secret",
                 )
                 .map((field) =>
                   client.account_sync_enabled &&
@@ -879,7 +878,6 @@ function ClientActions({
               {
                 name: client.name,
                 client_type: lower(client.type),
-                secret: "",
                 login_uri: client.login_uri || "",
                 redirect_uris: client.redirect_uris?.join("\n"),
                 post_logout_redirect_uris:

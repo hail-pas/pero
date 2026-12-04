@@ -105,7 +105,7 @@ test("application form blocks invalid dependent values before submitting", async
   expect(posts()).toBe(0);
 });
 
-test("client editor hides secret and ID token fields when not applicable", async ({
+test("client editor hides generated secret and ID token fields when not applicable", async ({
   page,
 }) => {
   const client = {
@@ -150,9 +150,9 @@ test("client editor hides secret and ID token fields when not applicable", async
   ).toHaveCount(0);
   await page.getByRole("button", { name: "添加客户端", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await expect(
-    dialog.getByLabel("Client Secret", { exact: true }),
-  ).toBeVisible();
+  await expect(dialog.getByLabel("Client Secret", { exact: true })).toHaveCount(
+    0,
+  );
   await expect(
     dialog.getByLabel("ID Token 有效期（秒）", { exact: true }),
   ).toBeVisible();
@@ -161,9 +161,6 @@ test("client editor hides secret and ID token fields when not applicable", async
     .getByRole("combobox", { name: "客户端类型", exact: true })
     .click();
   await page.getByRole("option", { name: "公开客户端", exact: true }).click();
-  await expect(dialog.getByLabel("Client Secret", { exact: true })).toHaveCount(
-    0,
-  );
 
   await dialog.getByLabel("权限范围", { exact: true }).fill("profile");
   await expect(

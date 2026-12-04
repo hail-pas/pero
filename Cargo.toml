@@ -40,7 +40,7 @@ thiserror = "2"
 
 # Crypto & Auth
 jsonwebtoken = { version = "11.1", default-features = false, features = ["use_pem", "aws_lc_rs"] }
-argon2 = "0.6"
+aws-lc-rs = "1.18.2"
 sha2 = "0.11.1"
 hmac = "0.13"
 base64 = "0.23"

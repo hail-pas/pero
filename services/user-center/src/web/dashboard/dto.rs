@@ -90,6 +90,7 @@ pub struct CreateClientForm {
     #[serde(default)]
     pub csrf_token: String,
     pub client_type: String,
+    #[serde(default)]
     pub secret: String,
     pub name: String,
     #[serde(default)]

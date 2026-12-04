@@ -47,6 +47,7 @@ pub async fn post_forgot(
     }
 
     let Ok(source_key) = rl_reset_ip.key(&source.for_rate_limit()) else {
+        tracing::error!("Recovery source rate-limit key could not be built");
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match enforce_rate_limit(&state.cache, &source_key, 20).await {
@@ -67,6 +68,7 @@ pub async fn post_forgot(
     let rate_limit_key =
         pero_utils::crypto::sha256_hex(&pero_utils::string::canonical_rate_limit_key(&identifier));
     let Ok(key) = rl_reset.key(&rate_limit_key) else {
+        tracing::error!("Recovery target rate-limit key could not be built");
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match enforce_rate_limit(&state.cache, &key, 3).await {

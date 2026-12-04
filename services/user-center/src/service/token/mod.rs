@@ -72,21 +72,31 @@ impl<'a> TokenService<'a> {
         let client_rate_limit_key =
             format!("source:{limit}:{}", pero_utils::crypto::sha256_hex(source));
         let Ok(key) = rl_token.key(&client_rate_limit_key) else {
-            return Err(TokenEndpointError::error(
+            tracing::error!(client_id = %form.client_id, "OAuth token rate-limit key could not be built");
+            return Err(TokenEndpointError::error_desc(
                 OAuth2ErrorCode::TemporarilyUnavailable,
+                "OAuth request rate limiter unavailable",
             ));
         };
         match enforce_rate_limit(&self.state.cache, &key, limit).await {
             Ok(()) => {}
-            Err(RateLimitError::Denied { .. }) => {
-                return Err(TokenEndpointError::error(
+            Err(RateLimitError::Denied { current, max }) => {
+                tracing::warn!(
+                    client_id = %form.client_id,
+                    current,
+                    max,
+                    "OAuth token request rate limit exceeded"
+                );
+                return Err(TokenEndpointError::error_desc(
                     OAuth2ErrorCode::TemporarilyUnavailable,
+                    "OAuth request rate limit exceeded",
                 ));
             }
             Err(RateLimitError::Redis(e)) => {
                 tracing::error!(error = %e, "rate_limit_check redis error");
-                return Err(TokenEndpointError::error(
+                return Err(TokenEndpointError::error_desc(
                     OAuth2ErrorCode::TemporarilyUnavailable,
+                    "OAuth request rate limiter unavailable",
                 ));
             }
         }

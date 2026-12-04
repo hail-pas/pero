@@ -1219,7 +1219,7 @@ impl Fixture {
             vec![f.app.into()],
         )
         .await;
-        f.sql("INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce) VALUES($1,$2,$3,$4,'confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid']::text[],false)",vec![f.client.into(),f.app.into(),f.client.to_string().into(),pero_utils::crypto::hash_secret_async(&f.secret).await.unwrap().into()]).await;
+        f.sql("INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce) VALUES($1,$2,$3,$4,'confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid']::text[],false)",vec![f.client.into(),f.app.into(),f.client.to_string().into(),format!("sha256:{}", pero_utils::crypto::sha256_hex(&f.secret)).into()]).await;
         let provider = Uuid::now_v7();
         f.sql("INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','https://issuer.example.test')",vec![provider.into()]).await;
         f.sql("INSERT INTO identity_provider_keys(provider_id,kid,public_key_pem,active) VALUES($1,'workflow-key',$2,true)",vec![provider.into(),include_str!("../../../tests/fixtures/rsa-public.pem").into()]).await;
@@ -4532,7 +4532,7 @@ async fn dynamic_permissions_are_scoped_versioned_and_revoke_sessions() {
         call(&router, &cookie, &client_edit, Some(&settings))
             .await
             .0,
-        StatusCode::FORBIDDEN
+        StatusCode::BAD_REQUEST
     );
     let audit=f.state.db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,"SELECT details FROM audit_events WHERE target=$1 AND outcome='success' AND details ? 'after_revision'",[format!("/dashboard/admins/{}/permissions",f.user).into()])).await.unwrap().unwrap();
     let revision = user_center::service::permissions::load(&f.state.db, f.user)

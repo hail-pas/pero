@@ -74,7 +74,11 @@ pub async fn update(
         Ok(input) => input,
         Err(error) => return util::management_response(Err(error)),
     };
-    util::management_response(client::update(&state.db, &admin.actor(&state), id, input).await)
+    match client::update(&state.db, &admin.actor(&state), id, input).await {
+        Ok(Some(secret)) => json_ok_with_sensitive(serde_json::json!({"secret": secret})),
+        Ok(None) => json_ok(),
+        Err(error) => util::management_response(Err(error)),
+    }
 }
 
 pub async fn reset_secret(

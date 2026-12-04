@@ -94,7 +94,10 @@ pub fn management_response(result: Result<(), crate::service::ManagementError>) 
                 "permission_revision_conflict" | "policy_conflict" | "enrollment_flow_changed" => {
                     axum::http::StatusCode::CONFLICT
                 }
-                "notification_disabled" => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "notification_disabled" => {
+                    tracing::error!("Notification delivery is disabled");
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }
                 _ => axum::http::StatusCode::BAD_REQUEST,
             };
             (status, json_error(code)).into_response()

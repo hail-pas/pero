@@ -137,7 +137,10 @@ pub async fn verify_contact_get(
     {
         Ok(Some(r)) => r,
         Ok(None) => return Redirect::to("/account/profile").into_response(),
-        Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => {
+            tracing::error!("Pending contact request unavailable");
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
 
     match pending_session_target(&state, &session).await {
