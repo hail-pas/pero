@@ -465,6 +465,10 @@ test("desktop icon rail keeps navigation usable independently of the mobile draw
   await expect(expand).toHaveAttribute("aria-expanded", "false");
   await expect(security).toBeVisible();
   await expect(securityLabel).toBeHidden();
+  await expect(page.getByRole("link", { name: "Pero", exact: true })).toHaveCSS(
+    "height",
+    "35px",
+  );
   await expect
     .poll(async () => (await page.getByRole("banner").boundingBox())?.x)
     .toBe(64);

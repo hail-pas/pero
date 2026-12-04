@@ -68,12 +68,18 @@ const sidebarTooltipSlots = {
   },
 } as const;
 const sidebarLabel = {
-  [motionMedia]: { transition: "opacity 150ms var(--ease-out) 50ms" },
+  display: "grid",
+  gridTemplateRows: "minmax(0, 1fr)",
+  overflow: "hidden",
+  [motionMedia]: {
+    transition: `grid-template-rows ${sidebarMotion}, opacity 150ms var(--ease-out) 50ms`,
+  },
   "[data-sidebar-collapsed] &": {
+    gridTemplateRows: "minmax(0, 0fr)",
     opacity: 0,
     visibility: "hidden",
     [motionMedia]: {
-      transition: "opacity 90ms var(--ease-out), visibility 0s 90ms",
+      transition: `grid-template-rows ${sidebarMotion}, opacity 90ms var(--ease-out), visibility 0s 90ms`,
     },
   },
 } as const;
@@ -197,37 +203,39 @@ export function Brand({
         width={sidebar ? 35 : 30}
         height={sidebar ? 35 : 30}
       />
-      <Box sx={sidebar ? { ...sidebarLabel, whiteSpace: "nowrap" } : undefined}>
-        <Typography
-          component="span"
-          sx={{
-            display: "block",
-            fontSize: sidebar ? 25 : 20,
-            fontWeight: 760,
-            letterSpacing: "-.05em",
-            lineHeight: 1.05,
-          }}
-        >
-          {sidebar ? (
-            "Pero"
-          ) : (
-            <>
-              pero
-              <Box component="span" sx={{ color: "primary.main" }}>
-                .
-              </Box>
-            </>
-          )}
-        </Typography>
-        {sidebar && (
+      <Box sx={sidebar ? { ...sidebarLabel, flexShrink: 0 } : undefined}>
+        <Box>
           <Typography
             component="span"
-            variant="caption"
-            sx={{ display: "block", mt: 0.5, color: "var(--sidebar-text)" }}
+            sx={{
+              display: "block",
+              fontSize: sidebar ? 25 : 20,
+              fontWeight: 760,
+              letterSpacing: "-.05em",
+              lineHeight: 1.05,
+            }}
           >
-            {t("身份认证中心")}
+            {sidebar ? (
+              "Pero"
+            ) : (
+              <>
+                pero
+                <Box component="span" sx={{ color: "primary.main" }}>
+                  .
+                </Box>
+              </>
+            )}
           </Typography>
-        )}
+          {sidebar && (
+            <Typography
+              component="span"
+              variant="caption"
+              sx={{ display: "block", mt: 0.5, color: "var(--sidebar-text)" }}
+            >
+              {t("身份认证中心")}
+            </Typography>
+          )}
+        </Box>
       </Box>
     </Stack>
   );
@@ -297,9 +305,6 @@ function SidebarLink({
         <Box
           sx={(theme) => ({
             ...sidebarLabel,
-            display: "flex",
-            alignItems: "center",
-            gap: navItem.gap,
             flex: 1,
             minWidth: 0,
             "#workspace-sidebar &": {
@@ -308,29 +313,31 @@ function SidebarLink({
             },
           })}
         >
-          <Typography
-            variant="body2"
-            sx={{ flex: 1, fontWeight: selected ? 700 : 550 }}
-          >
-            {label}
-          </Typography>
-          {!!count && (
-            <Box
-              component="span"
-              sx={{
-                flexShrink: 0,
-                bgcolor: "#35314d",
-                color: "#e0d6ff",
-                borderRadius: 0.625,
-                px: 0.875,
-                fontSize: 12,
-                fontVariantNumeric: "tabular-nums",
-              }}
+          <Box sx={{ display: "flex", alignItems: "center", gap: navItem.gap }}>
+            <Typography
+              variant="body2"
+              sx={{ flex: 1, fontWeight: selected ? 700 : 550 }}
             >
-              {count}
-            </Box>
-          )}
-          {trailingIcon}
+              {label}
+            </Typography>
+            {!!count && (
+              <Box
+                component="span"
+                sx={{
+                  flexShrink: 0,
+                  bgcolor: "#35314d",
+                  color: "#e0d6ff",
+                  borderRadius: 0.625,
+                  px: 0.875,
+                  fontSize: 12,
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                {count}
+              </Box>
+            )}
+            {trailingIcon}
+          </Box>
         </Box>
         {!!count && (
           <Box
@@ -448,19 +455,14 @@ export function Layout({
               component="div"
               variant="caption"
               sx={{
-                maxHeight: iconOnly ? 0 : "calc(1.5em + 6px)",
-                overflow: "hidden",
+                ...sidebarLabel,
                 whiteSpace: "nowrap",
                 px: 1.5,
                 fontWeight: 650,
                 color: "var(--sidebar-muted)",
-                [motionMedia]: { transition: `max-height ${sidebarMotion}` },
               }}
             >
-              <Box
-                component="span"
-                sx={{ ...sidebarLabel, display: "block", pb: 0.75 }}
-              >
+              <Box component="span" sx={{ display: "block", pb: 0.75 }}>
                 {t(label)}
               </Box>
             </Typography>
