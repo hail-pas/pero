@@ -381,7 +381,7 @@ export function ManagementDetail({
                     <ListIdentity
                       name={access.app_name}
                       secondary={access.app_code}
-                      avatar={{ variant: "rounded" }}
+                      avatar={{ src: access.app_logo_url, variant: "rounded" }}
                     />
                   ),
                 },
@@ -736,9 +736,7 @@ function ClientActions({
   const enabled = lower(client.status) === "active";
   const canToggle =
     canManage &&
-    (!client.account_sync_enabled ||
-      enabled ||
-      isSuper(data.layout));
+    (!client.account_sync_enabled || enabled || isSuper(data.layout));
   const secondary = [
     canManage
       ? {

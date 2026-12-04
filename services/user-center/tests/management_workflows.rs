@@ -18,6 +18,144 @@ static TEST_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn contact_updates_and_login_use_the_same_canonical_values() {
+    use user_center::service::{
+        login::LoginService, password::PasswordIdentityService, social::SocialUserInfo,
+    };
+
+    let f = Fixture::new().await;
+    let (cookies, csrf) = f.admin_login().await;
+    let app = user_center::router::build(f.state.clone());
+    let canonical = "+447400123456";
+    let email = "Member@bücher.example";
+    let email_login = "MEMBER@BÜCHER.EXAMPLE";
+    let invalid = [
+        " +447400123456",
+        "+44 7400 123456",
+        "+4407400123456",
+        "+442079460958",
+        "+80012345678",
+        "+12005550123",
+    ];
+    let path = format!("/dashboard/users/{}/edit", f.user);
+    for phone in invalid {
+        let (status, response, _) = call(
+            &app,
+            &cookies,
+            &path,
+            Some(&[("csrf_token", &csrf), ("phone", phone)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    }
+    let long_email = format!("{}@{}.example", "a".repeat(64), ["ü"; 25].join("."));
+    for address in [
+        long_email.as_str(),
+        "member@[::1]",
+        "member..other@example.test",
+    ] {
+        let (status, response, _) = call(
+            &app,
+            &cookies,
+            &path,
+            Some(&[("csrf_token", &csrf), ("email", address)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"], "email_invalid");
+    }
+
+    let (status, response, _) = call(
+        &app,
+        &cookies,
+        &path,
+        Some(&[
+            ("csrf_token", &csrf),
+            ("phone", canonical),
+            ("email", email),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let db = &f.state.db;
+    let user = user_center::db::entity::users::Entity::find_by_id(f.user)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(user.phone.as_deref(), Some(canonical));
+    assert_eq!(user.email.as_deref(), Some("member@xn--bcher-kva.example"));
+
+    let provider = user_center::db::helper::identity_provider::find_local_provider(db)
+        .await
+        .unwrap();
+    let password = "WorkflowPassword!123";
+    PasswordIdentityService::create(
+        db,
+        f.user,
+        provider.id,
+        user.username,
+        password,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let login = LoginService::new(db, &f.state.cache);
+    for identifier in invalid.into_iter().chain([canonical]) {
+        let result = login
+            .password_login(
+                &f.state.session_service(),
+                None,
+                "phone",
+                identifier,
+                password,
+                Some(f.user),
+            )
+            .await;
+        assert_eq!(result.is_ok(), identifier == canonical);
+    }
+    let result = login
+        .password_login(
+            &f.state.session_service(),
+            None,
+            "email",
+            email_login,
+            password,
+            Some(f.user),
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "login should accept the Unicode email domain"
+    );
+    let upstream = SocialUserInfo {
+        authenticated_at: None,
+        sub: "external-subject".into(),
+        email: Some(email_login.into()),
+        email_verified: true,
+        name: None,
+        avatar_url: None,
+        profile_extra: json!({}),
+    };
+    assert!(matches!(
+        f.state.social_service().find_social_link_user(&upstream).await,
+        Ok(Some(user)) if user.id == f.user
+    ));
+    let (cookies, csrf, _, _) = f.login(f.user).await;
+    let (_, response, _) = call(
+        &app,
+        &cookies,
+        "/account/profile/change-email",
+        Some(&[("csrf_token", &csrf), ("value", email_login)]),
+    )
+    .await;
+    assert_eq!(response["error"], "same_email");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn contact_mutations_revalidate_the_authenticated_session() {
     use user_center::service::contact::{ContactChannel, ContactError, ContactVerificationService};
 
@@ -414,13 +552,14 @@ async fn organization_invitation_creates_account_and_membership_once() {
     )
     .await;
     let email = format!("invite-{}@example.test", organization.simple());
+    let mixed_case_email = email.to_ascii_uppercase();
     let session = database::account_session(&f.state, f.user).await;
     let account = tenant::Actor::Account(&session, &f.state.config.sso);
     tenant::invite_from_client(
         &f.state,
         account,
         organization,
-        &email,
+        &mixed_case_email,
         "member",
         Some(f.client),
     )
@@ -435,6 +574,7 @@ async fn organization_invitation_creates_account_and_membership_once() {
     let notification: Uuid = invitation.try_get("", "id").unwrap();
     let payload: Value =
         serde_json::from_str(&invitation.try_get::<String>("", "payload").unwrap()).unwrap();
+    assert_eq!(payload["to"], email);
     let link = url::Url::parse(payload["link"].as_str().unwrap()).unwrap();
     let token = link
         .query_pairs()
@@ -512,7 +652,28 @@ async fn organization_invitation_creates_account_and_membership_once() {
         .await
         .is_err()
     );
-    tenant::invite(&f.state, account, organization, &email, "member")
+
+    let variant_token = pero_utils::crypto::generate_token();
+    f.sql(
+        "INSERT INTO tenant_invitations(tenant_id,email,role,invited_by,token_hash,expires_at)
+         VALUES($1,$2,'member',$3,$4,now()+interval '1 day')",
+        vec![
+            organization.into(),
+            mixed_case_email.clone().into(),
+            f.user.into(),
+            pero_utils::crypto::sha256_hex(&variant_token).into(),
+        ],
+    )
+    .await;
+    let member = database::account_session(&f.state, result.user_id).await;
+    let accepted =
+        tenant::finalize_invitation(&f.state, &variant_token, "", "", Some(&member), None)
+            .await
+            .unwrap();
+    assert_eq!(accepted.user_id, result.user_id);
+    assert!(accepted.identity.is_none());
+
+    tenant::invite(&f.state, account, organization, &mixed_case_email, "member")
         .await
         .unwrap();
     tenant::update_member(&f.state.db, account, organization, result.user_id, "remove")
@@ -1287,7 +1448,7 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
         let contact = app_scoped.then_some(("Invitee@EXAMPLE.TEST", "+8613800000000"));
         if let Some((email, phone)) = contact {
             let mut duplicate = finalize.clone();
-            duplicate.push(("email", "member@example.test"));
+            duplicate.push(("email", "MEMBER@EXAMPLE.TEST"));
             let (_, conflict, _) = call(&router, &browser, "/sso/register", Some(&duplicate)).await;
             assert_eq!(conflict["error"], "contact_taken");
             finalize.extend([("email", email), ("phone", phone)]);
@@ -1331,17 +1492,19 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
                     .unwrap();
                 let delivery = f.state.db.query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
-                    "SELECT pgp_sym_decrypt(o.payload_enc,current_setting('app.encrypt_key'))::jsonb->>'code' AS code
+                    "SELECT pgp_sym_decrypt(o.payload_enc,current_setting('app.encrypt_key'))::jsonb AS payload
                      FROM notification_outbox o JOIN notification_deliveries d USING(id)
                      WHERE o.user_id=$1 AND o.kind='verify_contact' AND d.channel=$2",
                     [user.id.into(), channel.into()],
                 )).await.unwrap().unwrap();
-                let code = delivery.try_get::<String>("", "code").unwrap();
+                let payload = delivery.try_get::<Value>("", "payload").unwrap();
+                assert_eq!(payload["to"], value);
+                let code = payload["code"].as_str().unwrap();
                 let (_, verified, _) = call(
                     &router,
                     &cookies,
                     "/account/profile/verify-contact",
-                    Some(&[("csrf_token", &csrf), ("nonce", nonce), ("code", &code)]),
+                    Some(&[("csrf_token", &csrf), ("nonce", nonce), ("code", code)]),
                 )
                 .await;
                 assert_eq!(verified["code"], 0);
@@ -2392,9 +2555,9 @@ async fn applicants_can_track_organization_decisions_and_received_invitations() 
     )
     .await;
     f.sql(
-        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,expires_at) VALUES
-           ($1,'member@example.test','member','visible',now()+interval '1 day'),
-           ($1,'unrelated@example.test','member','hidden',now()+interval '1 day')",
+        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,expires_at,status) VALUES
+           ($1,'Member@EXAMPLE.test','member','visible',now()+interval '1 day','pending'),
+           ($1,'other@example.test','member','hidden',now()+interval '1 day','pending')",
         vec![tenant.into()],
     )
     .await;
@@ -2653,7 +2816,14 @@ async fn approval_progress_members_and_audit_share_existing_security() {
             .is_err()
     );
     let own = Uuid::now_v7();
-    f.sql("INSERT INTO enrollments(id,email,token_hash,status,expires_at) VALUES($1,'member@example.test','owner-token','ready',now()+interval '1 day')",vec![own.into()]).await;
+    let foreign = Uuid::now_v7();
+    f.sql(
+        "INSERT INTO enrollments(id,email,token_hash,status,expires_at) VALUES
+         ($1,'Member@EXAMPLE.test','owner-token','ready',now()+interval '1 day'),
+         ($2,'other@example.test','other-token','ready',now()+interval '1 day')",
+        vec![own.into(), foreign.into()],
+    )
+    .await;
     let (_, page, _) = call(
         &router,
         &admin,
@@ -2690,18 +2860,15 @@ async fn approval_progress_members_and_audit_share_existing_security() {
             .iter()
             .any(|v| v.to_str().unwrap().starts_with("pero_enrollment="))
     );
-    let foreign = Uuid::now_v7();
-    assert_ne!(
-        call(
-            &router,
-            &owner,
-            &format!("/account/enrollments/{foreign}"),
-            Some(&[("csrf_token", &owner_csrf), ("action", "withdraw")])
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    let (status, denied, _) = call(
+        &router,
+        &owner,
+        &format!("/account/enrollments/{foreign}"),
+        Some(&[("csrf_token", &owner_csrf), ("action", "withdraw")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"], "enrollment_unavailable");
     let members = format!("/dashboard/apps/{}/members", f.app);
     assert_eq!(
         call(

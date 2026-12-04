@@ -3,6 +3,7 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 use pero_cache_redis::{RateLimitError, enforce_rate_limit};
 
+use crate::service::recovery;
 use crate::state::app::AppState;
 use crate::web::sso::dto::{ForgotPasswordForm, ForgotPasswordView};
 use pero_cache_redis::rate_limit_key::{rl_reset, rl_reset_ip};
@@ -40,8 +41,8 @@ pub async fn post_forgot(
         return render_forgot(jar, &state, "invalid_csrf".to_owned(), false);
     }
 
-    let identifier = form.identifier.trim();
-    if identifier.is_empty() {
+    let identifier = form.identifier.as_str();
+    if identifier.trim().is_empty() {
         return render_forgot(jar, &state, "identifier_required".to_owned(), false);
     }
 
@@ -59,8 +60,12 @@ pub async fn post_forgot(
         }
     }
 
+    let channel = form.identifier_type;
+    let Some(identifier) = channel.normalize(identifier) else {
+        return render_forgot(jar, &state, channel.format_error().to_owned(), false);
+    };
     let rate_limit_key =
-        pero_utils::crypto::sha256_hex(&pero_utils::string::canonical_rate_limit_key(identifier));
+        pero_utils::crypto::sha256_hex(&pero_utils::string::canonical_rate_limit_key(&identifier));
     let Ok(key) = rl_reset.key(&rate_limit_key) else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -75,12 +80,10 @@ pub async fn post_forgot(
         }
     }
 
-    if let Err(error) = crate::service::recovery::request(&state, identifier).await {
+    if let Err(error) = recovery::request(&state, &identifier).await {
         tracing::error!(%error, "Password recovery failed");
         return match error {
-            crate::service::recovery::RecoveryError::Signing(_) => {
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR
-            }
+            recovery::RecoveryError::Signing(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             _ => axum::http::StatusCode::SERVICE_UNAVAILABLE,
         }
         .into_response();

@@ -259,19 +259,50 @@ export function Tenants({
           description={`${tenant.slug || "—"} · ${tenantStatus(tenant.status)}${tenant.platform_suspended ? ` · ${t("平台停用")}` : ""} · ${labelValue("所有者", tenant.owner_name || "—")}`}
         />
         <Panel title={t("组织设置")}>
-          <Stack direction={{ xs: "column", sm: "row" }} sx={{ alignItems: { sm: "center" } }} spacing={2}>
-            <Typography>{labelValue("成员", `${tenant.members}/${tenant.max_members}`)}</Typography>
+          <Stack
+            direction={{ xs: "column", sm: "row" }}
+            sx={{ alignItems: { sm: "center" } }}
+            spacing={2}
+          >
+            <Typography>
+              {labelValue("成员", `${tenant.members}/${tenant.max_members}`)}
+            </Typography>
             {tenant.status !== "deleted" && (
-              <Button variant="outlined" onClick={() => editor("设置成员上限",
-                `/dashboard/tenants/${tenant.id}/member-limit`, [
-                  { name:"max_members", label:"成员上限", type:"number", required:true },
-                ], { max_members:String(tenant.max_members) })}>{t("修改上限")}</Button>
+              <Button
+                variant="outlined"
+                onClick={() =>
+                  editor(
+                    "设置成员上限",
+                    `/dashboard/tenants/${tenant.id}/member-limit`,
+                    [
+                      {
+                        name: "max_members",
+                        label: "成员上限",
+                        type: "number",
+                        required: true,
+                      },
+                    ],
+                    { max_members: String(tenant.max_members) },
+                  )
+                }
+              >
+                {t("修改上限")}
+              </Button>
             )}
             {tenant.status !== "deleted" && (
-              <Button color={tenant.status === "active" ? "error" : "primary"}
-                onClick={() => ask(tenant.status === "active" ? "停用组织" : "恢复组织",
-                  `/dashboard/tenants/${tenant.id}/status`,
-                  { status: tenant.status === "active" ? "disabled" : "active" })}>
+              <Button
+                color={tenant.status === "active" ? "error" : "primary"}
+                onClick={() =>
+                  ask(
+                    tenant.status === "active" ? "停用组织" : "恢复组织",
+                    `/dashboard/tenants/${tenant.id}/status`,
+                    {
+                      status:
+                        tenant.status === "active" ? "disabled" : "active",
+                    },
+                  )
+                }
+              >
                 {t(tenant.status === "active" ? "停用" : "恢复")}
               </Button>
             )}
@@ -335,24 +366,29 @@ export function Tenants({
             ]}
             actions={(app) => (
               <>
-                {app.request_status === "pending" && app.request_id &&
+                {app.request_status === "pending" &&
+                  app.request_id &&
                   !app.granted &&
                   tenant.status !== "deleted" && (
                     <>
-                      {app.status === "active" && tenant.status === "active" && (
-                        <Button
-                          size="small"
-                          onClick={() =>
-                            ask(
-                              "批准应用申请",
-                              `/dashboard/tenants/${tenant.id}/applications/${app.id}`,
-                              { action: "approve", request_id: app.request_id },
-                            )
-                          }
-                        >
-                          {t("批准")}
-                        </Button>
-                      )}
+                      {app.status === "active" &&
+                        tenant.status === "active" && (
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              ask(
+                                "批准应用申请",
+                                `/dashboard/tenants/${tenant.id}/applications/${app.id}`,
+                                {
+                                  action: "approve",
+                                  request_id: app.request_id,
+                                },
+                              )
+                            }
+                          >
+                            {t("批准")}
+                          </Button>
+                        )}
                       <Button
                         size="small"
                         color="error"
@@ -370,7 +406,9 @@ export function Tenants({
                   )}
                 {tenant.status !== "deleted" &&
                   app.organization_access === "restricted" &&
-                  (app.granted || (app.status === "active" && tenant.status === "active")) && (
+                  (app.granted ||
+                    (app.status === "active" &&
+                      tenant.status === "active")) && (
                     <Button
                       size="small"
                       color={app.granted ? "error" : "primary"}
@@ -420,40 +458,43 @@ export function Tenants({
   if (view === "TenantChoiceView") {
     return (
       <AuthLayout>
-            <Heading
-              title={t("选择工作空间")}
-              description={t("本次授权将限定在选择的个人或组织空间内。")}
-            />
-            <Box component="form" method="post" action="/oauth2/authorize/tenant">
-              <input type="hidden" name="csrf_token" value={data.csrf_token} />
-              <input type="hidden" name="token" value={data.token} />
-              <Stack spacing={1.5}>
-                {data.choices.length === 0 ? (
-                  <Typography color="text.secondary">
-                    {t("当前没有可访问的工作空间。请先加入一个允许使用此应用的组织，或联系管理员开通准入。")}
-                  </Typography>
-                ) : (
-                  data.choices.map((option) => (
-                    <Button
-                      fullWidth
-                      key={option.id}
-                      variant="outlined"
-                      type="submit"
-                      name="tenant_id"
-                      value={option.id}
-                      sx={{ overflowWrap: "anywhere" }}
-                    >
-                      {option.name} · {option.kind === "personal" ? t("个人") : t("组织")}
-                    </Button>
-                  ))
+        <Heading
+          title={t("选择工作空间")}
+          description={t("本次授权将限定在选择的个人或组织空间内。")}
+        />
+        <Box component="form" method="post" action="/oauth2/authorize/tenant">
+          <input type="hidden" name="csrf_token" value={data.csrf_token} />
+          <input type="hidden" name="token" value={data.token} />
+          <Stack spacing={1.5}>
+            {data.choices.length === 0 ? (
+              <Typography color="text.secondary">
+                {t(
+                  "当前没有可访问的工作空间。请先加入一个允许使用此应用的组织，或联系管理员开通准入。",
                 )}
-              </Stack>
-            </Box>
-            {data.choices.length === 0 && (
-              <Button component={RouterLink} to="/account/tenants" sx={{ mt: 2 }}>
-                {t("管理我的组织")}
-              </Button>
+              </Typography>
+            ) : (
+              data.choices.map((option) => (
+                <Button
+                  fullWidth
+                  key={option.id}
+                  variant="outlined"
+                  type="submit"
+                  name="tenant_id"
+                  value={option.id}
+                  sx={{ overflowWrap: "anywhere" }}
+                >
+                  {option.name} ·{" "}
+                  {option.kind === "personal" ? t("个人") : t("组织")}
+                </Button>
+              ))
             )}
+          </Stack>
+        </Box>
+        {data.choices.length === 0 && (
+          <Button component={RouterLink} to="/account/tenants" sx={{ mt: 2 }}>
+            {t("管理我的组织")}
+          </Button>
+        )}
       </AuthLayout>
     );
   }
@@ -566,7 +607,15 @@ export function Tenants({
         <Stack direction="row" spacing={2} sx={{ alignItems: "center", mb: 2 }}>
           <Chip label={tenantRole(tenant.role)} />
           <Chip variant="outlined" label={tenantStatus(tenant.status)} />
-          {isOrganization && <Chip variant="outlined" label={labelValue("成员上限", `${member_count}/${tenant.max_members}`)} />}
+          {isOrganization && (
+            <Chip
+              variant="outlined"
+              label={labelValue(
+                "成员上限",
+                `${member_count}/${tenant.max_members}`,
+              )}
+            />
+          )}
           {tenant.slug && (
             <Typography color="text.secondary">/{tenant.slug}</Typography>
           )}
@@ -684,7 +733,8 @@ export function Tenants({
               if (
                 app.organization_access !== "restricted" ||
                 app.granted ||
-                (!pending && (app.status !== "active" || tenant.status !== "active"))
+                (!pending &&
+                  (app.status !== "active" || tenant.status !== "active"))
               ) {
                 return null;
               }
@@ -833,21 +883,46 @@ export function Tenants({
         </Panel>
       )}
 
-      {isOrganization && isOwner && !tenant.platform_suspended && member_count === 1 && (
-        <Panel title={t("解散组织")}>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            {t("解散将立即停止该组织访问所有应用，保留历史标识供业务系统对账；此操作不可恢复。")}
-          </Typography>
-          <Stack spacing={1} sx={{alignItems:"flex-start"}}>
-          <Button component={RouterLink} to={`/account/reauth?redirect=${encodeURIComponent(`/account/tenants/${tenant.id}`)}`} variant="outlined">{t("重新认证身份")}</Button>
-          <Button color="error" variant="outlined" onClick={() =>
-            editor("确认解散组织", `/account/tenants/${tenant.id}/delete`, [
-              { name: "confirmation", label: "输入组织标识以确认", required: true },
-            ])
-          }>{t("解散组织")}</Button>
-          </Stack>
-        </Panel>
-      )}
+      {isOrganization &&
+        isOwner &&
+        !tenant.platform_suspended &&
+        member_count === 1 && (
+          <Panel title={t("解散组织")}>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+              {t(
+                "解散将立即停止该组织访问所有应用，保留历史标识供业务系统对账；此操作不可恢复。",
+              )}
+            </Typography>
+            <Stack spacing={1} sx={{ alignItems: "flex-start" }}>
+              <Button
+                component={RouterLink}
+                to={`/account/reauth?redirect=${encodeURIComponent(`/account/tenants/${tenant.id}`)}`}
+                variant="outlined"
+              >
+                {t("重新认证身份")}
+              </Button>
+              <Button
+                color="error"
+                variant="outlined"
+                onClick={() =>
+                  editor(
+                    "确认解散组织",
+                    `/account/tenants/${tenant.id}/delete`,
+                    [
+                      {
+                        name: "confirmation",
+                        label: "输入组织标识以确认",
+                        required: true,
+                      },
+                    ],
+                  )
+                }
+              >
+                {t("解散组织")}
+              </Button>
+            </Stack>
+          </Panel>
+        )}
 
       {canManage && isOrganization && (
         <Panel title={t("邀请记录")}>

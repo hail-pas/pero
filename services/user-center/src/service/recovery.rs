@@ -78,7 +78,7 @@ pub async fn request(
     // Contact changes and issuance use the same user lock.
     let (channel, recipient) = if let Some(email) = ContactChannel::Email
         .verified_value(&user)
-        .filter(|value| value.eq_ignore_ascii_case(identifier))
+        .filter(|value| ContactChannel::Email.matches(value, identifier))
     {
         ("email", email)
     } else if let Some(phone) = ContactChannel::Phone

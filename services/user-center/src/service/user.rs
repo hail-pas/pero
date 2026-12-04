@@ -47,27 +47,23 @@ pub async fn update(
     if input.email.is_some() || input.phone.is_some() {
         access.require_global(P::UsersContactUpdate)?;
     }
-    for (channel, value, error) in [
-        (ContactChannel::Email, &input.email, "email_invalid"),
-        (ContactChannel::Phone, &input.phone, "phone_invalid"),
-    ] {
-        if value
-            .as_ref()
-            .and_then(|value| value.as_deref())
-            .is_some_and(|value| !channel.is_valid_format(value))
-        {
-            return Err(ManagementError::Invalid(error));
-        }
-    }
-    let changed = input.email.as_ref().is_some_and(|v| v != &user.email)
-        || input.phone.as_ref().is_some_and(|v| v != &user.phone);
     let mut active: users::ActiveModel = user.clone().into();
-    if let Some(email) = input.email {
-        ContactChannel::Email.apply_user_contact_update(&user, &mut active, email);
-    }
-
-    if let Some(phone) = input.phone {
-        ContactChannel::Phone.apply_user_contact_update(&user, &mut active, phone);
+    let mut contact_changed = false;
+    for (channel, value) in [
+        (ContactChannel::Email, input.email),
+        (ContactChannel::Phone, input.phone),
+    ] {
+        if let Some(mut new_value) = value {
+            if let Some(value) = &mut new_value {
+                let normalized = channel
+                    .normalize(value)
+                    .ok_or(ManagementError::Invalid(channel.format_error()))?;
+                if normalized != value.as_str() {
+                    *value = normalized.into_owned();
+                }
+            }
+            contact_changed |= channel.apply_user_contact_update(&user, &mut active, new_value);
+        }
     }
 
     if let Some(nickname) = input.nickname {
@@ -78,7 +74,7 @@ pub async fn update(
     }
     active.updated_at = Set(time::OffsetDateTime::now_utc());
     active.update(&txn).await?;
-    if changed {
+    if contact_changed {
         super::contact::invalidate_contact_credentials(&txn, id, None).await?;
         super::security::notify(&txn, &user, "contact_changed").await?;
     }

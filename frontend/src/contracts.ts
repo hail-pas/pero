@@ -546,6 +546,7 @@ export interface ViewDataMap {
       app_id: string;
       app_code: string;
       app_name: string;
+      app_logo_url: string | null;
       status: string;
     }[];
     all_apps: [string, string, string][];

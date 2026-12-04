@@ -31,6 +31,14 @@ import {
   type FormEvent,
 } from "react";
 import { RequestError, requestErrorText, type Values } from "./api";
+import {
+  createPhoneDraft,
+  PhoneNumberField,
+  phoneInputError,
+  phoneSubmissionValue,
+  type PhoneNumberDraft,
+  type PhoneNumberMode,
+} from "./components/phone-number-field";
 import { t, useLocale, type Message } from "./i18n";
 
 export type FieldOptions = string[][];
@@ -42,6 +50,7 @@ export interface Field {
   required?: boolean;
   disabled?: boolean;
   autoComplete?: string;
+  phoneMode?: PhoneNumberMode;
   /** Static options, or options derived from the current form values. */
   options?: FieldOptions | ((values: Values) => FieldOptions);
   hint?: string;
@@ -91,6 +100,12 @@ function optionsOf(field: Field, values: Values) {
     : field.options;
 }
 
+type FieldInput = Values[string] | PhoneNumberDraft;
+
+function isPhoneDraft(input: FieldInput): input is PhoneNumberDraft {
+  return input !== null && typeof input === "object";
+}
+
 function isEmpty(value: Values[string]) {
   return value === undefined || value === null || String(value).trim() === "";
 }
@@ -108,6 +123,7 @@ export function FieldsForm({
   submitSize = "large",
   onCancel,
   serverError = "",
+  errorScope,
   disabled = false,
   submitColor = "primary",
 }: {
@@ -123,27 +139,44 @@ export function FieldsForm({
   submitSize?: "small" | "medium" | "large";
   onCancel?: () => void;
   serverError?: string;
+  errorScope?: string;
   disabled?: boolean;
   submitColor?: "primary" | "warning" | "error" | "inherit";
 }) {
   useLocale();
   const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
-  const [values, setValues] = useState<Values>(() =>
+  const [inputs, setInputs] = useState<Record<string, FieldInput>>(() =>
     Object.fromEntries(
       fields
         .filter((field) => field.type !== "notice")
-        .map((f) => [
-          f.name,
-          f.options && !initial[f.name]
-            ? (f.default ?? "")
-            : Object.hasOwn(initial, f.name)
-              ? f.type === "checkbox"
-                ? Boolean(initial[f.name])
-                : (initial[f.name] ?? "")
-              : (f.default ?? (f.type === "checkbox" ? false : "")),
-        ]),
+        .map((f) => {
+          const value =
+            f.options && !initial[f.name]
+              ? (f.default ?? "")
+              : Object.hasOwn(initial, f.name)
+                ? f.type === "checkbox"
+                  ? Boolean(initial[f.name])
+                  : (initial[f.name] ?? "")
+                : (f.default ?? (f.type === "checkbox" ? false : ""));
+          return [
+            f.name,
+            f.type === "tel"
+              ? createPhoneDraft(String(value), f.phoneMode)
+              : value,
+          ];
+        }),
     ),
+  );
+  const values = useMemo<Values>(
+    () =>
+      Object.fromEntries(
+        Object.entries(inputs).map(([name, input]) => [
+          name,
+          isPhoneDraft(input) ? phoneSubmissionValue(input) : input,
+        ]),
+      ),
+    [inputs],
   );
   const [presetId, setPresetId] = useState("");
   const [presetParameter, setPresetParameter] = useState("");
@@ -159,7 +192,10 @@ export function FieldsForm({
     setError(
       serverError ? { value: new RequestError(serverError) } : undefined,
     );
-  }, [serverError]);
+  }, [serverError, errorScope]);
+  useEffect(() => {
+    if (errorScope !== undefined) setFieldErrors({});
+  }, [errorScope]);
   useEffect(() => {
     if (error) errorRef.current?.focus();
   }, [error]);
@@ -178,16 +214,14 @@ export function FieldsForm({
     field.requiredWhen ? field.requiredWhen(values) : Boolean(field.required);
   const isDisabled = (field: Field) =>
     busy || field.disabled || Boolean(field.disabledWhen?.(values));
-
   function validateField(field: Field) {
     if (field.type === "notice") return "";
-    if (
-      isRequired(field) &&
-      field.type !== "checkbox" &&
-      isEmpty(values[field.name])
-    )
+    const value = values[field.name];
+    const input = inputs[field.name];
+    if (value === null && isPhoneDraft(input)) return phoneInputError(input);
+    if (isRequired(field) && field.type !== "checkbox" && isEmpty(value))
       return "此字段为必填项";
-    return field.validate?.(values[field.name], values) ?? "";
+    return field.validate?.(value, values) ?? "";
   }
 
   function clearFieldError(name: string) {
@@ -239,17 +273,17 @@ export function FieldsForm({
     }
   }
 
-  function change(name: string, value: Values[string]) {
+  function change(name: string, value: FieldInput) {
     setError(undefined);
     clearFieldError(name);
-    const changes: Values = { [name]: value };
+    const changes: Record<string, FieldInput> = { [name]: value };
     for (const field of fields) {
       if (field.clearOnChange?.includes(name)) {
         changes[field.name] = undefined;
         clearFieldError(field.name);
       }
     }
-    setValues((current) => ({ ...current, ...changes }));
+    setInputs((current) => ({ ...current, ...changes }));
   }
 
   function renderField(f: Field) {
@@ -303,17 +337,49 @@ export function FieldsForm({
           )}
         </Box>
       );
+    const inputProps = {
+      name: f.name,
+      label: t(f.label),
+      required: isRequired(f),
+      disabled: isDisabled(f),
+      error: !!fieldError,
+      helperText: fieldError || t(f.hint),
+      sx: {
+        gridColumn: f.span === "full" || f.multiline ? "1 / -1" : undefined,
+      },
+      onBlur: () => {
+        const message = validateField(f);
+        if (message) {
+          setFieldErrors((current) => ({ ...current, [f.name]: message }));
+        } else {
+          clearFieldError(f.name);
+        }
+      },
+    };
+    if (f.type === "tel") {
+      const input = inputs[f.name];
+      return (
+        <PhoneNumberField
+          key={f.name}
+          {...inputProps}
+          autoComplete={f.autoComplete}
+          draft={
+            isPhoneDraft(input)
+              ? input
+              : createPhoneDraft(String(input ?? ""), f.phoneMode)
+          }
+          onChange={(draft) => change(f.name, draft)}
+        />
+      );
+    }
     const options = optionsOf(f, values);
     const input = (
       <TextField
         className="form-field"
         key={f.name}
+        {...inputProps}
         size={filters ? "small" : undefined}
-        name={f.name}
-        label={t(f.label)}
         value={values[f.name] ?? ""}
-        required={isRequired(f)}
-        disabled={isDisabled(f)}
         fullWidth
         select={options.length > 0}
         type={
@@ -321,8 +387,6 @@ export function FieldsForm({
         }
         multiline={f.multiline}
         minRows={f.multiline ? 3 : undefined}
-        error={!!fieldError}
-        helperText={fieldError || t(f.hint)}
         placeholder={f.placeholder ? t(f.placeholder) : undefined}
         autoComplete={
           f.autoComplete ??
@@ -335,19 +399,6 @@ export function FieldsForm({
               : undefined)
         }
         onChange={(e) => change(f.name, e.target.value)}
-        onBlur={() => {
-          const message = validateField(f);
-          setFieldErrors((current) =>
-            message
-              ? { ...current, [f.name]: message }
-              : Object.fromEntries(
-                  Object.entries(current).filter(([key]) => key !== f.name),
-                ),
-          );
-        }}
-        sx={{
-          gridColumn: f.span === "full" || f.multiline ? "1 / -1" : undefined,
-        }}
         slotProps={{
           ...(f.type === "password"
             ? {
@@ -513,7 +564,7 @@ export function FieldsForm({
                 setFieldErrors({});
                 const preset = presets.find((preset) => preset.id === id);
                 if (preset)
-                  setValues((current) => ({ ...current, ...preset.values }));
+                  setInputs((current) => ({ ...current, ...preset.values }));
               }}
             >
               <MenuItem value="">{t("自定义配置")}</MenuItem>
@@ -542,7 +593,7 @@ export function FieldsForm({
                   const valid = new RegExp(`^(?:${parameter.pattern})$`).test(
                     input,
                   );
-                  setValues((current) => ({
+                  setInputs((current) => ({
                     ...current,
                     ...parameter.values(valid ? input : ""),
                   }));
@@ -602,11 +653,16 @@ const hasOpenid = (values: Values) =>
     .includes("openid");
 const organizationMode = (values: Values) =>
   values.tenant_mode === "organization" || values.tenant_mode === "both";
+export const phoneField: Field = {
+  name: "phone",
+  label: "手机号",
+  type: "tel",
+};
 export const userFields: Field[] = [
   { ...text("username", "用户名", true), group: "基本信息" },
   { ...text("nickname", "昵称"), group: "基本信息" },
   { ...text("email", "邮箱"), group: "联系方式", type: "email" },
-  { ...text("phone", "手机号"), group: "联系方式" },
+  { ...phoneField, group: "联系方式" },
   {
     ...text("avatar_url", "头像 URL"),
     group: "基本信息",

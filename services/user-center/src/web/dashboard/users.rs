@@ -163,6 +163,7 @@ pub async fn detail(
             app_id: a.app_id,
             app_code: app.code,
             app_name: app.name,
+            app_logo_url: app.logo_url,
             status: a.status.to_string(),
         })
         .collect();
@@ -257,7 +258,7 @@ pub async fn update(
             id,
             crate::service::user::UserUpdate {
                 email: form.email.as_deref().map(util::empty_or_opt),
-                phone: form.phone.as_deref().map(util::empty_or_opt),
+                phone: form.phone.map(|phone| (!phone.is_empty()).then_some(phone)),
                 nickname: form.nickname.as_deref().map(util::empty_or_opt),
                 avatar_url: form.avatar_url.as_deref().map(util::empty_or_opt),
             },

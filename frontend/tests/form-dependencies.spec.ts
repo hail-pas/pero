@@ -45,7 +45,10 @@ test("application form renders organization fields only for organization modes",
     },
   });
   await page.goto("/dashboard/apps/new");
-  const tenantMode = page.getByRole("combobox", { name: "租户模式", exact: true });
+  const tenantMode = page.getByRole("combobox", {
+    name: "租户模式",
+    exact: true,
+  });
   const organizationAccess = page.getByRole("combobox", {
     name: "组织准入规则",
     exact: true,
@@ -142,7 +145,9 @@ test("client editor hides secret and ID token fields when not applicable", async
     },
   });
   await page.goto("/dashboard/apps/app-1");
-  await expect(page.getByRole("button", { name: "邀请开户", exact: true })).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "邀请开户", exact: true }),
+  ).toHaveCount(0);
   await page.getByRole("button", { name: "添加客户端", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(

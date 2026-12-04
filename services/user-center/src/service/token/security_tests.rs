@@ -188,16 +188,25 @@ async fn formatted_identifiers_keep_their_database_identity() {
     let base = format!("9{}", uuid::Uuid::now_v7().as_u128());
     let formatted = format!("{base}-123");
     let compact = format!("{base}123");
+    let phone_suffix = fixture.user.as_u128() % 1_000_000;
+    let phone = format!("+447400{phone_suffix:06}");
+    let formatted_phone = format!("0044 (0)7400 {phone_suffix:06}");
+    let phone_with_extension = format!("+44 7400 {phone_suffix:06} ext. 123");
+    let phone_with_spaces = format!("+44 7400 {phone_suffix:06}");
     let other_user = Uuid::now_v7();
     sql(
         &state.db,
-        "UPDATE users SET username=$2,phone=$2,phone_verified_at=now() WHERE id=$1",
-        vec![fixture.user.into(), formatted.clone().into()],
+        "UPDATE users SET username=$2,phone=$3,phone_verified_at=now() WHERE id=$1",
+        vec![
+            fixture.user.into(),
+            formatted.clone().into(),
+            phone.clone().into(),
+        ],
     )
     .await;
     sql(
         &state.db,
-        "INSERT INTO users(id,username,phone) VALUES($1,$2,$2)",
+        "INSERT INTO users(id,username) VALUES($1,$2)",
         vec![other_user.into(), compact.clone().into()],
     )
     .await;
@@ -252,45 +261,43 @@ async fn formatted_identifiers_keep_their_database_identity() {
     std::sync::Arc::make_mut(&mut state.config)
         .notification
         .endpoint = "https://gateway.example.test/send".into();
-    let (jar, csrf_token) = state
-        .web_security()
-        .ensure_csrf(axum_extra::extract::CookieJar::new());
-    let response = crate::web::sso::forgot_password::post_forgot(
-        axum::extract::State(state.clone()),
-        pero_api_axum::extractor::ClientIp(Some(source.into())),
-        jar,
-        axum::Form(crate::web::sso::dto::ForgotPasswordForm {
-            csrf_token,
-            identifier: formatted,
-        }),
-    )
-    .await;
-    assert_eq!(response.status(), http::StatusCode::OK);
-    let tokens = crate::db::entity::password_reset_tokens::Entity::find()
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(tokens.len(), 1);
-    assert_eq!(tokens[0].user_id, fixture.user);
-    // Legal mailbox characters must not bypass recovery throttling.
-    let email = format!("{base}{{a}}@example.test");
+    let email = format!("{base}{{A}}@MAIL");
+    let registered_email = crate::service::enrollment::email(&email).unwrap();
+    let email_variant = registered_email.clone();
     sql(
         &state.db,
         "UPDATE users SET email=$2,email_verified_at=now() WHERE id=$1",
-        vec![fixture.user.into(), email.clone().into()],
+        vec![fixture.user.into(), registered_email.into()],
     )
     .await;
     let (jar, csrf) = state
         .web_security()
         .ensure_csrf(axum_extra::extract::CookieJar::new());
-    for attempt in 0..4 {
+    use ContactChannel::{Email, Phone};
+    for (channel, identifier, error) in [
+        (Phone, formatted_phone.as_str(), "phone_invalid"),
+        (Phone, &phone_with_extension, "phone_invalid"),
+        (Phone, &phone_with_spaces, "phone_invalid"),
+        (Phone, "+2908999", "phone_invalid"),
+        (Phone, "+80012345678", "phone_invalid"),
+        (Phone, &phone, ""),
+        (Phone, &phone, ""),
+        (Phone, &phone, ""),
+        (Phone, &phone, "rate_limited"),
+        (Email, "lin.example.com", "email_invalid"),
+        (Email, &email, ""),
+        (Email, &email, ""),
+        (Email, &email, ""),
+        (Email, &email_variant, "rate_limited"),
+    ] {
         let response = crate::web::sso::forgot_password::post_forgot(
             axum::extract::State(state.clone()),
             pero_api_axum::extractor::ClientIp(Some(source.into())),
             jar.clone(),
             axum::Form(crate::web::sso::dto::ForgotPasswordForm {
                 csrf_token: csrf.clone(),
-                identifier: email.clone(),
+                identifier_type: channel,
+                identifier: identifier.to_owned(),
             }),
         )
         .await;
@@ -298,19 +305,9 @@ async fn formatted_identifiers_keep_their_database_identity() {
             .await
             .unwrap();
         let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(page["data"]["success"], attempt < 3);
-        if attempt == 3 {
-            assert_eq!(page["data"]["error"], "rate_limited");
-        }
+        assert_eq!(page["data"]["success"], error.is_empty());
+        assert_eq!(page["data"]["error"], error);
     }
-    use sea_orm::PaginatorTrait;
-    assert_eq!(
-        crate::db::entity::password_reset_tokens::Entity::find()
-            .count(&state.db)
-            .await
-            .unwrap(),
-        4
-    );
     // One source cannot bypass the budget by rotating recipient identifiers.
     let source = pero_api_axum::extractor::ClientIp(Some("192.0.2.33/32".parse().unwrap()));
     let source_key = pero_cache_redis::rate_limit_key::rl_reset_ip
@@ -323,6 +320,7 @@ async fn formatted_identifiers_keep_their_database_identity() {
         jar,
         axum::Form(crate::web::sso::dto::ForgotPasswordForm {
             csrf_token: csrf,
+            identifier_type: Email,
             identifier: format!("new-{base}@example.test"),
         }),
     )
@@ -333,34 +331,27 @@ async fn formatted_identifiers_keep_their_database_identity() {
     let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(page["data"]["error"], "rate_limited");
     state.cache.del(source_key).await.unwrap();
-    // Phone identifiers must match the stored contact.
-    let normalized_phone = format!("{base}456");
-    let formatted_phone = format!("{base}-456");
-    sql(
-        &state.db,
-        "UPDATE users SET phone=$2 WHERE id=$1",
-        vec![fixture.user.into(), normalized_phone.into()],
-    )
-    .await;
+    // Invalid phone input must not match a stored contact.
+    let invalid_phone = format!("{base}-456");
     let result = login
         .password_login(
             &state.session_service(),
             None,
             "phone",
-            &formatted_phone,
+            &invalid_phone,
             "OriginalPass123!",
             None,
         )
         .await;
     assert!(result.is_err());
-    crate::service::recovery::request(&state, &formatted_phone)
+    crate::service::recovery::request(&state, &invalid_phone)
         .await
         .unwrap();
     let tokens = crate::db::entity::password_reset_tokens::Entity::find()
         .all(&state.db)
         .await
         .unwrap();
-    assert_eq!(tokens.len(), 4);
+    assert_eq!(tokens.len(), 6);
     assert!(tokens.iter().all(|token| token.user_id == fixture.user));
     fixture.cleanup().await;
 }
@@ -3448,7 +3439,7 @@ async fn enrollment_policy_proof_and_membership_lifecycle() {
     sql(
         db,
         "INSERT INTO enrollments(id,email,phone,token_hash,expires_at) VALUES
-             ($1,'new@example.com',NULL,'pending_email',now()+interval '1 hour'),
+             ($1,'New@EXAMPLE.COM',NULL,'pending_email',now()+interval '1 hour'),
              ($2,NULL,'+15550101010','pending_phone',now()+interval '1 hour')",
         vec![by_email.into(), by_phone.into()],
     )

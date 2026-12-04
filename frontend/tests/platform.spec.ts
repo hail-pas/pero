@@ -338,6 +338,58 @@ test("contact change submits csrf and closes the dialog", async ({ page }) => {
   finish();
   await expect(page.getByRole("dialog")).not.toBeVisible();
 });
+
+test("phone binding keeps the selected dial code separate from typed and pasted numbers", async ({
+  page,
+}) => {
+  await mock(page, {
+    "/account/profile": {
+      view: "ProfileView",
+      data: { layout, csrf_token: "csrf-test", user: { ...user, phone: "" } },
+    },
+  });
+  await page.goto("/account/profile");
+  await page.getByRole("button", { name: "绑定手机" }).click();
+  const dialog = page.getByRole("dialog", { name: "绑定手机" });
+  const dialCode = dialog.getByRole("combobox", { name: "区号" });
+  const phone = dialog.getByRole("textbox", { name: /手机号/ });
+  const save = dialog.getByRole("button", { name: "保存更改" });
+  await expect(phone).toHaveAttribute("autocomplete", "tel-national");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.evaluate(() => navigator.clipboard.writeText("+44"));
+  await dialCode.press("ControlOrMeta+V");
+  await page.getByRole("option", { name: "英国 +44" }).click();
+  await expect(phone).toBeEmpty();
+  await expect(phone).toBeFocused();
+
+  await page.evaluate(() => navigator.clipboard.writeText("+47 412 34 567"));
+  await phone.press("ControlOrMeta+V");
+  await save.click();
+  await expect(phone).toHaveAttribute("aria-invalid", "true");
+  await expect(dialCode).toHaveValue("+44");
+
+  for (const international of ["0044 7400 123456", "447400123456"]) {
+    await phone.fill(international);
+    await save.click();
+    await expect(phone).toHaveAttribute("aria-invalid", "true");
+  }
+
+  await phone.press("ControlOrMeta+A");
+  await page.evaluate(() => navigator.clipboard.writeText("07400 123-456"));
+  await phone.press("ControlOrMeta+V");
+  await expect(phone).toHaveValue("07400 123-456");
+  await expect(dialCode).toHaveValue("+44");
+  const submitted = page.waitForRequest(
+    (request) =>
+      request.method() === "POST" &&
+      request.url().endsWith("/account/profile/change-phone"),
+  );
+  await save.click();
+  expect(
+    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
+  ).toMatchObject({ value: "+447400123456", csrf_token: "csrf-test" });
+  await expect(dialog).not.toBeVisible();
+});
 test("client creation displays generated secret once", async ({ page }) => {
   await mock(page, {
     "/dashboard/clients/new": { data: { secret: "test-once-only-secret" } },
@@ -369,6 +421,54 @@ test("client creation displays generated secret once", async ({ page }) => {
   await page.getByRole("button", { name: "已保存，关闭" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
 });
+test("phone login keeps its identifier separate and submits the full number", async ({
+  page,
+}) => {
+  await mock(page);
+  await page.goto("/account/login");
+  const methods = page.getByRole("group", { name: "登录方式" });
+  const username = page.getByRole("textbox", { name: /用户名/ });
+  const phone = page.getByRole("textbox", { name: /手机号/ });
+  const login = page.getByRole("button", { name: "登录", exact: true });
+  await username.fill("lin");
+  await page.getByLabel(/^密码/).fill("Test123!");
+  await methods.getByRole("button", { name: "手机号" }).click();
+  await expect(phone).toBeEmpty();
+  await expect(phone).toHaveAttribute("autocomplete", "username");
+  await expect(page.getByRole("combobox", { name: "区号" })).toHaveCount(0);
+  await phone.pressSequentially("13800000000");
+  await login.click();
+  await expect(phone).toHaveAccessibleDescription("请输入有效的手机号");
+  const invalidPhone = page
+    .getByRole("alert")
+    .filter({ hasText: "请输入有效的手机号" });
+  await expect(invalidPhone).toBeVisible();
+  await methods.getByRole("button", { name: "用户名" }).click();
+  await expect(username).toHaveValue("lin");
+  await expect(invalidPhone).toBeHidden();
+  await methods.getByRole("button", { name: "手机号" }).click();
+  await expect(phone).toHaveValue("13800000000");
+  await expect(phone).not.toHaveAttribute("aria-invalid", "true");
+
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.evaluate(() => navigator.clipboard.writeText("+86 138-0000-0000"));
+  await phone.press("ControlOrMeta+A");
+  await phone.press("ControlOrMeta+V");
+  await expect(phone).toHaveValue("+86 138-0000-0000");
+  const submitted = page.waitForRequest(
+    (request) =>
+      request.method() === "POST" && request.url().endsWith("/account/login"),
+  );
+  await login.click();
+  const form = new URLSearchParams((await submitted).postData()!);
+  expect(Object.fromEntries(form)).toMatchObject({
+    identifier_type: "phone",
+    identifier: "+8613800000000",
+    password: "Test123!",
+  });
+  expect(form.has("phone")).toBe(false);
+});
+
 test("login stays busy while loading the redirected profile", async ({
   page,
 }) => {
@@ -2636,7 +2736,10 @@ test("recovery retries clear previous success before reporting a new failure", a
   });
   let attempts = 0;
   await page.route("**/sso/forgot-password", async (route) => {
-    if (route.request().method() !== "POST") return route.fallback();
+    const request = route.request();
+    if (request.method() !== "POST") return route.fallback();
+    const form = new URLSearchParams(request.postData()!);
+    expect(form.get("identifier_type")).toBe("email");
     if (++attempts === 1)
       return route.fulfill({
         json: {
@@ -2647,7 +2750,7 @@ test("recovery retries clear previous success before reporting a new failure", a
     return route.abort("failed");
   });
   await page.goto("/sso/forgot-password");
-  await page.getByLabel("邮箱或完整手机号").fill("lin@example.com");
+  await page.getByRole("textbox", { name: "邮箱" }).fill("lin@example.com");
   await page.getByRole("button", { name: "发送恢复通知" }).click();
   await expect(
     page.getByText("如果账户可恢复，你将收到重置密码的通知。", { exact: true }),
@@ -2659,6 +2762,62 @@ test("recovery retries clear previous success before reporting a new failure", a
   await expect(
     page.getByText("如果账户可恢复，你将收到重置密码的通知。", { exact: true }),
   ).toHaveCount(0);
+});
+
+test("phone recovery validates the number and permits retry after a server rejection", async ({
+  page,
+}) => {
+  const data = { csrf_token: "csrf-test", error: "", success: false };
+  await mock(page, {
+    "/sso/forgot-password": {
+      view: "ForgotPasswordView",
+      data,
+    },
+  });
+  const identifiers: (string | null)[] = [];
+  await page.route("**/sso/forgot-password", async (route) => {
+    const request = route.request();
+    if (request.method() !== "POST") return route.fallback();
+    const form = new URLSearchParams(request.postData()!);
+    expect(form.get("identifier_type")).toBe("phone");
+    const identifier = form.get("identifier");
+    identifiers.push(identifier);
+    const success = identifier === "+447400123456";
+    await route.fulfill({
+      json: {
+        view: "ForgotPasswordView",
+        data: { ...data, success, error: success ? "" : "phone_invalid" },
+      },
+    });
+  });
+  await page.goto("/sso/forgot-password");
+  const methods = page.getByRole("group", { name: "恢复方式" });
+  await methods.getByRole("button", { name: "手机号" }).click();
+  const phone = page.getByRole("textbox", { name: /手机号/ });
+  const send = page.getByRole("button", { name: "发送恢复通知" });
+  await phone.fill("+442079460958");
+  await send.click();
+  await expect(phone).toHaveAttribute("aria-invalid", "true");
+  expect(identifiers).toEqual([]);
+  await phone.fill("+86 138 0000 0000");
+  await send.click();
+  await expect.poll(() => identifiers).toEqual(["+8613800000000"]);
+  const invalidPhone = page.getByText("请输入有效的手机号", { exact: true });
+  await expect(invalidPhone).toBeVisible();
+  await methods.getByRole("button", { name: "邮箱" }).click();
+  await expect(invalidPhone).toBeHidden();
+  await methods.getByRole("button", { name: "手机号" }).click();
+  await expect(phone).toHaveValue("+86 138 0000 0000");
+  await expect(invalidPhone).toBeHidden();
+  await phone.fill("+447400123456");
+  await send.click();
+  const success = page.getByText("如果账户可恢复，你将收到重置密码的通知。", {
+    exact: true,
+  });
+  await expect(success).toBeVisible();
+  expect(identifiers).toEqual(["+8613800000000", "+447400123456"]);
+  await methods.getByRole("button", { name: "邮箱" }).click();
+  await expect(success).toBeHidden();
 });
 
 test("consent errors from a previous action do not duplicate the next form error", async ({

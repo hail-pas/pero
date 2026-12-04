@@ -215,7 +215,10 @@ async fn insert_signing_key(
     Ok(())
 }
 
-fn validate_admin(a: &AdminConfig, password_policy: &config::PasswordConfig) -> Result<(), String> {
+fn prepare_admin(
+    a: &mut AdminConfig,
+    password_policy: &config::PasswordConfig,
+) -> Result<(), String> {
     let username = a.username.trim();
     user_center::db::helper::user::validate_username(username)
         .map_err(|error| format!("admin.username: {error}"))?;
@@ -223,24 +226,17 @@ fn validate_admin(a: &AdminConfig, password_policy: &config::PasswordConfig) -> 
         .validate_password(&a.password)
         .map_err(|error| format!("admin.password: {error}"))?;
     for (channel, value) in [
-        (ContactChannel::Email, &a.email),
-        (ContactChannel::Phone, &a.phone),
+        (ContactChannel::Email, &mut a.email),
+        (ContactChannel::Phone, &mut a.phone),
     ] {
-        if value
-            .as_ref()
-            .is_some_and(|value| !channel.is_valid_format(value.trim()))
-        {
-            return Err(format!("admin.{} 格式不正确", channel.key()));
+        if let Some(value) = value {
+            *value = channel
+                .normalize(value)
+                .ok_or_else(|| format!("admin.{} 格式不正确", channel.key()))?
+                .into_owned();
         }
     }
     Ok(())
-}
-
-fn trimmed_optional(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn admin_user_model(
@@ -248,16 +244,13 @@ fn admin_user_model(
     cfg: &AdminConfig,
     now: time::OffsetDateTime,
 ) -> users::ActiveModel {
-    let email = trimmed_optional(cfg.email.as_deref());
-    let phone = trimmed_optional(cfg.phone.as_deref());
-
     users::ActiveModel {
         id: Set(user_id),
         username: Set(cfg.username.trim().to_owned()),
-        email_verified_at: Set(email.as_ref().map(|_| now)),
-        email: Set(email),
-        phone_verified_at: Set(phone.as_ref().map(|_| now)),
-        phone: Set(phone),
+        email_verified_at: Set(cfg.email.as_ref().map(|_| now)),
+        email: Set(cfg.email.clone()),
+        phone_verified_at: Set(cfg.phone.as_ref().map(|_| now)),
+        phone: Set(cfg.phone.clone()),
         nickname: Set(None),
         avatar_url: Set(None),
         status: Set(UserStatus::Active),
@@ -333,7 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let bootstrap_content = std::fs::read_to_string(&bootstrap_path)?;
-    let bootstrap_cfg: BootstrapConfig =
+    let mut bootstrap_cfg: BootstrapConfig =
         toml::from_str(&bootstrap_content).map_err(|e: toml::de::Error| {
             // Parser diagnostics may quote a line containing a credential.
             let offset = e.span().map_or(0, |span| span.start);
@@ -362,9 +355,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin = if cli.only.contains(&Task::Admin) {
         let cfg = bootstrap_cfg
             .admin
-            .as_ref()
+            .as_mut()
             .ok_or("bootstrap.toml 缺少 [admin]")?;
-        validate_admin(cfg, &app_config.password)?;
+        prepare_admin(cfg, &app_config.password)?;
         Some(cfg)
     } else {
         None

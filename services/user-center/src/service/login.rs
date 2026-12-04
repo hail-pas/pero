@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ipnetwork::IpNetwork;
 use pero_cache_redis::RedisCacheStore;
 use pero_cache_redis::rate_limit::{RateLimitError, enforce_rate_limit, rate_limit_check};
@@ -5,6 +7,7 @@ use pero_cache_redis::rate_limit_key::{login_fail, rl_login_account, rl_login_ip
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, sea_query::Expr};
 use uuid::Uuid;
 
+use super::contact::ContactChannel;
 use crate::db::entity::identities;
 use crate::db::enums::LoginEventType;
 
@@ -144,17 +147,28 @@ impl<'a> LoginService<'a> {
         password: &str,
         expected_user: Option<Uuid>,
     ) -> Result<String, PasswordLoginError> {
-        let identifier = identifier.trim();
-        self.check_rate_limit(ip, identifier).await?;
+        let identifier = match identifier_type {
+            "email" => ContactChannel::Email
+                .normalize(identifier)
+                .unwrap_or_default(),
+            "phone" => ContactChannel::Phone
+                .normalize(identifier)
+                .unwrap_or_default(),
+            _ => Cow::Borrowed(identifier.trim()),
+        };
+        self.check_rate_limit(ip, &identifier).await?;
 
-        let user =
-            crate::db::helper::user::find_by_identifier(self.db, identifier_type, identifier)
+        let user = if identifier.is_empty() {
+            None
+        } else {
+            crate::db::helper::user::find_by_identifier(self.db, identifier_type, &identifier)
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "Login account lookup unavailable");
                     PasswordLoginError::ServiceUnavailable
                 })?
-                .filter(|user| expected_user.is_none_or(|id| id == user.id));
+                .filter(|user| expected_user.is_none_or(|id| id == user.id))
+        };
         let identity = match &user {
             Some(user) => self.find_password_identity(user.id).await?,
             None => None,

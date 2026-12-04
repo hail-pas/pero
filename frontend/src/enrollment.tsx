@@ -20,6 +20,7 @@ import {
   invitationExceptionFields,
   invitationFields,
   invitationValues,
+  phoneField,
   type Field,
 } from "./forms";
 import {
@@ -41,18 +42,6 @@ const emailField: Field = {
   label: "邮箱",
   type: "email",
   autoComplete: "email",
-};
-const phoneField: Field = {
-  name: "phone",
-  label: "手机号",
-  type: "tel",
-  autoComplete: "tel",
-  hint: "请填写国际区号，例如 +8613800000000。",
-  validate: (value) => {
-    const phone = String(value ?? "").trim();
-    if (phone && !/^\+[1-9][0-9]{6,14}$/.test(phone))
-      return () => errorText("invalid_phone");
-  },
 };
 const usernameField: Field = {
   name: "username",
@@ -863,7 +852,12 @@ export function Admission({
                     size="small"
                     disabled={busy}
                     onClick={() =>
-                      run(() => mutate(endpoint, { action: "withdraw", request_id: r.request_id }))
+                      run(() =>
+                        mutate(endpoint, {
+                          action: "withdraw",
+                          request_id: r.request_id,
+                        }),
+                      )
                     }
                   >
                     {t("撤回申请")}

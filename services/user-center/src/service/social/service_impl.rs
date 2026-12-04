@@ -10,6 +10,7 @@ use crate::cache::key::social_state;
 use crate::db::entity::{identities, identity_providers as ip, users};
 use crate::db::enums::{IdentityProviderKind, UserStatus};
 use crate::db::helper::provider::{ProviderWithSecret, find_provider_with_secret};
+use crate::service::contact::ContactChannel;
 
 impl<'a> SocialLoginService<'a> {
     pub fn new(
@@ -461,16 +462,13 @@ impl<'a> SocialLoginService<'a> {
         let Some(email) = info
             .email
             .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .and_then(|email| ContactChannel::Email.normalize(email))
         else {
             return Ok(None);
         };
 
-        let user = users::Entity::find()
-            .filter(users::Column::Email.eq(email))
-            .filter(users::Column::DeletedAt.is_null())
-            .one(self.db)
+        let user = ContactChannel::Email
+            .find_account(self.db, &email)
             .await
             .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
 

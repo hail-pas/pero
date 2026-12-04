@@ -15,6 +15,7 @@
     "@fontsource-variable/dm-sans": "^5.2.5",
     "@mui/icons-material": "^9.5.0",
     "@mui/material": "^9.5.0",
+    "libphonenumber-js": "^1.13.17",
     "minimal-shared": "^1.0.7",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

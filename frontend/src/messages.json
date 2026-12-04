@@ -136,7 +136,7 @@
   "existing_identity_required": "这个第三方身份尚未关联账户，请使用已有账户的登录方式。",
   "registration_closed": "此入口暂未开放注册，请联系管理员。",
   "invalid_email": "请输入有效的邮箱。",
-  "invalid_phone": "请输入带国际区号的手机号，例如 +8613800000000。",
+  "invalid_phone": "请输入有效的手机号",
   "email_domain_not_allowed": "此邮箱域名不符合准入要求。",
   "verified_email_required": "请先在个人资料中绑定并验证邮箱。",
   "approval_required": "申请需要管理员审批。",

@@ -5,20 +5,13 @@ import {
   PersonOutlineRounded,
   SmartphoneRounded,
 } from "@mui/icons-material";
-import {
-  Alert,
-  Box,
-  Button,
-  Divider,
-  Stack,
-  Typography,
-} from "@mui/material";
+import { Alert, Box, Button, Divider, Stack, Typography } from "@mui/material";
 import { useState } from "react";
 import { useAction } from "./use-action";
 import { Link as RouterLink, useLocation } from "react-router-dom";
 import { errorText } from "./api";
 import type { ViewEnvelope, AuthView } from "./contracts";
-import { FieldsForm, type Field } from "./forms";
+import { FieldsForm, phoneField, type Field } from "./forms";
 import { t, useLocale } from "./i18n";
 import { AuthLayout } from "./components/auth-layout";
 import { Segment } from "./components/segment";
@@ -43,8 +36,8 @@ export function Auth({
   useLocale();
   const { view, data } = page;
   const location = useLocation();
-  const [identifierType, setIdentifierType] =
-    useState<IdentifierType>("username");
+  const [method, setMethod] = useState<IdentifierType>("username");
+  const [showFeedback, setShowFeedback] = useState(true);
   const {
     busy: actionBusy,
     error: actionFailure,
@@ -59,6 +52,7 @@ export function Auth({
   const login = view === "LoginView" || view === "AccountLoginView",
     forgot = view === "ForgotPasswordView",
     reset = view === "ResetPasswordView";
+  const identifierType = forgot && method === "username" ? "email" : method;
   const resetUnavailable =
     reset &&
     ["missing_token", "invalid_token", "token_already_used"].includes(
@@ -89,7 +83,10 @@ export function Auth({
   let content: React.ReactNode;
   if (view === "AppAccessDeniedView") {
     const recover = (action: string, request_id?: string) =>
-      runAction({ action, token: data.token, request_id }, "/oauth2/authorize/access");
+      runAction(
+        { action, token: data.token, request_id },
+        "/oauth2/authorize/access",
+      );
     const pending = data.application?.status === "pending" && !data.granted;
     content = (
       <Stack spacing={2}>
@@ -153,7 +150,10 @@ export function Auth({
                 </Button>
               )}
             {pending && (
-              <Button disabled={actionBusy} onClick={() => recover("withdraw", data.application?.id)}>
+              <Button
+                disabled={actionBusy}
+                onClick={() => recover("withdraw", data.application?.id)}
+              >
                 {t("撤回申请")}
               </Button>
             )}
@@ -259,22 +259,26 @@ export function Auth({
         : "registration_url" in data
           ? data.registration_url
           : "/sso/register?entry=platform";
-    let fields: Field[] = login
-      ? [
-          {
-            name: "identifier",
-            label: t(loginMethods[identifierType][0]),
-            type:
-              identifierType === "email"
-                ? "email"
-                : identifierType === "phone"
-                  ? "tel"
-                  : "text",
-            placeholder: t("输入{{0}}", {
-              "0": t(loginMethods[identifierType][0]),
-            }),
+    const identifierLabel = t(loginMethods[identifierType][0]);
+    const identifierField: Field =
+      identifierType === "phone"
+        ? {
+            ...phoneField,
+            phoneMode: "international",
             required: true,
-          },
+            autoComplete: login ? "username" : "tel",
+          }
+        : {
+            name: "identifier",
+            label: identifierLabel,
+            type: identifierType === "email" ? "email" : "text",
+            autoComplete: forgot ? "email" : "username",
+            placeholder: t("输入{{0}}", { "0": identifierLabel }),
+            required: true,
+          };
+    const fields: Field[] = login
+      ? [
+          identifierField,
           {
             name: "password",
             label: t("密码"),
@@ -290,13 +294,7 @@ export function Auth({
           },
         ]
       : forgot
-        ? [
-            {
-              name: "identifier",
-              label: t("邮箱或完整手机号"),
-              required: true,
-            },
-          ]
+        ? [identifierField]
         : [
             {
               name: "new_password",
@@ -324,22 +322,27 @@ export function Auth({
             )}
           </Alert>
         )}
-        {"success" in data && data.success && (
+        {showFeedback && "success" in data && data.success && (
           <Alert severity="success" sx={{ mb: 3 }}>
             {forgot
               ? t("如果账户可恢复，你将收到重置密码的通知。")
               : t("密码已更新，请返回登录。")}
           </Alert>
         )}
-        {login && (
+        {(login || forgot) && (
           <Segment
             underline
-            label={t("登录方式")}
+            label={t(forgot ? "恢复方式" : "登录方式")}
             value={identifierType}
-            onChange={setIdentifierType}
+            onChange={(next) => {
+              if (next === identifierType) return;
+              setMethod(next);
+              setShowFeedback(false);
+            }}
             disabled={actionBusy || formBusy}
-            options={Object.entries(loginMethods).map(
-              ([value, [label, Icon]]) => ({
+            options={Object.entries(loginMethods)
+              .filter(([value]) => !forgot || value !== "username")
+              .map(([value, [label, Icon]]) => ({
                 value: value as IdentifierType,
                 label: (
                   <>
@@ -347,8 +350,7 @@ export function Auth({
                     {t(label)}
                   </>
                 ),
-              }),
-            )}
+              }))}
           />
         )}
         {resetUnavailable && (
@@ -368,15 +370,20 @@ export function Auth({
           <FieldsForm
             fullWidthSubmit
             key={view}
-            serverError={data.error}
+            serverError={showFeedback ? data.error : ""}
+            errorScope={login || forgot ? identifierType : undefined}
             onBusyChange={(busy) => {
               setFormBusy(busy);
               if (busy) clearError();
             }}
             fields={fields}
-            submit={async (values) => {
+            submit={async ({ phone, ...values }) => {
+              setShowFeedback(true);
               await mutate(location.pathname + location.search, {
                 ...values,
+                ...((login || forgot) && identifierType === "phone"
+                  ? { identifier: phone }
+                  : {}),
                 identifier_type: identifierType,
                 redirect: loginRedirect,
                 flow: registrationFlow,

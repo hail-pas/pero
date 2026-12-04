@@ -125,26 +125,16 @@ fn invalid() -> Error {
     Error::Invalid("enrollment_unavailable")
 }
 pub fn email(value: &str) -> Result<String, Error> {
-    let value = value.trim();
-    if !validator::ValidateEmail::validate_email(&value) || value.len() > 254 {
-        return Err(Error::Invalid("invalid_email"));
-    }
-    let (local, domain) = value.rsplit_once('@').ok_or_else(invalid)?;
-    let domain = url::Host::parse(domain)
-        .map_err(|_| Error::Invalid("invalid_email"))?
-        .to_string();
-    Ok(format!(
-        "{}@{}",
-        local.to_lowercase(),
-        domain.to_lowercase()
-    ))
+    ContactChannel::Email
+        .normalize(value)
+        .map(std::borrow::Cow::into_owned)
+        .ok_or(Error::Invalid("invalid_email"))
 }
 pub fn phone(value: &str) -> Result<String, Error> {
-    let value = value.trim();
-    if !super::contact::ContactChannel::Phone.is_valid_format(value) {
-        return Err(Error::Invalid("invalid_phone"));
-    }
-    Ok(value.to_owned())
+    ContactChannel::Phone
+        .normalize(value)
+        .map(std::borrow::Cow::into_owned)
+        .ok_or(Error::Invalid("invalid_phone"))
 }
 fn eligible_phone(p: &Policy) -> Result<(), Error> {
     if p.emergency_stop || p.mode != "self_service" || !p.domains.is_empty() {
@@ -152,12 +142,15 @@ fn eligible_phone(p: &Policy) -> Result<(), Error> {
     }
     Ok(())
 }
-fn contact(row: &Enrollment) -> Result<(&'static str, &str), Error> {
+fn contact(row: &Enrollment) -> Option<(ContactChannel, &str)> {
     row.email
         .as_deref()
-        .map(|address| ("email", address))
-        .or_else(|| row.phone.as_deref().map(|address| ("phone", address)))
-        .ok_or_else(invalid)
+        .map(|address| (ContactChannel::Email, address))
+        .or_else(|| {
+            row.phone
+                .as_deref()
+                .map(|address| (ContactChannel::Phone, address))
+        })
 }
 pub async fn policy<C: ConnectionTrait>(db: &C, app: Option<Uuid>) -> Result<Policy, Error> {
     Policy::find_by_statement(Statement::from_sql_and_values(
@@ -423,7 +416,7 @@ async fn enqueue_delivery<C: ConnectionTrait>(
     db: &C,
     state: &AppState,
     id: Uuid,
-    contact: (&str, &str),
+    contact: (ContactChannel, &str),
     token: &str,
     expires: OffsetDateTime,
 ) -> Result<(), Error> {
@@ -432,7 +425,7 @@ async fn enqueue_delivery<C: ConnectionTrait>(
         db,
         id,
         &super::notify::Notification {
-            channel,
+            channel: channel.key(),
             kind: "enrollment",
             to: address,
             code: None,
@@ -657,10 +650,8 @@ async fn start_contact(
     // Only addressed invitations compete for the partial unique index.
     if invited && let Some(address) = address {
         if app.is_some()
-            && users::Entity::find()
-                .filter(users::Column::Email.eq(address))
-                .filter(users::Column::DeletedAt.is_null())
-                .one(&txn)
+            && ContactChannel::Email
+                .find_account(&txn, address)
                 .await?
                 .is_some()
         {
@@ -685,9 +676,13 @@ async fn start_contact(
     let delivery_contact = if manual {
         None
     } else {
-        let channel = if is_phone { "phone" } else { "email" };
+        let channel = if is_phone {
+            ContactChannel::Phone
+        } else {
+            ContactChannel::Email
+        };
         let address = address.ok_or_else(invalid)?;
-        require_notification_channel(state, channel)?;
+        require_notification_channel(state, channel.key())?;
         limit_contact(state, address, invited).await?;
         Some((channel, address))
     };
@@ -771,16 +766,10 @@ pub async fn manage(
                 .one(&txn)
                 .await?
                 .ok_or_else(invalid)?;
-            if own
-                .email
-                .as_deref()
-                .zip(row.email.as_deref())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                || own
-                    .phone
-                    .as_deref()
-                    .zip(row.phone.as_deref())
-                    .is_some_and(|(a, b)| a == b)
+            let (channel, address) = contact(&row).ok_or_else(invalid)?;
+            if channel
+                .current_value(&own)
+                .is_some_and(|value| channel.matches(value, address))
             {
                 return Err(Error::Invalid("forbidden"));
             }
@@ -791,18 +780,17 @@ pub async fn manage(
             execute(&txn,"UPDATE enrollments SET status=$2,approved_by=$3,approved_at=now(),reason=$4,token_hash=$5,last_sent_at=now() WHERE id=$1",vec![id.into(),(if action=="approve" {"ready"} else {"rejected"}).into(),actor_id.into(),reason.into(),pero_utils::crypto::sha256_hex(&token).into()]).await?;
             cancel_notifications(&txn, id).await?;
             if action == "approve" {
-                let contact = contact(&row)?;
-                require_notification_channel(state, contact.0)?;
-                enqueue_delivery(&txn, state, id, contact, &token, row.expires_at).await?;
+                require_notification_channel(state, channel.key())?;
+                enqueue_delivery(&txn, state, id, (channel, address), &token, row.expires_at)
+                    .await?;
             } else {
-                let (channel, to) = contact(&row)?;
                 super::notify::enqueue_enrollment(
                     &txn,
                     id,
                     &super::notify::Notification {
-                        channel,
+                        channel: channel.key(),
                         kind: "enrollment_rejected",
-                        to,
+                        to: address,
                         code: None,
                         link: &registration_link(state, &token),
                     },
@@ -870,13 +858,21 @@ async fn redeliver<C: ConnectionTrait>(
     limit_recipient: bool,
 ) -> Result<(), Error> {
     check_redelivery(db, row).await?;
-    let contact = contact(row)?;
-    require_notification_channel(state, contact.0)?;
+    let (channel, address) = contact(row).ok_or_else(invalid)?;
+    require_notification_channel(state, channel.key())?;
     if limit_recipient {
-        limit_contact(state, contact.1, false).await?;
+        limit_contact(state, address, false).await?;
     }
     let token = rotate_token(db, row, false).await?;
-    enqueue_delivery(db, state, row.id, contact, &token, row.expires_at).await
+    enqueue_delivery(
+        db,
+        state,
+        row.id,
+        (channel, address),
+        &token,
+        row.expires_at,
+    )
+    .await
 }
 
 async fn check_redelivery<C: ConnectionTrait>(db: &C, row: &Enrollment) -> Result<(), Error> {
@@ -903,18 +899,10 @@ pub(crate) async fn existing_account<C: ConnectionTrait>(
     db: &C,
     row: &Enrollment,
 ) -> Result<Option<users::Model>, Error> {
-    let address = if let Some(email) = &row.email {
-        users::Column::Email.eq(email.clone())
-    } else if let Some(phone) = &row.phone {
-        users::Column::Phone.eq(phone.clone())
-    } else {
+    let Some((channel, address)) = contact(row) else {
         return Ok(None);
     };
-    Ok(users::Entity::find()
-        .filter(address)
-        .filter(users::Column::DeletedAt.is_null())
-        .one(db)
-        .await?)
+    Ok(channel.find_account(db, address).await?)
 }
 
 pub(crate) async fn already_admitted<C: ConnectionTrait>(
@@ -972,7 +960,7 @@ pub async fn finalize(
         let email = (!input.email.trim().is_empty())
             .then(|| email(input.email))
             .transpose()?;
-        let phone = (!input.phone.trim().is_empty())
+        let phone = (!input.phone.is_empty())
             .then(|| phone(input.phone))
             .transpose()?;
         (email, phone)
@@ -1024,25 +1012,23 @@ pub async fn finalize(
     let user = if let Some(session) = existing_session {
         let user =
             super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
-        let contact_matches = if let Some(email_address) = &row.email {
-            user.email.as_deref().and_then(|v| email(v).ok()).as_deref()
-                == Some(email_address.as_str())
-        } else {
-            user.phone.as_deref() == row.phone.as_deref()
-        };
+        let (channel, address) = contact(&row).ok_or_else(invalid)?;
+        let contact_matches = channel
+            .current_value(&user)
+            .is_some_and(|value| channel.matches(value, address));
         if !contact_matches || super::security::role(&txn, user.id).await?.is_some() {
             return Err(invalid());
         }
-        if !row.manual_delivery
-            && (row.email.is_some() && user.email_verified_at.is_none()
-                || row.phone.is_some() && user.phone_verified_at.is_none())
-        {
+        if !row.manual_delivery && !channel.is_verified(&user) {
             execute(
                 &txn,
-                if row.email.is_some() {
-                    "UPDATE users SET email_verified_at=now(),updated_at=now() WHERE id=$1"
-                } else {
-                    "UPDATE users SET phone_verified_at=now(),updated_at=now() WHERE id=$1"
+                match channel {
+                    ContactChannel::Email => {
+                        "UPDATE users SET email_verified_at=now(),updated_at=now() WHERE id=$1"
+                    }
+                    ContactChannel::Phone => {
+                        "UPDATE users SET phone_verified_at=now(),updated_at=now() WHERE id=$1"
+                    }
                 },
                 vec![user.id.into()],
             )

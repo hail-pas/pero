@@ -225,14 +225,13 @@ async fn change_contact(
         return json_error("invalid_csrf");
     }
 
-    let new_value = form.value.trim().to_owned();
-    if new_value.is_empty() {
+    if form.value.trim().is_empty() {
         return json_error(required_error(channel));
     }
 
-    if !channel.is_valid_format(&new_value) {
-        return json_error(format_error(channel));
-    }
+    let Some(new_value) = channel.normalize(&form.value) else {
+        return json_error(channel.format_error());
+    };
 
     let session = match extract_session(state, &jar).await {
         Ok(Some(s)) => s,
@@ -240,7 +239,7 @@ async fn change_contact(
         Err(status) => return status.into_response(),
     };
 
-    create_and_send_contact_request(state, &session, channel, Some(new_value)).await
+    create_and_send_contact_request(state, &session, channel, Some(new_value.into_owned())).await
 }
 
 async fn create_and_send_contact_request(
@@ -279,13 +278,6 @@ fn required_error(channel: ContactChannel) -> &'static str {
     match channel {
         ContactChannel::Email => "email_required",
         ContactChannel::Phone => "phone_required",
-    }
-}
-
-fn format_error(channel: ContactChannel) -> &'static str {
-    match channel {
-        ContactChannel::Email => "email_invalid",
-        ContactChannel::Phone => "phone_invalid",
     }
 }
 

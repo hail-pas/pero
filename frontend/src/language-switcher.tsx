@@ -42,7 +42,9 @@ export function LanguageSwitcher() {
             <ListItemText
               primary={<span lang={value}>{label}</span>}
               secondary={
-                locale === value ? undefined : t(value === "en" ? "英语" : "简体中文")
+                locale === value
+                  ? undefined
+                  : t(value === "en" ? "英语" : "简体中文")
               }
             />
             {locale === value && (

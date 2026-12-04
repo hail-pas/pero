@@ -1,4 +1,5 @@
 use crate::db::entity::authorization_requests;
+use crate::service::contact::ContactChannel;
 use crate::{service::enrollment, state::app::AppState, web::util};
 use axum::{
     Form,
@@ -709,7 +710,6 @@ async fn registration_session(
 }
 
 async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Response {
-    use crate::db::entity::users;
     let Some(token) = tenant_token(&jar) else {
         return Redirect::to("/sso/register").into_response();
     };
@@ -724,10 +724,8 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
         Ok(v) => v,
         Err(e) => return util::management_response(Err(e)),
     };
-    let existing = match users::Entity::find()
-        .filter(users::Column::Email.eq(invite.email.clone()))
-        .filter(users::Column::DeletedAt.is_null())
-        .one(&state.db)
+    let existing = match ContactChannel::Email
+        .find_account(&state.db, &invite.email)
         .await
     {
         Ok(v) => v,
@@ -1206,7 +1204,7 @@ pub async fn post(
                 )
                 .await
             } else {
-                let is_phone = !input.phone.trim().is_empty();
+                let is_phone = !input.phone.is_empty();
                 enrollment::start_from_request(
                     &state,
                     if is_phone { &input.phone } else { &input.email },

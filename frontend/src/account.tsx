@@ -19,7 +19,7 @@ import { Link as RouterLink } from "react-router-dom";
 import { date } from "./api";
 import type { ViewDataMap } from "./contracts";
 import { Label } from "./components/label";
-import { FieldsForm, userFields } from "./forms";
+import { FieldsForm, phoneField, userFields } from "./forms";
 import { t, useLocale } from "./i18n";
 
 import { Heading, Panel, type Actions } from "./shared";
@@ -141,6 +141,7 @@ export function Profile({
             const nonce = u[`pending_${channel}_nonce`],
               pending = u[`pending_${channel}_value`],
               label = channel === "email" ? t("邮箱") : t("手机"),
+              action = u[channel] ? "更换{{0}}" : "绑定{{0}}",
               verified = u[`${channel}_verified`];
             return (
               <Box key={channel}>
@@ -179,22 +180,22 @@ export function Profile({
                     color="inherit"
                     onClick={() =>
                       editor(
-                        () => t("更换{{0}}", { "0": t(label) }),
+                        () => t(action, { "0": t(label) }),
                         `/account/profile/change-${channel}`,
                         [
-                          {
-                            name: "value",
-                            label: () => t("新{{0}}", { "0": t(label) }),
-                            required: true,
-                            type: channel === "email" ? "email" : "text",
-                          },
+                          channel === "phone"
+                            ? { ...phoneField, name: "value", required: true }
+                            : {
+                                name: "value",
+                                label: () => t("新{{0}}", { "0": t(label) }),
+                                required: true,
+                                type: "email",
+                              },
                         ],
                       )
                     }
                   >
-                    {t(u[channel] ? "更换{{0}}" : "绑定{{0}}", {
-                      "0": t(label),
-                    })}
+                    {t(action, { "0": label })}
                   </Button>
                   {u[channel] && !verified && (
                     <Button

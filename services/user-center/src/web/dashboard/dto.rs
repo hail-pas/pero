@@ -212,6 +212,7 @@ pub struct UserAccessRow {
     pub app_id: uuid::Uuid,
     pub app_code: String,
     pub app_name: String,
+    pub app_logo_url: Option<String>,
     pub status: String,
 }
 

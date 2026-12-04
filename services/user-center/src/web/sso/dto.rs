@@ -55,6 +55,7 @@ pub struct ForgotPasswordView {
 pub struct ForgotPasswordForm {
     #[serde(default)]
     pub csrf_token: String,
+    pub identifier_type: crate::service::contact::ContactChannel,
     pub identifier: String,
 }
 

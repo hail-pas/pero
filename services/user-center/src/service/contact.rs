@@ -1,6 +1,11 @@
+use std::borrow::Cow;
+
 use pero_cache_redis::RedisCacheStore;
 use pero_cache_redis::rate_limit::{RateLimitError, enforce_rate_limit};
 use pero_cache_redis::rate_limit_key::{rl_verify_attempt, rl_verify_send};
+use phonenumbers_rs::format::{PhoneNumberFormat, format_number};
+use phonenumbers_rs::region_meta::PhoneNumberType;
+use phonenumbers_rs::validation::number_type;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
     QueryFilter, QuerySelect, Set, Statement, TransactionTrait, sea_query::OnConflict,
@@ -25,7 +30,8 @@ pub enum ContactError {
     Internal(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ContactChannel {
     Email,
     Phone,
@@ -62,6 +68,13 @@ impl ContactChannel {
         }
     }
 
+    pub fn format_error(self) -> &'static str {
+        match self {
+            Self::Email => "email_invalid",
+            Self::Phone => "phone_invalid",
+        }
+    }
+
     pub fn current_value(self, user: &users::Model) -> Option<&str> {
         match self {
             Self::Email => user.email.as_deref().filter(|value| !value.is_empty()),
@@ -80,48 +93,92 @@ impl ContactChannel {
         self.current_value(user).filter(|_| self.is_verified(user))
     }
 
-    pub fn is_valid_format(self, value: &str) -> bool {
+    fn account_column(self) -> users::Column {
         match self {
-            Self::Email => {
-                if !validator::ValidateEmail::validate_email(&value) {
-                    return false;
-                }
-                value.rsplit_once('@').is_some_and(|(_, domain)| {
-                    let domain = domain.trim_start_matches('[').trim_end_matches(']');
-                    !domain.starts_with('.')
-                        && domain.contains('.')
-                        && domain.split('.').all(|p| !p.is_empty())
-                        && !domain.chars().all(|c| c.is_ascii_digit() || c == '.')
-                })
-            }
-            Self::Phone => value.strip_prefix('+').is_some_and(|digits| {
-                (7..=15).contains(&digits.len())
-                    && !digits.starts_with('0')
-                    && digits.bytes().all(|b| b.is_ascii_digit())
-            }),
+            Self::Email => users::Column::Email,
+            Self::Phone => users::Column::Phone,
         }
     }
 
-    pub fn apply_user_contact_update(
+    pub(crate) async fn find_account<C: ConnectionTrait>(
+        self,
+        db: &C,
+        value: &str,
+    ) -> Result<Option<users::Model>, sea_orm::DbErr> {
+        users::Entity::find()
+            .filter(self.account_column().eq(value))
+            .filter(users::Column::DeletedAt.is_null())
+            .one(db)
+            .await
+    }
+
+    pub(super) fn matches(self, left: &str, right: &str) -> bool {
+        match self {
+            Self::Email => left.eq_ignore_ascii_case(right),
+            Self::Phone => left == right,
+        }
+    }
+
+    pub fn normalize(self, value: &str) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Email => {
+                let value = value.trim();
+                if !validator::ValidateEmail::validate_email(&value) {
+                    return None;
+                }
+                let (local, domain) = value.rsplit_once('@')?;
+                let url::Host::Domain(domain) = url::Host::parse(domain).ok()? else {
+                    return None;
+                };
+                let mut address = format!("{local}@{domain}");
+                address.make_ascii_lowercase();
+                if address.len() > 254 || address.parse::<lettre::message::Mailbox>().is_err() {
+                    return None;
+                }
+                Some(Cow::Owned(address))
+            }
+            Self::Phone => {
+                let digits = value.strip_prefix('+')?;
+                if !(7..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let number = phonenumbers_rs::parse(value, None, false).ok()?;
+                (matches!(
+                    number_type(&number),
+                    PhoneNumberType::Mobile | PhoneNumberType::FixedLineOrMobile
+                ) && format_number(&number, PhoneNumberFormat::E164) == value)
+                    .then_some(Cow::Borrowed(value))
+            }
+        }
+    }
+
+    pub(super) fn apply_user_contact_update(
         self,
         user: &users::Model,
         active: &mut users::ActiveModel,
         new_value: Option<String>,
-    ) {
+    ) -> bool {
+        let changed = match (self.current_value(user), new_value.as_deref()) {
+            (Some(old), Some(new)) => !self.matches(old, new),
+            (None, None) => false,
+            _ => true,
+        };
         match self {
             Self::Email => {
-                if user.email != new_value {
+                if changed {
                     active.email_verified_at = Set(None);
                 }
                 active.email = Set(new_value);
             }
             Self::Phone => {
-                if user.phone != new_value {
+                if changed {
                     active.phone_verified_at = Set(None);
                 }
                 active.phone = Set(new_value);
             }
         }
+        changed
     }
 }
 
@@ -207,7 +264,7 @@ impl<'a> ContactVerificationService<'a> {
         let existing = channel.current_value(&user);
         let value = match new_value {
             Some(value) => {
-                if existing == Some(value.as_str()) {
+                if existing.is_some_and(|existing| channel.matches(existing, &value)) {
                     return Err(ContactError::Invalid(match channel {
                         ContactChannel::Email => "same_email",
                         ContactChannel::Phone => "same_phone",
@@ -397,7 +454,9 @@ impl<'a> ContactVerificationService<'a> {
         }
 
         let channel = ContactChannel::from(&req.change_type);
-        let contact_changed = channel.current_value(&user) != Some(req.new_value.as_str());
+        let contact_changed = !channel
+            .current_value(&user)
+            .is_some_and(|value| channel.matches(value, &req.new_value));
         if contact_changed {
             self.require_recent(&current)?;
         }
@@ -415,13 +474,8 @@ impl<'a> ContactVerificationService<'a> {
         let change_type = req.change_type;
         let new_value = req.new_value;
 
-        let contact_column = match channel {
-            ContactChannel::Email => users::Column::Email,
-            ContactChannel::Phone => users::Column::Phone,
-        };
-
         let contact_taken = match users::Entity::find()
-            .filter(contact_column.eq(&new_value))
+            .filter(channel.account_column().eq(&new_value))
             .filter(users::Column::Id.ne(user_id))
             .filter(users::Column::DeletedAt.is_null())
             .one(&txn)
@@ -615,13 +669,8 @@ pub(crate) async fn is_contact_taken<C: sea_orm::ConnectionTrait>(
     value: &str,
     self_id: Uuid,
 ) -> Result<bool, sea_orm::DbErr> {
-    let user_column = match channel {
-        ContactChannel::Email => users::Column::Email,
-        ContactChannel::Phone => users::Column::Phone,
-    };
-
     if users::Entity::find()
-        .filter(user_column.eq(value))
+        .filter(channel.account_column().eq(value))
         .filter(users::Column::Id.ne(self_id))
         .filter(users::Column::DeletedAt.is_null())
         .one(db)

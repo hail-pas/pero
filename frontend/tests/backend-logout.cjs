@@ -7,7 +7,9 @@ const { chromium } = require("@playwright/test");
   const browser = await chromium.launch({ headless: true });
   try {
     const startup = await browser.newPage({ colorScheme: "light" });
-    await startup.addInitScript(() => localStorage.setItem("pero.theme", "dark"));
+    await startup.addInitScript(() =>
+      localStorage.setItem("pero.theme", "dark"),
+    );
     await startup.route("**/static/assets/*.js", (route) => route.abort());
     const response = await startup.goto(`${base}/account/login`);
     assert.equal(response.status(), 200);
@@ -16,10 +18,12 @@ const { chromium } = require("@playwright/test");
       /script-src 'self';/,
     );
     assert.deepEqual(
-      await startup.locator("html").evaluate((element) => [
-        element.dataset.colorScheme,
-        getComputedStyle(element).backgroundColor,
-      ]),
+      await startup
+        .locator("html")
+        .evaluate((element) => [
+          element.dataset.colorScheme,
+          getComputedStyle(element).backgroundColor,
+        ]),
       ["dark", "rgb(19, 20, 31)"],
     );
     await startup.close();
@@ -56,18 +60,21 @@ const { chromium } = require("@playwright/test");
     );
     await page.getByRole("link", { name: "取消并返回个人中心" }).click();
     await page.waitForURL(`${base}/account/profile`);
-    await page.evaluate(({ base, hint }) => {
-      const form = document.createElement("form");
-      form.method = "POST";
-      form.action = `${base}/oauth2/session/end`;
-      const input = document.createElement("input");
-      input.type = "hidden";
-      input.name = "id_token_hint";
-      input.value = hint;
-      form.append(input);
-      document.body.append(form);
-      form.submit();
-    }, { base, hint: old.fresh });
+    await page.evaluate(
+      ({ base, hint }) => {
+        const form = document.createElement("form");
+        form.method = "POST";
+        form.action = `${base}/oauth2/session/end`;
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = "id_token_hint";
+        input.value = hint;
+        form.append(input);
+        document.body.append(form);
+        form.submit();
+      },
+      { base, hint: old.fresh },
+    );
     await page.getByRole("heading", { name: "确认退出登录" }).waitFor();
     await Promise.all([
       page.getByRole("heading", { name: "你已安全退出" }).waitFor(),
@@ -79,14 +86,19 @@ const { chromium } = require("@playwright/test");
       false,
     );
     await page.goto(`${base}/account/profile`);
-    await page.waitForURL(`${base}/account/login?redirect=%2Faccount%2Fprofile`);
+    await page.waitForURL(
+      `${base}/account/login?redirect=%2Faccount%2Fprofile`,
+    );
     await page.getByRole("heading", { name: "欢迎回来" }).waitFor();
     const expiredAction = await context.request.post(
       `${base}/account/enrollments/00000000-0000-0000-0000-000000000001`,
       { form: { action: "continue" }, maxRedirects: 0 },
     );
     assert.equal(expiredAction.status(), 303);
-    assert.equal(expiredAction.headers().location, "/account/login?redirect=%2Faccount%2Frequests");
+    assert.equal(
+      expiredAction.headers().location,
+      "/account/login?redirect=%2Faccount%2Frequests",
+    );
     await login("logout_user");
     const current = await hints();
     await page.goto(logoutURL(current.expired));

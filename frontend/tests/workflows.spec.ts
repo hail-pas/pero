@@ -63,6 +63,34 @@ const layout = {
 };
 const base = { layout, csrf_token: "csrf-test" };
 
+test("editing a user's phone separates the saved number and submits the updated local number", async ({
+  page,
+}) => {
+  const path = "/dashboard/users/member/edit";
+  await mock(page, {
+    [path]: {
+      view: "UserFormView",
+      data: { ...base, mode: "edit", form: { phone: "+8613800000000" } },
+    },
+  });
+  await page.goto(path);
+  const dialCode = page.getByRole("combobox", { name: "区号" });
+  const phone = page.getByRole("textbox", { name: "手机号" });
+  await expect(dialCode).toHaveValue("+86");
+  await expect(phone).toHaveValue("13800000000");
+  await dialCode.fill("英国 +44");
+  await dialCode.press("Enter");
+  await expect(phone).toHaveValue("13800000000");
+  await phone.fill("07400123456");
+  const submitted = page.waitForRequest(
+    (request) => request.method() === "POST" && request.url().endsWith(path),
+  );
+  await page.getByRole("button", { name: "保存更改" }).click();
+  expect(new URLSearchParams((await submitted).postData()!).get("phone")).toBe(
+    "+447400123456",
+  );
+});
+
 test("provider creation offers only supported protocols and local provider details have no edit entry", async ({
   page,
 }) => {
@@ -275,18 +303,30 @@ test("phone registration localizes verification, approval, and an unknown resend
   ).toBeVisible();
   const phone = page.locator('[name="phone"]');
   const send = page.getByRole("button", { name: "Send verification SMS" });
-  await phone.fill("1234567");
+  await phone.fill("13800000000");
   await send.click();
-  await expect(phone).toHaveAccessibleDescription(
-    /Enter a phone number with its country code/,
-  );
-  await phone.fill("+8613800000000");
+  await expect(phone).toHaveAccessibleDescription("Choose a dial code first");
+  await phone.clear();
+  const dialCode = page.getByRole("combobox", { name: "Dial code" });
+  await dialCode.fill("Barbados +1");
+  await dialCode.press("Enter");
+  await expect(dialCode).toHaveValue("+1");
+  await phone.pressSequentially("2462501234");
+  await dialCode.fill("+44");
+  await expect(
+    page.getByRole("option", { name: "United Kingdom +44" }),
+  ).toBeVisible();
+  await dialCode.press("Escape");
+  await expect(page.getByRole("listbox")).not.toBeVisible();
+  await expect(dialCode).toHaveValue("+1");
+  await expect(phone).toHaveValue("2462501234");
   await send.click();
   await expect(
     page.getByText(
       "The verification text has been queued. Open the link in the text to continue.",
     ),
   ).toBeVisible();
+  expect(data.phone).toBe("+12462501234");
   await page.getByRole("button", { name: "Resend the link" }).click();
   await expect(
     page.getByText("Unable to complete the request. Please try again."),
@@ -393,9 +433,20 @@ test("the invitation registration form submits optional contact details", async 
   await expect(email).not.toHaveAttribute("required");
   await expect(phone).not.toHaveAttribute("required");
   await email.fill("invitee@example.test");
-  await phone.fill("+8613800000000");
+  const create = page.getByRole("button", { name: "创建账号" });
+  const posts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST") posts.push(request.postData() ?? "");
+  });
+  await phone.fill("13");
+  await create.click();
+  await expect(phone).toHaveAccessibleDescription("请先选择区号");
+  const dialCode = page.getByRole("combobox", { name: "区号" });
+  await dialCode.fill("中国 +86");
+  await dialCode.press("Enter");
+  await phone.fill("13800000000");
   const submitted = page.waitForRequest((r) => r.method() === "POST");
-  await page.getByRole("button", { name: "创建账号" }).click();
+  await create.click();
   expect(
     Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
   ).toMatchObject({
@@ -403,6 +454,44 @@ test("the invitation registration form submits optional contact details", async 
     email: "invitee@example.test",
     phone: "+8613800000000",
   });
+  expect(posts).toHaveLength(1);
+});
+
+test("invitation registration can skip the phone after selecting a dial code", async ({
+  page,
+}) => {
+  await mock(page, {
+    "/sso/register": {
+      view: "EnrollmentView",
+      data: {
+        csrf_token: "csrf-test",
+        flow: "invite-flow",
+        mode: "invite_only",
+        status: "ready",
+        account_invitation: true,
+      },
+    },
+  });
+  await page.goto("/sso/register");
+  await page.getByLabel("用户名", { exact: false }).fill("invited_user");
+  await page.getByLabel(/^密码\s*\*?$/).fill("ValidPass123!");
+  const phone = page.getByRole("textbox", { name: "手机号" });
+  await expect(phone).toBeEnabled();
+  const dialCode = page.getByRole("combobox", { name: "区号" });
+  await dialCode.fill("中国 +86");
+  await dialCode.press("Enter");
+  const create = page.getByRole("button", { name: "创建账号" });
+  await phone.fill("+86 13800000000");
+  await create.click();
+  await expect(phone).toHaveAccessibleDescription(
+    "选择区号，右侧只填本地手机号。",
+  );
+  await phone.clear();
+  const submitted = page.waitForRequest((r) => r.method() === "POST");
+  await create.click();
+  expect(
+    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
+  ).toMatchObject({ action: "finalize", phone: "" });
 });
 
 test("self-service registration explains when no verification channel is available", async ({
@@ -573,7 +662,10 @@ test("dashboard approval counts refresh and link to the existing review queues",
       view: "ApprovalQueueView",
       data: { ...base, approvals, approval_apps },
     },
-    "/dashboard/pending-approvals": { code: 0, data: { approvals, approval_apps } },
+    "/dashboard/pending-approvals": {
+      code: 0,
+      data: { approvals, approval_apps },
+    },
     "/dashboard/apps": {
       view: "AppListView",
       data: {
@@ -595,33 +687,39 @@ test("dashboard approval counts refresh and link to the existing review queues",
   });
   await page.clock.install();
   await page.goto("/dashboard/apps");
-  const approvalLink = (n: number) => page.getByRole("link", {name: "访问审批 · 待审批 " + n + " 项"});
+  const approvalLink = (n: number) =>
+    page.getByRole("link", { name: "访问审批 · 待审批 " + n + " 项" });
   await expect(approvalLink(2)).toBeVisible();
   approvals.apps["app-1"] = 1;
   await page.clock.fastForward(30_000);
   await expect(approvalLink(3)).toBeVisible();
-  await page.getByRole("button",{name:"待办应用"}).click();
+  await page.getByRole("button", { name: "待办应用" }).click();
   await expect(page).toHaveURL(/pending=true/);
   await approvalLink(3).click();
-  await expect(page.getByRole("main").getByRole("link",{name:/注册与邀请/}))
-    .toHaveAttribute("href","/dashboard/registration?status=pending_approval#pending-approvals");
-  await expect(page.getByRole("main").getByRole("link",{name:/租户管理/}))
-    .toHaveAttribute("href","/dashboard/tenants#pending-approvals");
+  await expect(
+    page.getByRole("main").getByRole("link", { name: /注册与邀请/ }),
+  ).toHaveAttribute(
+    "href",
+    "/dashboard/registration?status=pending_approval#pending-approvals",
+  );
+  await expect(
+    page.getByRole("main").getByRole("link", { name: /租户管理/ }),
+  ).toHaveAttribute("href", "/dashboard/tenants#pending-approvals");
   approvals.apps["app-2"] = 1;
   approval_apps.push({ id: "app-2", name: "新待审应用" });
   await page.clock.fastForward(30_000);
   await expect(approvalLink(4)).toBeVisible();
-  await expect(page.getByRole("main").getByRole("link", { name: /新待审应用/ })).toBeVisible();
+  await expect(
+    page.getByRole("main").getByRole("link", { name: /新待审应用/ }),
+  ).toBeVisible();
   delete approvals.apps["app-2"];
   approval_apps.pop();
-  await page.getByRole("link",{name:/内部应用/}).click();
+  await page.getByRole("link", { name: /内部应用/ }).click();
   await expect(page).toHaveURL(/\/members#pending-approvals$/);
   await expect(page.getByText("待审访问申请")).toBeInViewport();
   await page.getByRole("button", { name: "批准", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "确认" }).click();
-  await expect(
-    approvalLink(2),
-  ).toBeVisible();
+  await expect(approvalLink(2)).toBeVisible();
 
   let loginRequests = 0;
   await page.route("**/account/login", (route) => {
@@ -825,7 +923,9 @@ test("approval filtering, rejection reasons and owner progress use the expected 
   await page.setViewportSize({ width: 768, height: 900 });
   const requests = page.getByRole("table", { name: "最近申请与邀请" });
   await expect(
-    requests.getByRole("cell", { name: "待审批", exact: true }).getByText("状态"),
+    requests
+      .getByRole("cell", { name: "待审批", exact: true })
+      .getByText("状态"),
   ).toBeVisible();
   expect(
     await requests.evaluate((table) => {
@@ -970,9 +1070,15 @@ test("members, audit details and account selection render their actions", async 
     }
     const params = new URL(request.url()).searchParams;
     const pageNumber = Number(params.get("page") || 1);
-    const member = pageNumber === 1
-      ? { user_id: "user-2", username: "other-member", status: "active" }
-      : { user_id: "user-1", username: "member", nickname: "成员", status: "active" };
+    const member =
+      pageNumber === 1
+        ? { user_id: "user-2", username: "other-member", status: "active" }
+        : {
+            user_id: "user-1",
+            username: "member",
+            nickname: "成员",
+            status: "active",
+          };
     return route.fulfill({
       json: {
         view: "AppMembersView",
@@ -990,7 +1096,9 @@ test("members, audit details and account selection render their actions", async 
   });
   await page.goto(`${membersPath}?status=active&page=2`);
   const members = page.getByRole("table", { name: "应用成员" });
-  await expect(members.getByRole("columnheader", { name: "状态" })).toBeVisible();
+  await expect(
+    members.getByRole("columnheader", { name: "状态" }),
+  ).toBeVisible();
   await page.getByLabel("完整用户名").fill("another");
   const granted = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "授予访问资格", exact: true }).click();
@@ -999,11 +1107,13 @@ test("members, audit details and account selection render their actions", async 
   );
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(
-    members.getByRole("cell", { name: "可访问", exact: true }).getByText("状态"),
+    members
+      .getByRole("cell", { name: "可访问", exact: true })
+      .getByText("状态"),
   ).toBeVisible();
-  expect(await members.evaluate((table) => table.scrollWidth)).toBeLessThanOrEqual(
-    await members.evaluate((table) => table.clientWidth),
-  );
+  expect(
+    await members.evaluate((table) => table.scrollWidth),
+  ).toBeLessThanOrEqual(await members.evaluate((table) => table.clientWidth));
   await members.getByRole("button", { name: "撤销", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("用户名 · member")).toBeVisible();
@@ -1013,7 +1123,9 @@ test("members, audit details and account selection render their actions", async 
   expect(revocation.get("user_id")).toBe("user-1");
   expect(revocation.get("username")).toBeNull();
   await expect(page).toHaveURL(/\/members\?status=active&page=1$/);
-  await expect(members.getByRole("rowheader", { name: "other-member" })).toBeVisible();
+  await expect(
+    members.getByRole("rowheader", { name: "other-member" }),
+  ).toBeVisible();
   await page.goto("/dashboard/audit/event-1");
   await expect(page.getByText('"旧名称"')).toBeVisible();
   await expect(page.getByText('"新名称"')).toBeVisible();

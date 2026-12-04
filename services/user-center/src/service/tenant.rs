@@ -1,5 +1,5 @@
 //! Basic organization governance. Business roles and data remain application-owned.
-use super::ManagementError as Error;
+use super::{ManagementError as Error, contact::ContactChannel};
 use pero_cache_redis::{
     rate_limit::{RateLimitError, enforce_rate_limit},
     rate_limit_key::{rl_tenant_invite_actor, rl_tenant_invite_recipient},
@@ -327,14 +327,15 @@ pub async fn received_invitations<C: ConnectionTrait>(
     db: &C,
     user: &crate::db::entity::users::Model,
 ) -> Result<Vec<ReceivedInvitation>> {
-    let email = super::contact::ContactChannel::Email.verified_value(user);
+    let email = ContactChannel::Email.verified_value(user);
     Ok(
         ReceivedInvitation::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
                 "SELECT i.id, t.name AS tenant_name, {INVITATION_STATUS} AS status, i.expires_at
                 FROM tenant_invitations i JOIN tenants t ON t.id = i.tenant_id
-                WHERE i.accepted_user_id = $1 OR (i.status <> 'accepted' AND i.email = $2::citext)
+                WHERE i.accepted_user_id = $1
+                   OR (i.status <> 'accepted' AND i.email = $2::citext)
                 ORDER BY i.created_at DESC, i.id DESC"
             ),
             [user.id.into(), email.into()],
@@ -532,7 +533,14 @@ pub async fn update_member(
         exec(&txn,"UPDATE tenant_members SET status='removed',auth_version=auth_version+1,updated_at=now() WHERE tenant_id=$1 AND user_id=$2",vec![tenant.into(),target.into()]).await?;
         // Revoke any unused invitation for the removed member, or it could restore
         // access immediately after removal. The tenant lock also serializes acceptance.
-        exec(&txn,"UPDATE tenant_invitations SET status='revoked' WHERE tenant_id=$1 AND email=(SELECT email FROM users WHERE id=$2 AND email_verified_at IS NOT NULL) AND status='pending'",vec![tenant.into(),target.into()]).await?;
+        exec(
+            &txn,
+            "UPDATE tenant_invitations i SET status='revoked' FROM users u
+             WHERE i.tenant_id=$1 AND u.id=$2 AND u.email_verified_at IS NOT NULL
+               AND i.email=u.email AND i.status='pending'",
+            vec![tenant.into(), target.into()],
+        )
+        .await?;
         exec(&txn,"UPDATE refresh_tokens SET revoked_at=now(),revoke_reason='tenant_member_removed' WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL",vec![tenant.into(),target.into()]).await?;
         exec(&txn,"DELETE FROM authorization_codes WHERE tenant_id=$1 AND user_id=$2 AND consumed_at IS NULL",vec![tenant.into(),target.into()]).await?;
     } else {
@@ -767,13 +775,9 @@ pub async fn finalize_invitation(
     proof: Option<&super::enrollment::SocialProof>,
 ) -> Result<super::enrollment::EnrollmentResult> {
     use super::{enrollment, password::PasswordIdentityService, user::RegistrationCredential};
-    use crate::db::entity::users;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let initial = invitation(&state.db, token).await?;
-    let exists = users::Entity::find()
-        .filter(users::Column::Email.eq(initial.email.clone()))
-        .filter(users::Column::DeletedAt.is_null())
-        .one(&state.db)
+    let exists = ContactChannel::Email
+        .find_account(&state.db, &initial.email)
         .await?
         .is_some();
     if !exists && session.is_some() {
@@ -801,10 +805,8 @@ pub async fn finalize_invitation(
     super::admin::lock_policy(&txn).await?;
     let policy = enrollment::policy(&txn, None).await?;
     // Authenticate and lock the existing user before taking the organization lock.
-    let existing = users::Entity::find()
-        .filter(users::Column::Email.eq(initial.email.clone()))
-        .filter(users::Column::DeletedAt.is_null())
-        .one(&txn)
+    let existing = ContactChannel::Email
+        .find_account(&txn, &initial.email)
         .await?;
     policy
         .check_tenant_invitation(&initial.email, existing.is_some())
@@ -830,12 +832,9 @@ pub async fn finalize_invitation(
     lock_organization(&txn, initial.tenant_id).await?;
     let invite = invitation(&txn, token).await?;
     let (user_id, identity) = if let Some((user, is_admin)) = existing {
-        if user
-            .email
-            .as_deref()
-            .and_then(|email| enrollment::email(email).ok())
-            .as_deref()
-            != Some(invite.email.as_str())
+        if !ContactChannel::Email
+            .current_value(&user)
+            .is_some_and(|email| ContactChannel::Email.matches(email, &invite.email))
         {
             return Err(Error::Invalid("invalid_invitation"));
         }
