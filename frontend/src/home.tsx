@@ -4,6 +4,7 @@ import {
   ArrowForwardRounded,
   ChevronRightRounded,
   FingerprintOutlined,
+  GitHub,
   GroupsOutlined,
   ShieldOutlined,
 } from "@mui/icons-material";
@@ -107,6 +108,16 @@ export function Home({ data }: { data: ViewDataMap["HomeView"] }) {
                     {t("管理控制台")}
                   </Button>
                 )}
+                <Button
+                  href="https://github.com/hail-pas/pero"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  color="inherit"
+                  size="large"
+                  startIcon={<GitHub />}
+                >
+                  {t("GitHub 仓库")}
+                </Button>
               </div>
               <ul className="home-protocols" lang="en">
                 <li>OAuth 2.0</li>

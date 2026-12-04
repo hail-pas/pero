@@ -1,5 +1,6 @@
 {
   "用一个账户访问团队应用，管理组织和登录设备。你的应用也可以通过标准协议接入 Pero。": "Access team apps and manage your workspaces and devices with one account. Connect your own apps using open standards.",
+  "GitHub 仓库": "GitHub repository",
   "跨应用单点登录": "Single sign-on",
   "登录一次，即可打开已授权的应用，也可在这里申请新的访问权限。": "Sign in once to open your apps or request access to new ones.",
   "多种登录方式": "Sign-in options",
