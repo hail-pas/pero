@@ -1,4 +1,4 @@
-import { Fragment, useId } from "react";
+import { Fragment, useId, type CSSProperties } from "react";
 import medallion from "../assets/identity-medallion.svg";
 import "../styles/identity-graphic.css";
 
@@ -14,7 +14,7 @@ const orbits = [
       angle: 59,
     },
     scale: 0.77,
-    glimmerDelay: "-2.22s",
+    period: "108s",
     trackColor: "light-dark(#9aa8dd, #727eab)",
     trackWidth: 1.33,
     trackOpacity: 0.86,
@@ -41,7 +41,7 @@ const orbits = [
       angle: -41,
     },
     scale: 0.98,
-    glimmerDelay: "-0.16s",
+    period: "136s",
     trackColor: "light-dark(#aab5dc, #626f9b)",
     trackWidth: 1.21,
     trackOpacity: 0.76,
@@ -67,7 +67,7 @@ const orbits = [
       angle: 150,
     },
     scale: 0.93,
-    glimmerDelay: "-4.65s",
+    period: "164s",
     trackColor: "light-dark(#b9c3e1, #555f89)",
     trackWidth: 1.09,
     trackOpacity: 0.71,
@@ -93,13 +93,15 @@ export function IdentityGraphic({
   const login = variant === "auth";
   const people = orbits.map((orbit) => {
     const { radius, angle } = orbit[variant];
-    const radians = (angle * Math.PI) / 180;
-    const x = 240 + radius * Math.cos(radians);
-    const y = 240 + radius * Math.sin(radians);
     return {
       ...orbit,
       radius,
-      transform: `translate(${x.toFixed(3)} ${y.toFixed(3)}) scale(${orbit.scale})`,
+      style: {
+        "--orbit-radius": `${radius}px`,
+        "--orbit-angle": `${angle}deg`,
+        "--orbit-scale": orbit.scale,
+        "--orbit-period": orbit.period,
+      } as CSSProperties,
     };
   });
 
@@ -166,11 +168,12 @@ export function IdentityGraphic({
             height="480"
           >
             <rect width="480" height="480" fill="white" />
-            {people.map(({ name, transform }) => (
+            {people.map(({ name, style }) => (
               <use
                 key={name}
                 href={`#${id}-${name}`}
-                transform={transform}
+                className="identity-graphic__person"
+                style={style}
                 fill="black"
                 stroke="black"
                 strokeWidth="5.5"
@@ -198,7 +201,7 @@ export function IdentityGraphic({
                   r={radius}
                   stroke="light-dark(#566bc0, #b8cbff)"
                   strokeWidth="1.55"
-                  style={{ animationDelay: `${index * 0.68}s` }}
+                  style={{ animationDelay: `${index * 80}ms` }}
                 />
               </Fragment>
             ),
@@ -231,20 +234,16 @@ export function IdentityGraphic({
             <image href={medallion} x="-72" y="-72" width="144" height="150" />
           </g>
         </g>
-        {people.map(({ name, transform, glimmerDelay, glow, detail, seam }) => (
-          <g key={name} transform={transform}>
-            <g
-              className="identity-graphic__bloom"
-              style={{ animationDelay: glimmerDelay }}
-            >
-              <use
-                href={`#${id}-${name}`}
-                fill={glow}
-                stroke={glow}
-                strokeWidth="1.9"
-                filter={`url(#${id}-glow)`}
-              />
-            </g>
+        {people.map(({ name, style, glow, detail, seam }) => (
+          <g key={name} className="identity-graphic__person" style={style}>
+            <use
+              href={`#${id}-${name}`}
+              fill={glow}
+              stroke={glow}
+              strokeWidth="1.9"
+              filter={`url(#${id}-glow)`}
+              opacity=".19"
+            />
             <use href={`#${id}-${name}`} fill={`url(#${id}-${name}-ink)`} />
             <path
               d={detail}
@@ -262,13 +261,12 @@ export function IdentityGraphic({
               opacity=".68"
             />
             <path
-              className="identity-graphic__glint"
-              style={{ animationDelay: glimmerDelay }}
               d="M-8.3 6.7Q-7.1 4.9-4.7 4.35M-3.8-8.65Q-3.16-10.36-1.61-10.57"
               fill="none"
               stroke="white"
               strokeWidth="1.12"
               strokeLinecap="round"
+              opacity=".1"
             />
           </g>
         ))}

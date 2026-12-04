@@ -31,51 +31,38 @@
   opacity: 0.54;
 }
 
-.identity-graphic__bloom {
-  opacity: 0.19;
+.identity-graphic__person {
+  --orbit-start: translate(240px, 240px) rotate(var(--orbit-angle))
+    translateX(var(--orbit-radius)) rotate(calc(-1 * var(--orbit-angle)))
+    scale(var(--orbit-scale));
+  transform-origin: 0 0;
+  transform: var(--orbit-start);
 }
-.identity-graphic__glint {
-  opacity: 0.1;
-}
+
 .identity-graphic__ripple {
   opacity: 0;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .identity-graphic__bloom {
-    animation: identity-bloom 8.4s ease-in-out infinite;
-  }
-
-  .identity-graphic__glint {
-    animation: identity-glint 8.4s ease-in-out infinite;
+  .identity-graphic__person {
+    animation: identity-orbit var(--orbit-period) linear infinite;
   }
 
   .identity-graphic__ripple {
-    animation: identity-ripple 2s ease-in-out both;
+    animation: identity-ripple 560ms ease-in-out both;
   }
 }
 
-@keyframes identity-bloom {
-  0%,
-  12%,
-  67%,
-  100% {
-    opacity: 0.16;
+@keyframes identity-orbit {
+  from {
+    /* WebKit needs an explicit starting transform to interpolate the turn. */
+    transform: var(--orbit-start);
   }
-  36% {
-    opacity: 0.49;
-  }
-}
-
-@keyframes identity-glint {
-  0%,
-  12%,
-  67%,
-  100% {
-    opacity: 0.09;
-  }
-  36% {
-    opacity: 0.37;
+  to {
+    /* Counter-rotate after the radial translation to keep the avatar upright. */
+    transform: translate(240px, 240px) rotate(calc(var(--orbit-angle) + 1turn))
+      translateX(var(--orbit-radius)) rotate(calc(-1turn - var(--orbit-angle)))
+      scale(var(--orbit-scale));
   }
 }
 
