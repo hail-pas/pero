@@ -4,7 +4,7 @@ use crate::{
     db::entity::sso_sessions,
     state::{app::AppState, session::SsoSession},
 };
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{ColumnTrait, Condition, TransactionTrait};
 use uuid::Uuid;
 
 pub async fn change(
@@ -25,21 +25,16 @@ pub async fn change(
     match action {
         "revoke_one" => {
             let id = session_id.ok_or(ManagementError::Invalid("invalid_request"))?;
-            if sso_sessions::Entity::find_by_id(id)
-                .filter(sso_sessions::Column::UserId.eq(target))
-                .one(&txn)
-                .await?
-                .is_none()
-            {
-                return Err(ManagementError::Invalid("not_found"));
-            }
-            super::account_security::revoke_sessions(
+            let changed = super::account_security::revoke_sessions(
                 &txn,
                 target,
                 Condition::all().add(sso_sessions::Column::Id.eq(id)),
                 "admin_revoked",
             )
             .await?;
+            if changed == 0 {
+                return Err(ManagementError::Invalid("not_found"));
+            }
         }
         "revoke_app_session" => {
             let id = session_id.ok_or(ManagementError::Invalid("invalid_request"))?;

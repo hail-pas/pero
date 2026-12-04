@@ -39,6 +39,14 @@ fn valid_raw_uri(uri: &str) -> bool {
     uri.bytes().all(|b| b.is_ascii_graphic()) && !uri.contains('\\')
 }
 
+// Navigation uses the original string. URL parsers can infer an authority
+// even when the required double slash is missing or an extra slash is present.
+fn has_explicit_authority(uri: &str, scheme: &str) -> bool {
+    uri.split_once("://").is_some_and(|(raw_scheme, rest)| {
+        raw_scheme.eq_ignore_ascii_case(scheme) && !rest.is_empty() && !rest.starts_with('/')
+    })
+}
+
 pub fn validate_oauth_redirect_uri(
     uri: &str,
     allow_private_scheme: bool,
@@ -49,16 +57,7 @@ pub fn validate_oauth_redirect_uri(
     let parsed = url::Url::parse(uri).map_err(|_| RedirectUriError::Invalid)?;
     let scheme = parsed.scheme();
     if DEFAULT_ALLOWED_REDIRECT_SCHEMES.contains(&scheme) {
-        // The URL parser normalizes forms such as https:example.com and
-        // https:///example.com, but redirects use the original string.
-        if !uri
-            .split_once("://")
-            .is_some_and(|(raw_scheme, authority)| {
-                raw_scheme.eq_ignore_ascii_case(scheme)
-                    && !authority.is_empty()
-                    && !authority.starts_with('/')
-            })
-        {
+        if !has_explicit_authority(uri, scheme) {
             return Err(RedirectUriError::Invalid);
         }
         if parsed.host_str().is_none() {
@@ -119,6 +118,9 @@ pub fn validate_provider_endpoint_uri(uri: &str) -> Result<(), ProviderEndpointU
     if parsed.scheme() != "https" {
         return Err(ProviderEndpointUriError::InvalidScheme);
     }
+    if !has_explicit_authority(uri, parsed.scheme()) {
+        return Err(ProviderEndpointUriError::Invalid);
+    }
     if parsed.host_str().is_none() {
         return Err(ProviderEndpointUriError::MissingHost);
     }
@@ -147,6 +149,12 @@ pub fn validate_public_http_url(uri: &str) -> Result<(), PublicHttpUrlError> {
     let parsed = url::Url::parse(uri).map_err(|_| PublicHttpUrlError::Invalid)?;
     if !DEFAULT_ALLOWED_REDIRECT_SCHEMES.contains(&parsed.scheme()) {
         return Err(PublicHttpUrlError::InvalidScheme);
+    }
+    if !has_explicit_authority(uri, parsed.scheme())
+        || uri.contains('\\')
+        || uri.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(PublicHttpUrlError::Invalid);
     }
     if parsed.host_str().is_none() {
         return Err(PublicHttpUrlError::MissingHost);
@@ -212,7 +220,7 @@ pub enum PublicHttpUrlError {
 pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
+            let [a, b, c, _] = ip.octets();
             !ip.is_private()
                 && !ip.is_loopback()
                 && !ip.is_link_local()
@@ -223,7 +231,8 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 && a < 224
                 && !(a == 100 && (64..=127).contains(&b))
                 && !(a == 198 && (b == 18 || b == 19))
-                && !(a == 192 && b == 0)
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 192 && b == 88 && c == 99)
         }
         std::net::IpAddr::V6(ip) => {
             if let Some(v4) = ip.to_ipv4_mapped() {
@@ -318,6 +327,8 @@ mod tests {
     #[test]
     fn provider_endpoints_reject_ambiguous_raw_urls() {
         for uri in [
+            "https:example.test/callback",
+            "https:///example.test/callback",
             "https://example.test/call\tback",
             "https://example.test/call back",
             "https://example.test\\callback",
@@ -325,6 +336,7 @@ mod tests {
         ] {
             assert!(super::validate_provider_endpoint_uri(uri).is_err());
             assert!(super::validate_optional_provider_endpoint_uri(Some(uri)).is_err());
+            assert!(super::validate_public_http_url(uri).is_err());
         }
         assert!(super::validate_provider_endpoint_uri("https://example.test/a%20b").is_ok());
     }
@@ -344,7 +356,7 @@ mod tests {
         ] {
             assert!(!super::is_public_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "2606:4700:4700::1111"] {
+        for ip in ["8.8.8.8", "192.0.78.1", "2606:4700:4700::1111"] {
             assert!(super::is_public_ip(ip.parse().unwrap()));
         }
         assert!(super::validate_provider_endpoint_uri("https://[::ffff:127.0.0.1]/").is_err());

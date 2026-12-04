@@ -39,12 +39,21 @@ impl PasswordIdentityService {
         password: &str,
         hash: Option<&str>,
     ) -> Result<bool, pero_error::AppError> {
-        let Some(hash) = hash.filter(|value| !value.is_empty()) else {
-            return Ok(false);
-        };
-        let (password, hash) = (password.to_owned(), hash.to_owned());
+        // Use the same Argon2 cost when an identifier has no password identity.
+        const DUMMY_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let hash = hash.filter(|value| !value.is_empty());
+        let present = hash.is_some();
+        let hash = hash.unwrap_or(DUMMY_HASH).to_owned();
+        let password = password.to_owned();
         pero_utils::crypto::run_crypto(move || {
-            Ok(pero_utils::crypto::password::verify_password(&password, &hash).unwrap_or(false))
+            pero_utils::crypto::password::verify_password(&password, &hash)
+                .map(|valid| present && valid)
+                .map_err(|_| {
+                    pero_error::AppError::internal(
+                        "password_verify_failed",
+                        "Password verification failed",
+                    )
+                })
         })
         .await
     }
@@ -76,13 +85,6 @@ impl PasswordIdentityService {
             return Err(DbErr::Custom("credentials_changed".into()));
         }
         Ok(())
-    }
-
-    pub async fn invalidate_reset_tokens<C: ConnectionTrait>(
-        db: &C,
-        user_id: Uuid,
-    ) -> Result<(), DbErr> {
-        crate::service::recovery::invalidate(db, user_id).await
     }
 
     pub async fn create<C>(
@@ -125,7 +127,7 @@ impl PasswordIdentityService {
             updated_at: Set(now),
             unbound_at: Set(None),
         };
-        Self::invalidate_reset_tokens(db, user_id).await?;
+        super::contact::invalidate_contact_credentials(db, user_id, None).await?;
         identity.insert(db).await
     }
 
@@ -135,7 +137,7 @@ impl PasswordIdentityService {
         hash_result: pero_utils::crypto::password::PasswordHashResult,
         now: OffsetDateTime,
     ) -> Result<identities::Model, DbErr> {
-        Self::invalidate_reset_tokens(db, identity.user_id).await?;
+        super::contact::invalidate_contact_credentials(db, identity.user_id, None).await?;
         let mut active: identities::ActiveModel = identity.into();
         active.password_hash = Set(Some(hash_result.hash));
         active.password_algorithm = Set(Some(hash_result.algorithm));

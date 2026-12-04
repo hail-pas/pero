@@ -53,7 +53,7 @@ pub async fn get(
         let can_recover = mfa_enabled
             && id != admin.user.id
             && user.status == crate::db::enums::UserStatus::Active;
-        let page = query.page.unwrap_or(1).max(1);
+        let page = crate::config::page_number(query.page);
         let pages = crate::db::helper::session::valid_query(
             time::OffsetDateTime::now_utc(),
             state.config.sso.session_idle_ttl_seconds,

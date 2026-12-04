@@ -2,14 +2,13 @@ use crate::service::permissions::Permission as P;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
-use sea_orm::EntityTrait;
 use serde::Deserialize;
 
 use crate::db::enums::UserStatus;
 use crate::state::app::AppState;
 use crate::web::dashboard::dto::{
     GrantAppForm, ResetPasswordForm, RevokeAppForm, UserAccessRow, UserDetailView, UserFormData,
-    UserFormView, UserIdentityRow, UserStatusForm,
+    UserFormView, UserStatusForm,
 };
 use crate::web::dashboard::guard::{AdminContext, AdminPage};
 use crate::web::util::{self, view_response};
@@ -36,7 +35,7 @@ pub async fn list(
         ..
     } = AdminPage::new(&state, jar, admin);
 
-    let page_num = query.page.unwrap_or(1).max(1);
+    let page_num = crate::config::page_number(query.page);
     let q = query.q.unwrap_or_default();
     let status_filter = query.status.unwrap_or_default();
 
@@ -145,7 +144,7 @@ pub async fn detail(
         _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
     };
 
-    let identity_rows = if !access.super_admin {
+    let identities = if !access.super_admin {
         Vec::new()
     } else {
         match crate::db::helper::admin::list_user_identities(&state.db, user.id).await {
@@ -153,39 +152,6 @@ pub async fn detail(
             Err(error) => return util::dependency_error(error),
         }
     };
-    let providers: std::collections::HashMap<uuid::Uuid, (String, String)> =
-        (if !access.super_admin {
-            Vec::new()
-        } else {
-            match crate::db::entity::identity_providers::Entity::find()
-                .all(&state.db)
-                .await
-            {
-                Ok(data) => data,
-                Err(error) => return util::dependency_error(error),
-            }
-        })
-        .into_iter()
-        .map(|p| (p.id, (p.name, p.code)))
-        .collect();
-
-    let identities = identity_rows
-        .into_iter()
-        .map(|i| {
-            let (provider_name, provider_code) = providers
-                .get(&i.provider_id)
-                .cloned()
-                .unwrap_or_else(|| ("Unknown".to_owned(), "unknown".to_owned()));
-            UserIdentityRow {
-                id: i.id,
-                kind: i.kind.to_string(),
-                provider_name,
-                provider_code,
-                last_login_at: i.last_login_at,
-            }
-        })
-        .collect();
-
     let access_rows =
         match crate::db::helper::admin::list_user_access(&state.db, user.id, &access).await {
             Ok(data) => data,

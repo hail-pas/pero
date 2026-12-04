@@ -200,6 +200,7 @@ pub async fn login(
         Err(SocialLoginError::ProviderMisconfigured) => {
             return login_error(jar, "provider_misconfigured");
         }
+        Err(SocialLoginError::Internal(error)) => return crate::web::util::dependency_error(error),
         Err(_) => return login_error(jar, "internal_error"),
     };
 
@@ -248,6 +249,9 @@ pub async fn callback(
         .await
     {
         Ok(s) => s,
+        Err(SocialLoginError::Internal(error)) => {
+            return (jar, crate::web::util::dependency_error(error)).into_response();
+        }
         Err(_) => {
             let registration = super::register::has_registration(&state, &jar)
                 || super::register::request_context_client(&state, &jar).is_some();
@@ -438,9 +442,8 @@ pub async fn callback(
         .await
     {
         Ok(r) => r,
-        Err(SocialLoginError::Internal(e)) => {
-            tracing::error!("Identity: {e}");
-            return callback_error(jar, "identity_error");
+        Err(SocialLoginError::Internal(error)) => {
+            return (jar, crate::web::util::dependency_error(error)).into_response();
         }
         Err(_) => return callback_error(jar, "identity_error"),
     };

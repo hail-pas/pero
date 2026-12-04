@@ -8,7 +8,7 @@
 
 ## 应用设备会话上限
 
-`max_sessions` 按用户和应用限制同时有效的逻辑设备数。普通应用默认允许 1 台，正整数允许相应数量，`0` 表示不限。内置 user-center 应用不限。逻辑设备对应一条 SSO 浏览器会话，同一设备下的多个 OAuth 客户端或租户会话共用应用配额。设备列表反映仍有效的认证会话。
+`max_sessions` 按用户和应用限制同时有效的逻辑设备数。普通应用默认允许 1 台，正整数允许相应数量，`0` 表示不限。逻辑设备对应一条 SSO 浏览器会话，同一设备下的多个 OAuth 客户端或租户会话共用应用配额。设备列表反映仍有效的认证会话。
 
 满额时接入新设备，或再次使用在该应用被撤销的设备，需要在交互式授权中明确确认。静默授权无法接管。设备在授权码兑换事务中加入应用，新设备接管时淘汰最早加入的有效设备。收紧额度时保留最新的有效设备。应用设备会话沿用 SSO 的空闲和绝对有效期。
 
@@ -74,7 +74,7 @@ python3 -m pip install -r examples/backchannel-logout/requirements.txt
 flask --app examples/backchannel-logout/app run --port 8090
 ```
 
-通过 HTTPS 反向代理暴露 `/backchannel-logout`，并将示例的 Redis 会话存储逻辑接入应用的 OIDC 回调及会话中间件。协议见 [OpenID Connect Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html)。
+通过 HTTPS 反向代理暴露 `/backchannel-logout`。OIDC 回调验证令牌后，调用示例的 `register_session` 登记会话，仅在返回成功时签发本地 Cookie。注销先到达时，Redis 中的撤销标记会拒绝迟到的登记。会话中间件每次读取服务端会话。协议见 [OpenID Connect Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html)。
 
 ## 授权时缺少应用访问资格
 

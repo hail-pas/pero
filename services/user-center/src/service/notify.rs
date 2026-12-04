@@ -257,29 +257,10 @@ pub(crate) async fn deliver_batch(state: &AppState) {
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "Expired notifications could not be removed"),
     }
-    // Keep the existing 20-attempt batch bound while isolating slow deliveries.
-    // Dropping JoinSet on shutdown also aborts its workers; leases allow recovery.
-    let mut workers = tokio::task::JoinSet::new();
-    for _ in 0..4 {
-        let state = state.clone();
-        workers.spawn(async move {
-            for _ in 0..5 {
-                match deliver_one(&state).await {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(_) => {
-                        tracing::error!("Notification queue unavailable");
-                        break;
-                    }
-                }
-            }
-        });
-    }
-    while let Some(result) = workers.join_next().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "Notification worker stopped unexpectedly");
-        }
-    }
+    super::delivery::batch(state, "notification", async |state| {
+        deliver_one(&state).await
+    })
+    .await;
 }
 
 #[derive(serde::Deserialize)]
@@ -373,6 +354,7 @@ async fn send(
         .post(&config.endpoint)
         .no_retry()
         .bearer_auth(config.bearer_token.expose_secret())
+        .map_err(|_| ("notification_disabled", None))?
         .header(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),

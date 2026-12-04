@@ -114,7 +114,7 @@ pub async fn detail(
         match crate::service::tenant_admin::apps(&s.db, id).await {
             Ok(rows) => rows
                 .into_iter()
-                .filter(|app| app.status == "active")
+                .filter(|app| app.status == "active" || app.request_status.is_some())
                 .collect::<Vec<_>>(),
             Err(e) => return util::management_response(Err(e)),
         }
@@ -273,6 +273,7 @@ pub struct Delete {
 
 #[derive(Deserialize)]
 pub struct ApplicationAction {
+    request_id: Option<Uuid>,
     csrf_token: String,
     action: String,
 }
@@ -287,6 +288,14 @@ pub async fn application(
         return e;
     }
     util::management_response(
-        crate::service::tenant_application::change(&s.db, actor(&s, &a), id, app, &f.action).await,
+        crate::service::tenant_application::change(
+            &s.db,
+            actor(&s, &a),
+            id,
+            app,
+            &f.action,
+            f.request_id,
+        )
+        .await,
     )
 }

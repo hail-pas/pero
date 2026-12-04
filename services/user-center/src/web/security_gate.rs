@@ -2,7 +2,7 @@ use crate::{service::security as sec, state::app::AppState, web::account::mfa};
 use axum::{
     body::Body,
     extract::State,
-    http::Request,
+    http::{HeaderMap, Method, Request, Uri},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
@@ -21,7 +21,7 @@ pub async fn gate(
     if path.starts_with("/static/") || path.starts_with("/.well-known/") {
         return next.run(req).await;
     }
-    let reauth_target = if req.method() == axum::http::Method::POST {
+    let reauth_target = if req.method() == Method::POST {
         reauth_return_to(path).map(|fallback| return_to(req.headers(), fallback))
     } else {
         None
@@ -55,12 +55,27 @@ pub async fn gate(
         // recovery sessions remain ineligible for protocol access.
         let authorize = path == "/oauth2/authorize";
         if s.recovery_pending && !security && !primary_login && !authorize {
-            return if req.method() == axum::http::Method::GET {
+            return if req.method() == Method::GET {
                 mfa::redirect_to("/sso/mfa", &req.uri().to_string())
             } else {
                 Redirect::to("/sso/mfa")
             }
             .into_response();
+        }
+        // Contact verification handles its own challenge so it can carry over the submitted nonce.
+        if path.starts_with("/account/")
+            && !security
+            && !primary_login
+            && path != "/account/profile/verify-contact"
+        {
+            match mfa::pending_session_target(&state, &s).await {
+                Ok(Some(challenge)) => {
+                    let target = account_return_to(req.method(), req.uri(), req.headers());
+                    return mfa::redirect_to(challenge, &target).into_response();
+                }
+                Ok(None) => {}
+                Err(response) => return *response,
+            }
         }
         if let Some(target) = &reauth_target
             && !sec::RecentAuthPolicy::from(&state.config.sso)
@@ -85,7 +100,25 @@ pub async fn gate(
     response
 }
 
-pub(super) fn return_to(headers: &axum::http::HeaderMap, fallback: &str) -> String {
+pub(super) fn account_return_to(method: &Method, uri: &Uri, headers: &HeaderMap) -> String {
+    if method != Method::POST {
+        return uri.to_string();
+    }
+    // A mutation cannot be resumed through a GET after login or MFA.
+    let path = uri.path();
+    let fallback = reauth_return_to(path).unwrap_or_else(|| {
+        if path.starts_with("/account/enrollments/") {
+            "/account/requests"
+        } else {
+            path.match_indices('/')
+                .nth(2)
+                .map_or(path, |(index, _)| &path[..index])
+        }
+    });
+    return_to(headers, fallback)
+}
+
+pub(super) fn return_to(headers: &HeaderMap, fallback: &str) -> String {
     let area = fallback.split('/').nth(1).unwrap_or_default();
     headers
         .get("x-pero-return-to")

@@ -605,14 +605,15 @@ async fn authorization_and_recovery_regressions() {
                     response.status(),
                     axum::http::StatusCode::SERVICE_UNAVAILABLE
                 );
-                user_center::web::account::profile::get(
-                    State(fault_state),
-                    CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
-                        "pero_sso",
-                        raw_old.clone(),
-                    )),
-                )
-                .await
+                user_center::router::build(fault_state)
+                    .oneshot(
+                        Request::get("/account/profile")
+                            .header("cookie", format!("pero_sso={raw_old}"))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
             }
             _ => {
                 user_center::api::userinfo::userinfo(State(fault_state), {
@@ -648,6 +649,7 @@ async fn authorization_and_recovery_regressions() {
         .await
         .unwrap()
         .unwrap();
+    sql(&db, "INSERT INTO contact_change_requests(user_id,change_type,new_value,verification_code_hash,nonce,expires_at) VALUES($1,'email','pending@example.test','hash','before-password-change',now()+interval '15 minutes')", vec![user.into()]).await;
     let account = user_center::service::account::AccountService::new(&state);
     assert!(matches!(
         account
@@ -694,6 +696,14 @@ async fn authorization_and_recovery_regressions() {
             .session_service()
             .validate(&raw_old)
             .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        user_center::service::contact::ContactVerificationService::new(&state)
+            .load_pending_request(user, "before-password-change")
+            .await
+            .ok()
             .unwrap()
             .is_none()
     );

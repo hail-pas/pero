@@ -172,6 +172,7 @@ pub struct Invitation {
     pub email: String,
     pub role: String,
     pub status: String,
+    #[serde(with = "time::serde::rfc3339")]
     pub expires_at: time::OffsetDateTime,
 }
 async fn exec<C: ConnectionTrait>(
@@ -188,7 +189,7 @@ async fn exec<C: ConnectionTrait>(
         .await?
         .rows_affected())
 }
-async fn audit<C: ConnectionTrait>(
+pub(super) async fn audit<C: ConnectionTrait>(
     db: &C,
     actor: Uuid,
     action: &str,
@@ -224,24 +225,10 @@ pub async fn members<C: ConnectionTrait>(
     id: Uuid,
     input: &MemberFilter,
 ) -> Result<Members> {
-    require_organization_membership(db, user, id).await?;
-    list_members(db, id, input).await
-}
-
-pub async fn all_members<C: ConnectionTrait>(db: &C, user: Uuid, id: Uuid) -> Result<Vec<Member>> {
-    require_organization_membership(db, user, id).await?;
-    member_rows(db, id, "", None).await
-}
-
-async fn require_organization_membership<C: ConnectionTrait>(
-    db: &C,
-    user: Uuid,
-    id: Uuid,
-) -> Result<()> {
     if get(db, user, id).await?.kind != "organization" {
         return Err(Error::Invalid("forbidden"));
     }
-    Ok(())
+    list_members(db, id, input).await
 }
 
 #[derive(Default, Deserialize)]
@@ -261,27 +248,13 @@ pub struct Members {
 const MEMBER_PAGE_SIZE: i64 = 20;
 const FILTERED_MEMBERS: &str = "FROM tenant_members m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1 AND m.status='active' AND ($2='' OR u.username::text ILIKE '%'||$2||'%' OR u.nickname ILIKE '%'||$2||'%')";
 
-async fn member_rows<C: ConnectionTrait>(
-    db: &C,
-    tenant: Uuid,
-    query: &str,
-    offset: Option<i64>,
-) -> Result<Vec<Member>> {
-    let limit = offset.map(|_| MEMBER_PAGE_SIZE);
-    Ok(Member::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        format!("SELECT m.user_id,u.username::text,COALESCE(u.nickname,u.username::text) AS name,m.role,m.status {FILTERED_MEMBERS} ORDER BY (m.role='owner') DESC,m.joined_at,m.user_id LIMIT $3 OFFSET $4"),
-        [tenant.into(), query.into(), limit.into(), offset.into()],
-    )).all(db).await?)
-}
-
 /// Shared roster query; callers must authorize access to the organization first.
 pub async fn list_members<C: ConnectionTrait>(
     db: &C,
     tenant: Uuid,
     input: &MemberFilter,
 ) -> Result<Members> {
-    let page = input.member_page.unwrap_or(1).clamp(1, 1_000_000);
+    let page = crate::config::page_number(input.member_page);
     let q = input
         .member_q
         .as_deref()
@@ -310,7 +283,12 @@ pub async fn list_members<C: ConnectionTrait>(
         .try_get("", "n")?;
     let total_pages = (total.max(0) as u64).div_ceil(MEMBER_PAGE_SIZE as u64);
     let page = page.min(total_pages.max(1));
-    let rows = member_rows(db, tenant, &q, Some((page as i64 - 1) * MEMBER_PAGE_SIZE)).await?;
+    let offset = (page as i64 - 1) * MEMBER_PAGE_SIZE;
+    let rows = Member::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!("SELECT m.user_id,u.username::text,COALESCE(u.nickname,u.username::text) AS name,m.role,m.status {FILTERED_MEMBERS} ORDER BY (m.role='owner') DESC,m.joined_at,m.user_id LIMIT $3 OFFSET $4"),
+        [tenant.into(), q.as_str().into(), MEMBER_PAGE_SIZE.into(), offset.into()],
+    )).all(db).await?;
     Ok(Members {
         rows,
         total,
@@ -320,6 +298,12 @@ pub async fn list_members<C: ConnectionTrait>(
     })
 }
 
+const INVITATION_STATUS: &str = "CASE
+    WHEN i.status = 'pending' AND i.expires_at <= now() THEN 'expired'
+    WHEN i.status = 'pending' AND t.status = 'deleted' THEN 'revoked'
+    WHEN i.status = 'pending' AND t.status = 'disabled' THEN 'blocked'
+    ELSE i.status END";
+
 pub async fn invitations<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
@@ -327,8 +311,39 @@ pub async fn invitations<C: ConnectionTrait>(
 ) -> Result<Vec<Invitation>> {
     governance(db, user, id).await?;
     Ok(Invitation::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT i.id,i.email::text,i.role,CASE WHEN i.status='pending' AND i.expires_at<=now() THEN 'expired' WHEN i.status='pending' AND t.status='deleted' THEN 'revoked' WHEN i.status='pending' AND t.status='disabled' THEN 'blocked' ELSE i.status END AS status,i.expires_at FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id WHERE i.tenant_id=$1 ORDER BY i.created_at DESC LIMIT 100",[id.into()])).all(db).await?)
+        format!("SELECT i.id,i.email::text,i.role,{INVITATION_STATUS} AS status,i.expires_at FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id WHERE i.tenant_id=$1 ORDER BY i.created_at DESC LIMIT 100"),[id.into()])).all(db).await?)
 }
+
+#[derive(FromQueryResult, Serialize)]
+pub struct ReceivedInvitation {
+    pub id: Uuid,
+    pub tenant_name: String,
+    pub status: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: time::OffsetDateTime,
+}
+
+pub async fn received_invitations<C: ConnectionTrait>(
+    db: &C,
+    user: &crate::db::entity::users::Model,
+) -> Result<Vec<ReceivedInvitation>> {
+    let email = super::contact::ContactChannel::Email.verified_value(user);
+    Ok(
+        ReceivedInvitation::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!(
+                "SELECT i.id, t.name AS tenant_name, {INVITATION_STATUS} AS status, i.expires_at
+                FROM tenant_invitations i JOIN tenants t ON t.id = i.tenant_id
+                WHERE i.accepted_user_id = $1 OR (i.status <> 'accepted' AND i.email = $2::citext)
+                ORDER BY i.created_at DESC, i.id DESC"
+            ),
+            [user.id.into(), email.into()],
+        ))
+        .all(db)
+        .await?,
+    )
+}
+
 async fn governance<C: ConnectionTrait>(db: &C, user: Uuid, id: Uuid) -> Result<Tenant> {
     let t = get(db, user, id).await?;
     if t.kind != "organization" || !matches!(t.role.as_str(), "owner" | "admin") {
@@ -517,7 +532,7 @@ pub async fn update_member(
         exec(&txn,"UPDATE tenant_members SET status='removed',auth_version=auth_version+1,updated_at=now() WHERE tenant_id=$1 AND user_id=$2",vec![tenant.into(),target.into()]).await?;
         // Revoke any unused invitation for the removed member, or it could restore
         // access immediately after removal. The tenant lock also serializes acceptance.
-        exec(&txn,"UPDATE tenant_invitations SET status='revoked' WHERE tenant_id=$1 AND email=(SELECT email FROM users WHERE id=$2) AND status='pending'",vec![tenant.into(),target.into()]).await?;
+        exec(&txn,"UPDATE tenant_invitations SET status='revoked' WHERE tenant_id=$1 AND email=(SELECT email FROM users WHERE id=$2 AND email_verified_at IS NOT NULL) AND status='pending'",vec![tenant.into(),target.into()]).await?;
         exec(&txn,"UPDATE refresh_tokens SET revoked_at=now(),revoke_reason='tenant_member_removed' WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL",vec![tenant.into(),target.into()]).await?;
         exec(&txn,"DELETE FROM authorization_codes WHERE tenant_id=$1 AND user_id=$2 AND consumed_at IS NULL",vec![tenant.into(),target.into()]).await?;
     } else {
@@ -525,6 +540,16 @@ pub async fn update_member(
             &txn,
             "UPDATE tenant_members SET role=$3,auth_version=auth_version+1,updated_at=now() WHERE tenant_id=$1 AND user_id=$2 AND role<>$3",
             vec![tenant.into(), target.into(), action.into()],
+        )
+        .await?;
+    }
+    // An invitation loses its authority when its issuer loses the corresponding role.
+    if matches!(role.as_str(), "owner" | "admin") && role != action && action != "owner" {
+        exec(
+            &txn,
+            "UPDATE tenant_invitations SET status='revoked'
+             WHERE tenant_id=$1 AND invited_by=$2 AND status='pending' AND (role='admin' OR $3)",
+            vec![tenant.into(), target.into(), (action != "admin").into()],
         )
         .await?;
     }
@@ -697,7 +722,7 @@ pub async fn invitation<C: ConnectionTrait>(db: &C, token: &str) -> Result<Invit
 pub async fn invitation_progress<C: ConnectionTrait>(db: &C, token: &str) -> Result<InviteDetail> {
     let hash = pero_utils::crypto::sha256_hex(token);
     InviteDetail::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT i.tenant_id,t.name AS tenant_name,i.email::text,i.role,i.client_id,c.app_id,i.accepted_user_id,CASE WHEN i.status='pending' AND i.expires_at<=now() THEN 'expired' WHEN i.status='pending' AND t.status='deleted' THEN 'revoked' WHEN i.status='pending' AND t.status='disabled' THEN 'blocked' ELSE i.status END AS status FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id LEFT JOIN oauth_clients c ON c.id=i.client_id WHERE i.token_hash=$1",
+        format!("SELECT i.tenant_id,t.name AS tenant_name,i.email::text,i.role,i.client_id,c.app_id,i.accepted_user_id,{INVITATION_STATUS} AS status FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id LEFT JOIN oauth_clients c ON c.id=i.client_id WHERE i.token_hash=$1"),
         [hash.into()])).one(db).await?.ok_or(Error::Invalid("not_found"))
 }
 async fn accept_in_transaction(
@@ -775,15 +800,15 @@ pub async fn finalize_invitation(
     let txn = state.db.begin().await?;
     super::admin::lock_policy(&txn).await?;
     let policy = enrollment::policy(&txn, None).await?;
-    if policy.emergency_stop {
-        return Err(Error::Invalid("registration_closed"));
-    }
     // Authenticate and lock the existing user before taking the organization lock.
     let existing = users::Entity::find()
         .filter(users::Column::Email.eq(initial.email.clone()))
         .filter(users::Column::DeletedAt.is_null())
         .one(&txn)
         .await?;
+    policy
+        .check_tenant_invitation(&initial.email, existing.is_some())
+        .map_err(Error::Invalid)?;
     let existing = if let Some(user) = existing {
         let session = session
             .filter(|s| s.user_id == user.id)
@@ -829,12 +854,6 @@ pub async fn finalize_invitation(
     } else {
         if session.is_some() {
             return Err(Error::Invalid("enrollment_sign_out_required"));
-        }
-        if policy.mode == "closed" {
-            return Err(Error::Invalid("registration_closed"));
-        }
-        if !can_invite(&txn, invite.tenant_id).await? {
-            return Err(Error::Invalid("tenant_member_limit"));
         }
         let credential = if let Some(proof) = proof {
             RegistrationCredential::Social {

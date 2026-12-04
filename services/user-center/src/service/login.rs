@@ -148,37 +148,41 @@ impl<'a> LoginService<'a> {
         self.check_rate_limit(ip, identifier).await?;
 
         let user =
-            match crate::db::helper::user::find_by_identifier(self.db, identifier_type, identifier)
+            crate::db::helper::user::find_by_identifier(self.db, identifier_type, identifier)
                 .await
-            {
-                Ok(Some(u)) if expected_user.is_none_or(|id| id == u.id) => u,
-                Ok(_) => return Err(PasswordLoginError::InvalidCredentials),
-                Err(e) => {
-                    tracing::error!("User query error: {e}");
-                    return Err(PasswordLoginError::InternalError);
-                }
-            };
-
-        if self.is_account_locked(user.id).await? {
-            self.record_failure(user.id, None, None, ip).await;
-            return Err(PasswordLoginError::AccountLocked);
-        }
-
-        let identity = match self.find_password_identity(user.id).await? {
-            Some(id) => id,
-            None => {
-                self.record_failure(user.id, None, None, ip).await;
-                return Err(PasswordLoginError::InvalidCredentials);
-            }
+                .map_err(|error| {
+                    tracing::error!(%error, "Login account lookup unavailable");
+                    PasswordLoginError::ServiceUnavailable
+                })?
+                .filter(|user| expected_user.is_none_or(|id| id == user.id));
+        let identity = match &user {
+            Some(user) => self.find_password_identity(user.id).await?,
+            None => None,
         };
-
-        if !crate::service::password::PasswordIdentityService::verify_password_hash(
+        let valid = super::password::PasswordIdentityService::verify_password_hash(
             password,
-            identity.password_hash.as_deref(),
+            identity
+                .as_ref()
+                .and_then(|row| row.password_hash.as_deref()),
         )
         .await
-        .map_err(|_| PasswordLoginError::ServiceUnavailable)?
-        {
+        .map_err(|_| PasswordLoginError::ServiceUnavailable)?;
+        let Some(user) = user else {
+            return Err(PasswordLoginError::InvalidCredentials);
+        };
+        if self.is_account_locked(user.id).await? {
+            self.record_failure(user.id, None, None, ip).await;
+            return Err(if valid {
+                PasswordLoginError::AccountLocked
+            } else {
+                PasswordLoginError::InvalidCredentials
+            });
+        }
+        let Some(identity) = identity else {
+            self.record_failure(user.id, None, None, ip).await;
+            return Err(PasswordLoginError::InvalidCredentials);
+        };
+        if !valid {
             self.incr_failure(user.id).await;
             self.record_failure(user.id, Some(identity.id), None, ip)
                 .await;

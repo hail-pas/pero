@@ -60,3 +60,4 @@ frontend/test-results/
 frontend/playwright-report/
 services/*/ui/
 .agents/
+.oil-ui

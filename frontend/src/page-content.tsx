@@ -1,7 +1,9 @@
+import { DashboardOverview, ApprovalQueue } from "./dashboard";
 import {
   Enrollment,
   EnrollmentAdmin,
   Admission,
+  AccountRequests,
   AppMembers,
 } from "./enrollment";
 import { UserSecurity } from "./user-security";
@@ -9,13 +11,9 @@ import { Tenants } from "./tenants";
 import { Integration } from "./integration";
 import { Notifications } from "./notifications";
 import { SecurityCenter, AdminRoles } from "./security-center";
-import { Alert, Button, Stack } from "@mui/material";
-import {
-  Link as RouterLink,
-  useLocation,
-  useNavigate,
-} from "react-router-dom";
-import type { ViewEnvelope } from "./contracts";
+import { Alert } from "@mui/material";
+import { useLocation, useNavigate } from "react-router-dom";
+import type { Approvals, ViewEnvelope } from "./contracts";
 import { Security, AuditDetail } from "./security";
 import { Profile } from "./account";
 import { Auth } from "./auth";
@@ -31,10 +29,12 @@ export function PageContent({
   page,
   actions,
   follow,
+  approvalQueue,
 }: {
   page: ViewEnvelope;
   actions: Actions;
   follow: (target: string) => void;
+  approvalQueue?: Approvals | null;
 }) {
   useLocale();
   const { pathname: path } = useLocation();
@@ -60,33 +60,16 @@ export function PageContent({
       return <AppMembers data={data} {...actions} />;
     case "AdmissionView":
       return <Admission data={data} {...actions} />;
+    case "AccountRequestsView":
+      return <AccountRequests data={data} {...actions} />;
     case "NotificationListView":
       return <Notifications data={data} {...actions} />;
     case "SecurityView":
       return <SecurityCenter data={data} mutate={mutate} />;
-    case "DashboardEmptyView":
-      return (
-        <>
-          <Heading
-            title={t("管理控制台")}
-            description={t("管理工作空间中的用户、应用与安全策略。")}
-          />
-          <Panel title={t("访问权限")}>
-            <Stack spacing={2} sx={{ alignItems: "flex-start" }}>
-              <Alert severity="info" sx={{ width: "100%" }}>
-                {t("尚未分配权限，可返回个人中心。")}
-              </Alert>
-              <Button
-                component={RouterLink}
-                to="/account/profile"
-                variant="contained"
-              >
-                {t("返回个人中心")}
-              </Button>
-            </Stack>
-          </Panel>
-        </>
-      );
+    case "DashboardOverviewView":
+      return <DashboardOverview data={data} approvals={approvalQueue} />;
+    case "ApprovalQueueView":
+      return <ApprovalQueue approvals={approvalQueue} />;
     case "AdminRolesView":
       return <AdminRoles data={data} mutate={mutate} ask={actions.ask} />;
     case "AuditDetailView":
@@ -186,7 +169,12 @@ export function PageContent({
     case "AppListView":
     case "UserListView":
     case "ProviderListView":
-      return <ManagementList page={page} />;
+      return (
+        <ManagementList
+          page={page}
+          appRequests={approvalQueue?.approvals.apps}
+        />
+      );
     case "AppFormView":
     case "UserFormView":
     case "ProviderFormView":
@@ -194,7 +182,13 @@ export function PageContent({
     case "AppDetailView":
     case "UserDetailView":
     case "ProviderDetailView":
-      return <ManagementDetail page={page} {...actions} />;
+      return (
+        <ManagementDetail
+          page={page}
+          appRequests={approvalQueue?.approvals.apps}
+          {...actions}
+        />
+      );
     default:
       page satisfies never;
       return null;

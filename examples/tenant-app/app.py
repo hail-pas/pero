@@ -6,9 +6,10 @@ import os
 import re
 import secrets
 import sys
+import time
 from functools import lru_cache
 from html import escape
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote_plus, urlencode, urlsplit
 
 import jwt
 import redis
@@ -16,7 +17,20 @@ import requests
 from flask import Flask, abort, make_response, redirect, request, url_for
 from jwt import PyJWKClient
 
-ISSUER = os.environ["PERO_ISSUER"].rstrip("/")
+ISSUER = os.environ["PERO_ISSUER"]
+BASE_URL = ISSUER.rstrip("/")
+
+
+def secure_endpoint(url):
+    endpoint = urlsplit(url)
+    if endpoint.scheme == "https" and endpoint.hostname:
+        return True
+    if endpoint.scheme == "http" and endpoint.hostname in ("localhost", "127.0.0.1", "::1"):
+        return False
+    raise ValueError("OIDC endpoints must use HTTPS or loopback HTTP")
+
+
+secure_endpoint(ISSUER)
 CLIENT_ID = os.environ["PERO_CLIENT_ID"]
 CLIENT_SECRET = os.environ["PERO_CLIENT_SECRET"]
 # OAuth client_secret_basic uses form-encoded credentials before HTTP Basic.
@@ -24,19 +38,39 @@ CLIENT_AUTH = (quote_plus(CLIENT_ID), quote_plus(CLIENT_SECRET))
 REDIRECT_URI = os.environ.get("PERO_REDIRECT_URI", "http://127.0.0.1:8092/callback")
 REDIS_URL = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
 SCOPES = os.environ.get("PERO_SCOPES", "openid profile email")
-SECURE_COOKIE = os.environ.get("COOKIE_SECURE", "false").lower() == "true"
-COOKIE = "pero_demo"
-http = requests.Session()
+SECURE_COOKIE = secure_endpoint(REDIRECT_URI)
+APP_NAMESPACE = hashlib.sha256(json.dumps([ISSUER, CLIENT_ID]).encode()).hexdigest()
+PREFIX = f"pero-demo:{APP_NAMESPACE}:"
+COOKIE = f"pero_demo_{APP_NAMESPACE}"
+FLOW_COOKIE = COOKIE + "_flow"
 store = redis.from_url(REDIS_URL, decode_responses=True)
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 16384
+
+
+def request_json(method, url, **kwargs):
+    response = requests.request(method, url, timeout=10, allow_redirects=False, **kwargs)
+    if not 200 <= response.status_code < 300:
+        raise requests.HTTPError("Unexpected Pero response", response=response)
+    return response.json() if response.content else {}
+
+
+@app.errorhandler(requests.RequestException)
+@app.errorhandler(jwt.PyJWKClientConnectionError)
+@app.errorhandler(redis.RedisError)
+def dependency_unavailable(_error):
+    return "Service temporarily unavailable", 503
+
+
+@app.errorhandler(jwt.PyJWTError)
+def invalid_token(_error):
+    return "Invalid token", 400
 
 
 @lru_cache(maxsize=1)
 def discovery():
-    result = http.get(ISSUER + "/.well-known/openid-configuration", timeout=8)
-    result.raise_for_status()
-    body = result.json()
-    if body["issuer"].rstrip("/") != ISSUER:
+    body = request_json("GET", BASE_URL + "/.well-known/openid-configuration")
+    if body["issuer"] != ISSUER:
         raise RuntimeError("Unexpected issuer")
     return body
 
@@ -46,13 +80,13 @@ def jwks():
     return PyJWKClient(discovery()["jwks_uri"])
 
 
-def cookie_id():
-    value = request.cookies.get(COOKIE, "")
+def cookie_id(name=COOKIE):
+    value = request.cookies.get(name, "")
     return value if re.fullmatch(r"[a-zA-Z0-9_-]{43}", value) else None
 
 
 def session_key(sid):
-    return "pero-demo:session:" + sid
+    return PREFIX + "session:" + sid
 
 
 def current_session():
@@ -61,15 +95,13 @@ def current_session():
     return (sid, json.loads(raw)) if raw else (sid, None)
 
 
-def save_session(sid, data):
-    store.setex(session_key(sid), 7 * 24 * 3600, json.dumps(data))
-
-
 def client_post(endpoint, form):
-    result = http.post(discovery()[endpoint], data=form,
-                       auth=CLIENT_AUTH, timeout=10)
-    result.raise_for_status()
-    return result.json() if result.content else {}
+    return request_json("POST", discovery()[endpoint], data=form, auth=CLIENT_AUTH)
+
+
+def tenant_choices(data):
+    return request_json("GET", BASE_URL + "/api/tenants/choices",
+                        headers={"Authorization": "Bearer " + data["access_token"]})["rows"]
 
 
 def introspect(data):
@@ -82,21 +114,21 @@ def introspect(data):
     return value
 
 
-def with_browser_session(response, sid):
-    response.set_cookie(COOKIE, sid, httponly=True, secure=SECURE_COOKIE,
-                        samesite="Lax", max_age=7 * 24 * 3600, path="/")
+def set_cookie(response, name, value, max_age):
+    response.set_cookie(name, value, httponly=True, secure=SECURE_COOKIE,
+                        samesite="Lax", max_age=max_age, path="/")
     return response
 
 
 def start_login(tenant=None, create=False):
     previous_sid = cookie_id()
-    sid = secrets.token_urlsafe(32)
+    browser_nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    store.setex("pero-demo:flow:" + state, 600, json.dumps(
-        {"sid": sid, "previous_sid": previous_sid, "verifier": verifier, "nonce": nonce,
+    store.setex(PREFIX + "flow:" + state, 600, json.dumps(
+        {"browser_nonce": browser_nonce, "previous_sid": previous_sid, "verifier": verifier, "nonce": nonce,
          "tenant_id": tenant, "create": create}))
     params = {
         "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI, "response_type": "code",
@@ -107,8 +139,8 @@ def start_login(tenant=None, create=False):
         params["tenant_id"] = tenant
     if create:
         params["prompt"] = "create"
-    return with_browser_session(
-        redirect(discovery()["authorization_endpoint"] + "?" + urlencode(params)), sid)
+    return set_cookie(redirect(discovery()["authorization_endpoint"] + "?" + urlencode(params)),
+                      FLOW_COOKIE, browser_nonce, 600)
 
 
 @app.get("/login")
@@ -144,12 +176,12 @@ def callback():
     state = request.args.get("state", "")
     if not state:
         return ("Missing authorization state", 400)
-    key = "pero-demo:flow:" + state
+    key = PREFIX + "flow:" + state
     value = store.get(key)
     if not value:
         return ("Expired authorization", 400)
     flow = json.loads(value)
-    if cookie_id() != flow["sid"]:
+    if cookie_id(FLOW_COOKIE) != flow["browser_nonce"] or cookie_id() != flow["previous_sid"]:
         return ("Browser session changed", 403)
     if not store.getdel(key):
         return ("Expired authorization", 400)
@@ -157,8 +189,7 @@ def callback():
         response = (redirect(url_for("login", enrollment_status="cancelled", tenant_id=flow["tenant_id"]))
                     if error == "access_denied" and flow["create"]
                     else make_response("Authorization declined", 400))
-        if previous_sid := flow["previous_sid"]:
-            return with_browser_session(response, previous_sid)
+        response.delete_cookie(FLOW_COOKIE, path="/")
         return response
     if not request.args.get("code"):
         return ("Missing authorization code", 400)
@@ -192,21 +223,22 @@ def callback():
         "tenant_id": snapshot["tenant_id"],
         "csrf": secrets.token_urlsafe(32),
     }
-    save_session(flow["sid"], session)
-    previous_sid = flow.get("previous_sid")
-    if previous_sid and previous_sid != flow["sid"]:
-        store.delete(session_key(previous_sid))
-    return redirect("/")
+    sid = secrets.token_urlsafe(32)
+    with store.pipeline() as txn:
+        txn.setex(session_key(sid), 7 * 24 * 3600, json.dumps(session))
+        if previous_sid := flow["previous_sid"]:
+            txn.delete(session_key(previous_sid))
+        txn.execute()
+    response = set_cookie(redirect("/"), COOKIE, sid, 7 * 24 * 3600)
+    response.delete_cookie(FLOW_COOKIE, path="/")
+    return response
 
 
 def verified():
     sid, data = current_session()
     if not data:
         return sid, None, None
-    try:
-        status = introspect(data)
-    except requests.RequestException:
-        abort(503)  # Dependency failure is not an invalid login.
+    status = introspect(data)
     if status is None:
         store.delete(session_key(sid))
         return sid, None, None
@@ -218,14 +250,7 @@ def home():
     _sid, data, status = verified()
     if not data:
         return '<a href="/login">Sign in with Pero</a> · <a href="/register">Create an account</a>'
-    try:
-        choices = http.get(ISSUER + "/api/tenants/choices",
-                           headers={"Authorization": "Bearer " + data["access_token"]},
-                           timeout=10)
-        choices.raise_for_status()
-        rows = choices.json().get("rows", [])
-    except requests.RequestException:
-        abort(503)
+    rows = tenant_choices(data)
     body = "<h1>Pero connected application</h1>"
     body += "<p>User: " + escape(status["sub"]) + "</p>"
     body += "<p>Current tenant: " + escape(status["tenant_id"]) + "</p>"
@@ -253,10 +278,7 @@ def switch():
     tenant = request.form.get("tenant", "")
     if not re.fullmatch(r"[a-f0-9-]{36}", tenant):
         abort(400)
-    result = http.get(ISSUER + "/api/tenants/choices",
-                      headers={"Authorization": "Bearer " + data["access_token"]}, timeout=10)
-    result.raise_for_status()
-    if tenant not in {row["id"] for row in result.json()["rows"]}:
+    if tenant not in {row["id"] for row in tenant_choices(data)}:
         abort(403)
     return start_login(tenant)
 
@@ -282,8 +304,8 @@ def verify_event(token):
         abort(401)
     event = jwt.decode(token, jwks().get_signing_key_from_jwt(token).key,
                        algorithms=["RS256"], issuer=ISSUER, audience=CLIENT_ID,
-                       options={"require": ["iss", "aud", "sub", "exp", "iat", "jti"]})
-    if event.get("event") not in {
+                       options={"require": ["iss", "aud", "sub", "exp", "iat", "jti", "event", "occurred_at"]})
+    if "nonce" in event or event["iat"] < time.time() - 180 or event["event"] not in {
         "sync.requested", "account.updated", "account.status_changed", "account.deleted",
         "membership.granted", "membership.revoked", "tenant.membership.changed",
     }:
@@ -291,37 +313,37 @@ def verify_event(token):
     return event
 
 
-
 def snapshot(path, params):
-    base = ISSUER + path
-    response = http.post(base, data=params, auth=CLIENT_AUTH, timeout=10)
-    response.raise_for_status()
-    return response.json()
+    return request_json("POST", BASE_URL + path, data=params, auth=CLIENT_AUTH)
 
 
 @app.post("/account-sync")
 def account_sync():
-    token = request.form.get("event_token", "")
-    try:
-        event = verify_event(token)
-        jti = event["jti"]
-        if store.exists("pero-demo:seen:" + jti):
-            return ("", 200)
-        if event["event"] == "tenant.membership.changed":
-            tenant = event.get("tenant_id")
-            if not tenant:
-                abort(400)
-            projection = snapshot("/api/tenants/membership/sync",
-                                  {"sub": event["sub"], "tenant_id": tenant})
-            key = "pero-demo:membership:" + tenant + ":" + event["sub"]
-        else:
-            projection = snapshot("/api/accounts/sync", {"sub": event["sub"]})
-            key = "pero-demo:account:" + event["sub"]
-        store.set(key, json.dumps(projection))
-        store.setex("pero-demo:seen:" + jti, 3 * 24 * 3600, "1")
-        return ("", 200)
-    except requests.RequestException:
-        return ("Service temporarily unavailable", 503)
+    event = verify_event(request.form.get("event_token", ""))
+    sub = event["sub"]
+    seen = PREFIX + "seen:" + event["jti"]
+    if event["event"] == "tenant.membership.changed":
+        tenant = event.get("tenant_id")
+        if not tenant:
+            abort(400)
+        lookups = [
+            (PREFIX + "membership:" + tenant + ":" + sub, "/api/tenants/membership/sync",
+             {"sub": sub, "tenant_id": tenant}),
+            (PREFIX + "tenant:" + tenant, "/api/tenants/sync", {"tenant_id": tenant}),
+        ]
+    else:
+        lookups = [(PREFIX + "account:" + sub, "/api/accounts/sync", {"sub": sub})]
+    with store.pipeline() as txn:
+        txn.watch(seen, *(key for key, _, _ in lookups))
+        if txn.exists(seen):
+            return "", 200
+        projections = {key: json.dumps(snapshot(path, params)) for key, path, params in lookups}
+        txn.multi()
+        txn.mset(projections)
+        txn.setex(seen, 3 * 24 * 3600, "1")
+        txn.incr(PREFIX + "projection-revision")
+        txn.execute()
+    return "", 200
 
 
 def reconcile():
@@ -333,15 +355,24 @@ def reconcile():
     ]:
         params = {}
         while True:
-            data = snapshot(url, params)
-            for row in data["rows"]:
-                if url.startswith("/api/accounts"):
-                    key = "pero-demo:account:" + row["sub"]
-                elif url.endswith("membership/list"):
-                    key = "pero-demo:membership:" + row["tenant_id"] + ":" + row["sub"]
-                else:
-                    key = "pero-demo:tenant:" + row["tenant_id"]
-                store.set(key, json.dumps(row))
+            with store.pipeline() as txn:
+                # Retry this cursor if a concurrent webhook changed the projection.
+                txn.watch(PREFIX + "projection-revision")
+                data = snapshot(url, params)
+                txn.multi()
+                for row in data["rows"]:
+                    if url.startswith("/api/accounts"):
+                        key = PREFIX + "account:" + row["sub"]
+                    elif url.endswith("membership/list"):
+                        key = PREFIX + "membership:" + row["tenant_id"] + ":" + row["sub"]
+                    else:
+                        key = PREFIX + "tenant:" + row["tenant_id"]
+                    txn.set(key, json.dumps(row))
+                txn.incr(PREFIX + "projection-revision")
+                try:
+                    txn.execute()
+                except redis.WatchError:
+                    continue
             if not data["next"]:
                 break
             params = ({cursor[0]: data["next"]} if len(cursor) == 1 else {

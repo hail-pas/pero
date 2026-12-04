@@ -548,6 +548,96 @@ async function mock(page: Page, responses: Record<string, unknown>) {
     });
   });
 }
+
+test("dashboard approval counts refresh and link to the existing review queues", async ({
+  page,
+}) => {
+  const approvals = {
+    registrations: 1,
+    apps: {} as Record<string, number>,
+    tenants: 1,
+  };
+  const approval_apps = [{ id: "app-1", name: "内部应用" }];
+  const members = {
+    ...base,
+    app_id: "app-1",
+    app_name: "内部应用",
+    system: false,
+    page: 1,
+    total_pages: 1,
+    rows: [],
+    requests: [{ id: "request-1", username: "applicant" }],
+  };
+  await mock(page, {
+    "/dashboard/approvals": {
+      view: "ApprovalQueueView",
+      data: { ...base, approvals, approval_apps },
+    },
+    "/dashboard/pending-approvals": { code: 0, data: { approvals, approval_apps } },
+    "/dashboard/apps": {
+      view: "AppListView",
+      data: {
+        ...base,
+        page: 1,
+        total_pages: 1,
+        apps: [
+          { id: "app-1", name: "内部应用", code: "test", status: "active" },
+        ],
+      },
+    },
+    "/dashboard/apps/app-1/members": { view: "AppMembersView", data: members },
+  });
+  await page.route("**/dashboard/apps/app-1/members", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    delete approvals.apps["app-1"];
+    members.requests = [];
+    return route.fulfill({ json: { code: 0 } });
+  });
+  await page.clock.install();
+  await page.goto("/dashboard/apps");
+  const approvalLink = (n: number) => page.getByRole("link", {name: "访问审批 · 待审批 " + n + " 项"});
+  await expect(approvalLink(2)).toBeVisible();
+  approvals.apps["app-1"] = 1;
+  await page.clock.fastForward(30_000);
+  await expect(approvalLink(3)).toBeVisible();
+  await page.getByRole("button",{name:"待办应用"}).click();
+  await expect(page).toHaveURL(/pending=true/);
+  await approvalLink(3).click();
+  await expect(page.getByRole("main").getByRole("link",{name:/注册与邀请/}))
+    .toHaveAttribute("href","/dashboard/registration?status=pending_approval#pending-approvals");
+  await expect(page.getByRole("main").getByRole("link",{name:/租户管理/}))
+    .toHaveAttribute("href","/dashboard/tenants#pending-approvals");
+  approvals.apps["app-2"] = 1;
+  approval_apps.push({ id: "app-2", name: "新待审应用" });
+  await page.clock.fastForward(30_000);
+  await expect(approvalLink(4)).toBeVisible();
+  await expect(page.getByRole("main").getByRole("link", { name: /新待审应用/ })).toBeVisible();
+  delete approvals.apps["app-2"];
+  approval_apps.pop();
+  await page.getByRole("link",{name:/内部应用/}).click();
+  await expect(page).toHaveURL(/\/members#pending-approvals$/);
+  await expect(page.getByText("待审访问申请")).toBeInViewport();
+  await page.getByRole("button", { name: "批准", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确认" }).click();
+  await expect(
+    approvalLink(2),
+  ).toBeVisible();
+
+  let loginRequests = 0;
+  await page.route("**/account/login", (route) => {
+    loginRequests++;
+    return route.fulfill({ json: { view: "AccountLoginView" } });
+  });
+  await page.route("**/dashboard/pending-approvals", (route) =>
+    route.fulfill({ json: { redirect: "/account/login" } }),
+  );
+  await page.clock.fastForward(30_000);
+  await expect(
+    page.getByRole("link", { name: "访问审批", exact: true }),
+  ).toBeVisible();
+  expect(loginRequests).toBe(0);
+});
+
 test("invitation delivery controls whether the email is shown and submitted", async ({
   page,
 }) => {
@@ -702,13 +792,47 @@ test("approval filtering, rejection reasons and owner progress use the expected 
         can_invite: true,
       },
     },
-    "/account/applications": {
-      view: "AdmissionView",
-      data: { ...base, rows: [], username: "member", progress },
+    "/account/requests": {
+      view: "AccountRequestsView",
+      data: {
+        ...base,
+        progress,
+        applications: [
+          {
+            app_id: "app-1",
+            app_name: "内部应用",
+            app_code: "internal",
+            tenant_id: "tenant-1",
+            tenant_name: "研发组织",
+            status: "rejected",
+            reason: null,
+            updated_at: "2026-12-03T12:00:00Z",
+          },
+        ],
+        invitations: [
+          {
+            id: "invite-1",
+            tenant_name: "设计组织",
+            status: "pending",
+            expires_at: "2026-12-10T12:00:00Z",
+          },
+        ],
+      },
     },
   });
   await page.goto("/dashboard/registration?app=app-1&page=3");
   await expect(page.getByText("待审批 105 项")).toBeVisible();
+  await page.setViewportSize({ width: 768, height: 900 });
+  const requests = page.getByRole("table", { name: "最近申请与邀请" });
+  await expect(
+    requests.getByRole("cell", { name: "待审批", exact: true }).getByText("状态"),
+  ).toBeVisible();
+  expect(
+    await requests.evaluate((table) => {
+      const container = table.parentElement!;
+      return container.scrollWidth - container.clientWidth;
+    }),
+  ).toBe(0);
   await page.getByLabel("搜索邮箱或应用").fill("member");
   await page.getByRole("button", { name: "查询", exact: true }).click();
   await expect(page).toHaveURL(/app=app-1&q=member/);
@@ -723,8 +847,16 @@ test("approval filtering, rejection reasons and owner progress use the expected 
   expect(new URLSearchParams((await rejected).postData()!).get("reason")).toBe(
     "资料需要补充",
   );
-  await page.goto("/account/applications");
-  await expect(page.getByText("我的申请与邀请")).toBeVisible();
+  await page.goto("/account/requests");
+  const access = page.getByRole("table", { name: "应用访问申请" });
+  await expect(access.getByText("已拒绝")).toBeVisible();
+  await expect(access.getByRole("link", { name: "研发组织" })).toHaveAttribute(
+    "href",
+    "/account/tenants/tenant-1",
+  );
+  await expect(
+    page.getByRole("table", { name: "组织邀请" }).getByText("待接受"),
+  ).toBeVisible();
   const continued = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "继续办理", exact: true }).click();
   expect((await continued).url()).toContain("/account/enrollments/request-1");
@@ -797,26 +929,9 @@ test("enrollment dialogs update their labels and instructions when another tab c
 test("members, audit details and account selection render their actions", async ({
   page,
 }) => {
+  const membersPath = "/dashboard/apps/app-1/members";
+  let accessRevoked = false;
   await mock(page, {
-    "/dashboard/apps/app-1/members": {
-      view: "AppMembersView",
-      data: {
-        ...base,
-        app_id: "app-1",
-        app_name: "内部应用",
-        system: false,
-        page: 1,
-        total_pages: 1,
-        rows: [
-          {
-            user_id: "user-1",
-            username: "member",
-            nickname: "成员",
-            status: "active",
-          },
-        ],
-      },
-    },
     "/dashboard/audit/event-1": {
       view: "AuditDetailView",
       data: {
@@ -844,14 +959,52 @@ test("members, audit details and account selection render their actions", async 
       },
     },
   });
-  await page.goto("/dashboard/apps/app-1/members");
+  await page.route(`**${membersPath}*`, (route) => {
+    const request = route.request();
+    if (!request.headers().accept?.includes("application/json"))
+      return route.fallback();
+    if (request.method() === "POST") {
+      const values = new URLSearchParams(request.postData()!);
+      if (values.get("action") === "revoke") accessRevoked = true;
+      return route.fulfill({ json: { code: 0 } });
+    }
+    const params = new URL(request.url()).searchParams;
+    const pageNumber = Number(params.get("page") || 1);
+    const member = pageNumber === 1
+      ? { user_id: "user-2", username: "other-member", status: "active" }
+      : { user_id: "user-1", username: "member", nickname: "成员", status: "active" };
+    return route.fulfill({
+      json: {
+        view: "AppMembersView",
+        data: {
+          ...base,
+          app_id: "app-1",
+          app_name: "内部应用",
+          system: false,
+          page: pageNumber,
+          total_pages: accessRevoked ? 1 : 2,
+          rows: accessRevoked && pageNumber > 1 ? [] : [member],
+        },
+      },
+    });
+  });
+  await page.goto(`${membersPath}?status=active&page=2`);
+  const members = page.getByRole("table", { name: "应用成员" });
+  await expect(members.getByRole("columnheader", { name: "状态" })).toBeVisible();
   await page.getByLabel("完整用户名").fill("another");
   const granted = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "授予访问资格", exact: true }).click();
   expect(new URLSearchParams((await granted).postData()!).get("username")).toBe(
     "another",
   );
-  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(
+    members.getByRole("cell", { name: "可访问", exact: true }).getByText("状态"),
+  ).toBeVisible();
+  expect(await members.evaluate((table) => table.scrollWidth)).toBeLessThanOrEqual(
+    await members.evaluate((table) => table.clientWidth),
+  );
+  await members.getByRole("button", { name: "撤销", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("用户名 · member")).toBeVisible();
   const revoked = page.waitForRequest((r) => r.method() === "POST");
@@ -859,6 +1012,8 @@ test("members, audit details and account selection render their actions", async 
   const revocation = new URLSearchParams((await revoked).postData()!);
   expect(revocation.get("user_id")).toBe("user-1");
   expect(revocation.get("username")).toBeNull();
+  await expect(page).toHaveURL(/\/members\?status=active&page=1$/);
+  await expect(members.getByRole("rowheader", { name: "other-member" })).toBeVisible();
   await page.goto("/dashboard/audit/event-1");
   await expect(page.getByText('"旧名称"')).toBeVisible();
   await expect(page.getByText('"新名称"')).toBeVisible();
@@ -1168,7 +1323,13 @@ test("permission assignment checks dependencies and submits explicit application
     await route.fulfill({ json: { code: 0 } });
   });
   await page.goto("/dashboard/admins");
-  await page.getByRole("button", { name: "分配权限 · operator" }).click();
+  const assignment = page.getByRole("button", { name: "分配权限 · operator" });
+  const cancel = page.getByRole("button", { name: "取消", exact: true });
+  await assignment.press("Enter");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(assignment).toBeFocused();
+  await page.keyboard.press("Enter");
   const appPicker = page.getByRole("combobox", {
     name: "选择应用",
     exact: true,
@@ -1231,9 +1392,7 @@ test("permission assignment checks dependencies and submits explicit application
   await expect(
     page.getByRole("combobox", { name: "选择应用", exact: true }),
   ).toBeDisabled();
-  await expect(
-    page.getByRole("button", { name: "分配权限 · operator" }),
-  ).toBeDisabled();
+  await expect(assignment).toBeDisabled();
   release();
   expect((await submitted).postDataJSON()).toEqual({
     revision: 2,
@@ -1254,6 +1413,7 @@ test("permission assignment checks dependencies and submits explicit application
       },
     ],
   });
+  await expect(assignment).toBeFocused();
 });
 
 test("administrator roles require a searched user and expose removal as an action", async ({

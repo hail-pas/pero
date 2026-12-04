@@ -24,23 +24,15 @@ impl PkcePair {
     }
 }
 
-pub fn verify_pkce(code_verifier: &str, code_challenge: &str, method: &str) -> bool {
-    if !valid_code_verifier(code_verifier) {
-        return false;
-    }
-
-    match method {
-        "S256" => {
-            let hash = Sha256::digest(code_verifier.as_bytes());
-            let encoded = URL_SAFE_NO_PAD.encode(hash);
-            constant_time_eq(encoded.as_bytes(), code_challenge.as_bytes())
-        }
-        "plain" => constant_time_eq(code_verifier.as_bytes(), code_challenge.as_bytes()),
-        _ => false,
-    }
+pub fn verify_s256(code_verifier: &str, code_challenge: &str) -> bool {
+    valid_code_verifier(code_verifier)
+        && constant_time_eq(
+            pkce_s256_challenge(code_verifier).as_bytes(),
+            code_challenge.as_bytes(),
+        )
 }
 
-pub fn pkce_s256_challenge(code_verifier: &str) -> String {
+fn pkce_s256_challenge(code_verifier: &str) -> String {
     let hash = Sha256::digest(code_verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(hash)
 }

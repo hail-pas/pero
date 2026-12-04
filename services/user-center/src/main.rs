@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -5,7 +6,7 @@ use clap::Parser;
 use pero_cache_redis::RedisCacheStore;
 use pero_config::{ConfigLoader, RuntimeOption};
 use pero_http_client_reqwest::ReqwestHttpClient;
-use pero_validate_core::{Validatable, ValidationResult};
+use pero_validate_core::Validatable;
 use user_center::config;
 use user_center::db::init::init_db;
 use user_center::router;
@@ -53,7 +54,7 @@ async fn wait_for_signal() {
 }
 
 #[tokio::main]
-async fn main() -> ValidationResult {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let rt = RuntimeOption {
         config_dir: cli.config_dir,
@@ -68,6 +69,10 @@ async fn main() -> ValidationResult {
 
     let cache = RedisCacheStore::from_config(&app_config.redis)?;
     let http_client = ReqwestHttpClient::from_public_config(&app_config.http_config)?;
+    let listener =
+        tokio::net::TcpListener::bind((app_config.server.host.as_str(), app_config.server.port))
+            .await?;
+    let addr = listener.local_addr()?;
 
     let cleanup_handle = start_cleanup_task(
         db.clone(),
@@ -78,38 +83,28 @@ async fn main() -> ValidationResult {
 
     let graceful_timeout = Duration::from_secs(app_config.server.graceful_shutdown_timeout_secs);
 
-    let addr = format!("{}:{}", app_config.server.host, app_config.server.port);
     let state = AppState::new(app_config, db, cache, http_client);
     let delivery_handle = user_center::service::notify::start_delivery_task(state.clone());
     let sync_handle = user_center::service::account_sync::start(state.clone());
     let logout_handle = user_center::service::backchannel::start(state.clone());
     let app = router::build(state);
 
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .expect("Failed to bind address");
-
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut server_handle = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            shutdown_rx.await.ok();
-        })
-        .await
-        .expect("Server error");
-    });
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = shutdown_rx.await;
+    })
+    .into_future();
+    tokio::pin!(server);
 
     tracing::info!("Server listening on {}", addr);
 
-    let server_failed = tokio::select! {
-        _ = wait_for_signal() => false,
-        result = &mut server_handle => {
-            tracing::error!(?result, "HTTP server stopped unexpectedly");
-            true
-        }
+    let early_exit = tokio::select! {
+        _ = wait_for_signal() => None,
+        result = &mut server => Some(result),
     };
 
     tracing::info!(
@@ -118,35 +113,22 @@ async fn main() -> ValidationResult {
     );
     let _ = shutdown_tx.send(());
 
-    if !server_failed {
-        match tokio::time::timeout(graceful_timeout, server_handle).await {
-            Ok(Ok(())) => tracing::info!("server shut down gracefully"),
-            Ok(Err(e)) => tracing::error!(error = %e, "server error during shutdown"),
-            Err(_) => tracing::warn!(
-                timeout_secs = graceful_timeout.as_secs(),
-                "graceful shutdown timed out, forcing stop"
-            ),
-        }
-    }
-
     sync_handle.abort();
     logout_handle.abort();
     delivery_handle.abort();
     cleanup_handle.abort();
-    tracing::info!("cleanup task stopped");
-    db_guard.shutdown().await;
+    let shutdown = async {
+        let result = match early_exit {
+            Some(result) => result.and(Err(std::io::Error::other(
+                "HTTP server stopped unexpectedly",
+            ))),
+            None => server.await,
+        };
+        db_guard.shutdown().await;
+        result
+    };
+    let result = tokio::time::timeout(graceful_timeout, shutdown).await;
     log_guard.shutdown();
-
-    if server_failed {
-        return Err(pero_validate_core::ValidationError::rule_violation(
-            pero_validate_core::ValidationReport::config().with_issue(
-                pero_validate_core::ValidationIssue::new(
-                    "server",
-                    "serve_failed",
-                    "HTTP server stopped unexpectedly",
-                ),
-            ),
-        ));
-    }
+    result??;
     Ok(())
 }

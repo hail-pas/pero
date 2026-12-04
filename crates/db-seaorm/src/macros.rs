@@ -3,8 +3,16 @@ macro_rules! paginate {
     ($query:expr, $db:expr, $page:expr, $page_size:expr) => {{
         let total = $query.clone().count($db).await?;
         let total_pages = total.div_ceil($page_size);
-        let offset = ($page).saturating_sub(1) * $page_size;
-        let items = $query.offset(offset).limit($page_size).all($db).await?;
+        let index = ($page).saturating_sub(1);
+        let items = if index < total_pages {
+            $query
+                .offset(index * $page_size)
+                .limit($page_size)
+                .all($db)
+                .await?
+        } else {
+            Vec::new()
+        };
         Ok((items, total_pages))
     }};
 }

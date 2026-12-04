@@ -51,10 +51,10 @@ for (const allowed of [true, false]) {
     await expect(
       page.getByRole("link", { name: "管理控制台", exact: true }),
     ).toHaveCount(allowed ? 1 : 0);
-    await page.getByRole("button", { name: "切换工作空间" }).last().click();
+    await page.getByRole("button", { name: "账户菜单" }).click();
     await expect(
-      page.getByRole("menuitem", { name: "管理工作空间" }),
-    ).toHaveCount(allowed ? 1 : 0);
+      page.getByRole("menuitem", { name: "账户安全" }),
+    ).toBeVisible();
     await page.keyboard.press("Escape");
 
     // Returning to a tab must refresh role changes without a full page reload.
@@ -69,9 +69,7 @@ for (const allowed of [true, false]) {
     await page.goto("/dashboard/apps");
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(page.locator('a[href^="/dashboard"]')).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "切换工作空间" }),
-    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "账户菜单" })).toHaveCount(0);
   });
 }
 

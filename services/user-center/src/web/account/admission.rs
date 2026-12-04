@@ -1,5 +1,9 @@
 use super::{dto::AccountLayout, security::AccountContext};
-use crate::{service::application_request, state::app::AppState, web::util};
+use crate::{
+    service::{application_request, enrollment, tenant},
+    state::app::AppState,
+    web::util,
+};
 use axum::{
     Form,
     extract::{Path, Query, State},
@@ -22,6 +26,7 @@ struct AppRow {
     domains: Vec<String>,
     #[sea_orm(skip)]
     admission_error: Option<&'static str>,
+    request_id: Option<Uuid>,
     request_status: Option<String>,
     request_reason: Option<String>,
     code: String,
@@ -34,7 +39,6 @@ pub async fn get(
     State(state): State<AppState>,
     jar: CookieJar,
     account: AccountContext,
-    Query(query): Query<crate::service::enrollment::ListQuery>,
 ) -> Response {
     let eligibility = crate::service::tenant_context::AUTO_ELIGIBILITY;
     let access_mode = application_request::ACCESS_MODE_SQL;
@@ -45,7 +49,7 @@ pub async fn get(
             admission.mode<>'managed' AND NOT platform.emergency_stop AS self_service_open,
             admission.mode='open' AS opens_immediately,
             COALESCE(p.domains, platform.domains) AS domains,
-            request.status AS request_status, request.reason AS request_reason,
+            request.id AS request_id, request.status AS request_status, request.reason AS request_reason,
             COALESCE(u.require_mfa,false) AS require_mfa,
             COALESCE(u.admission_origin='organization',false) AS organization_admission,
             CASE WHEN u.status='active' AND u.admission_origin='organization' AND NOT ({eligibility}) THEN NULL ELSE u.status::text END AS status
@@ -69,16 +73,6 @@ pub async fn get(
                     app.self_service_open = app.admission_error.is_none();
                 }
             }
-            let progress = match crate::service::enrollment::list(
-                &state.db,
-                &query,
-                Some(&account.user),
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => return util::management_response(Err(e)),
-            };
             let mfa_enabled =
                 match crate::service::security::mfa_enabled(&state.db, account.user.id).await {
                     Ok(v) => v,
@@ -91,15 +85,44 @@ pub async fn get(
             };
             util::view_response(
                 "AdmissionView",
-                serde_json::json!({"layout":layout,"csrf_token":csrf_token,"rows":rows,"mfa_enabled":mfa_enabled,"username":account.user.username,"progress":progress}),
+                serde_json::json!({"layout":layout,"csrf_token":csrf_token,"rows":rows,"mfa_enabled":mfa_enabled,"username":account.user.username}),
                 jar,
             )
         }
         Err(e) => util::dependency_error(e),
     }
 }
+
+pub async fn requests(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    account: AccountContext,
+    Query(query): Query<enrollment::ListQuery>,
+) -> Response {
+    let (progress, applications, invitations) = match tokio::try_join!(
+        enrollment::list(&state.db, &query, Some(&account.user)),
+        application_request::for_applicant(&state.db, account.user.id),
+        tenant::received_invitations(&state.db, &account.user),
+    ) {
+        Ok(data) => data,
+        Err(error) => return util::management_response(Err(error)),
+    };
+    let layout = match AccountLayout::from_user(&state.db, &account.user).await {
+        Ok(layout) => layout,
+        Err(error) => return util::dependency_error(error),
+    };
+    let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
+    util::view_response(
+        "AccountRequestsView",
+        serde_json::json!({"layout":layout,"csrf_token":csrf_token,"progress":progress,
+            "applications":applications,"invitations":invitations}),
+        jar,
+    )
+}
+
 #[derive(Deserialize)]
 pub struct Action {
+    request_id: Option<Uuid>,
     csrf_token: String,
     #[serde(default)]
     action: String,
@@ -122,7 +145,13 @@ pub async fn app(
             .await
             .map(|_| ()),
         "withdraw" => {
-            crate::service::application_request::withdraw(&state, &account.session, id).await
+            crate::service::application_request::withdraw(
+                &state,
+                &account.session,
+                id,
+                f.request_id,
+            )
+            .await
         }
         _ => Err(crate::service::ManagementError::Invalid("invalid_request")),
     };

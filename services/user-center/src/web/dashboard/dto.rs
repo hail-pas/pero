@@ -3,6 +3,12 @@ use serde::Deserialize;
 use crate::db::entity::{apps, identity_provider_keys, identity_providers, oauth_clients, users};
 pub use crate::web::navigation::UserLayout as DashboardLayout;
 
+#[derive(Deserialize)]
+pub struct SetEnabled {
+    pub csrf_token: String,
+    pub enabled: bool,
+}
+
 // === Forbidden ===
 
 #[derive(Debug, serde::Serialize)]
@@ -209,23 +215,13 @@ pub struct UserAccessRow {
     pub status: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct UserIdentityRow {
-    pub id: uuid::Uuid,
-    pub kind: String,
-    pub provider_name: String,
-    pub provider_code: String,
-    #[serde(with = "time::serde::rfc3339::option")]
-    pub last_login_at: Option<time::OffsetDateTime>,
-}
-
 #[derive(Debug, serde::Serialize)]
 pub struct UserDetailView {
     pub tenant_creation_policy: Option<crate::service::tenant_policy::TenantPolicy>,
     pub layout: DashboardLayout,
     pub csrf_token: String,
     pub user: UserSummary,
-    pub identities: Vec<UserIdentityRow>,
+    pub identities: Vec<crate::db::helper::admin::UserIdentityRow>,
     pub access_list: Vec<UserAccessRow>,
     pub all_apps: Vec<(uuid::Uuid, String, String)>,
     pub error: String,
@@ -317,7 +313,7 @@ pub struct ProviderDetailView {
     pub csrf_token: String,
     pub provider: ProviderSummary,
     pub keys: Vec<KeySummary>,
-    pub signing_health: serde_json::Value,
+    pub signing_health: Option<serde_json::Value>,
     pub error: String,
 }
 

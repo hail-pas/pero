@@ -38,10 +38,6 @@ pub fn json_error(msg: &str) -> Response {
         .into_response()
 }
 
-pub fn json_ok_with_error(msg: &str) -> Response {
-    axum::Json(serde_json::json!({"error": msg})).into_response()
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiResponse<T> {
     pub code: u32,

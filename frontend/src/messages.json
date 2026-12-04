@@ -194,6 +194,8 @@
   "invalid_grant": "授权码无效或已过期，请重新发起授权。",
   "invalid_scope": "应用请求了不可用的权限范围。",
   "unauthorized_client": "此客户端未获准使用该授权流程。",
+  "invalid_token_ttl": "令牌有效期必须为正整数秒。",
   "unsupported_grant_type": "此授权流程不受支持。",
-  "invalid_limited_sessions": "最大登录设备数必须为有效正整数"
+  "invalid_limited_sessions": "最大登录设备数必须为有效正整数",
+  "cannot_review_own_request": "请由其他管理员审批你的申请。"
 }

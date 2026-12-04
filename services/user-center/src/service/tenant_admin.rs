@@ -1,8 +1,10 @@
 //! Platform-only organization governance; never administer business resources here.
-use super::ManagementError as Error;
 pub use super::tenant::{MemberFilter, list_members as members};
+use super::{ManagementError as Error, tenant::audit, tenant_application::lock_restricted_app};
+use crate::config::DASHBOARD_PAGE_SIZE;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, FromQueryResult,
+    Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -11,6 +13,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Default, Deserialize)]
 pub struct Filter {
     pub page: Option<u64>,
+    pub pending_page: Option<u64>,
     pub q: Option<String>,
     pub status: Option<String>,
 }
@@ -22,6 +25,7 @@ pub struct Summary {
     pub status: String,
     pub platform_suspended: bool,
     pub created_by: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
     pub max_members: i32,
     pub members: i64,
@@ -37,7 +41,7 @@ pub struct Listing {
 }
 const SELECT: &str = "SELECT t.id,t.name,t.slug::text,t.status,t.platform_suspended,t.created_by,t.created_at,t.max_members,(SELECT count(*)::bigint FROM tenant_members m WHERE m.tenant_id=t.id AND m.status='active') AS members,(SELECT u.username::text FROM tenant_members m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=t.id AND m.role='owner' AND m.status='active' AND u.deleted_at IS NULL ORDER BY m.joined_at LIMIT 1) AS owner_name FROM tenants t WHERE t.kind='organization'";
 pub async fn list<C: ConnectionTrait>(db: &C, input: &Filter) -> Result<Listing> {
-    let page = input.page.unwrap_or(1).clamp(1, 1_000_000);
+    let page = crate::config::page_number(input.page);
     let q = input
         .q
         .as_deref()
@@ -106,7 +110,7 @@ pub async fn set_limit(
         &txn,
         actor.session.user_id,
         "tenant.member_limit.updated",
-        tenant,
+        &tenant.to_string(),
     )
     .await?;
     txn.commit().await?;
@@ -133,24 +137,12 @@ pub async fn promote_owner(
         &txn,
         actor.session.user_id,
         "tenant.owner.recovered",
-        format!("{tenant}/{user}"),
+        &format!("{tenant}/{user}"),
     )
     .await?;
     txn.commit().await?;
     Ok(())
 }
-async fn audit<C: ConnectionTrait>(
-    db: &C,
-    actor: Uuid,
-    action: &str,
-    target: impl ToString,
-) -> Result<()> {
-    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status) SELECT id,username,$2,$3,'success',200 FROM users WHERE id=$1",
-        [actor.into(),action.into(),target.to_string().into()])).await?;
-    Ok(())
-}
-
 #[derive(FromQueryResult, Serialize)]
 pub struct AppAccess {
     pub id: Uuid,
@@ -160,11 +152,39 @@ pub struct AppAccess {
     pub organization_access: String,
     pub granted: bool,
     pub request_status: Option<String>,
+    pub request_id: Option<Uuid>,
 }
 pub async fn apps<C: ConnectionTrait>(db: &C, tenant: Uuid) -> Result<Vec<AppAccess>> {
-    Ok(AppAccess::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT a.id,a.name,a.code::text,a.status::text,a.organization_access,EXISTS(SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=$1 AND g.app_id=a.id) AS granted,(SELECT r.status FROM tenant_app_requests r WHERE r.tenant_id=$1 AND r.app_id=a.id) AS request_status FROM apps a WHERE NOT a.system AND a.tenant_mode IN ('organization','both') ORDER BY a.name,a.id",
-        [tenant.into()])).all(db).await?)
+    let rows = AppAccess::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT a.id, a.name, a.code::text, a.status::text, a.organization_access,
+                EXISTS (SELECT 1 FROM tenant_app_grants g
+                        WHERE g.tenant_id=$1 AND g.app_id=a.id) AS granted,
+                r.status AS request_status, r.request_id
+         FROM apps a LEFT JOIN tenant_app_requests r ON r.tenant_id=$1 AND r.app_id=a.id
+         WHERE NOT a.system AND a.tenant_mode IN ('organization','both')
+         ORDER BY a.name, a.id",
+        [tenant.into()],
+    ))
+    .all(db)
+    .await?;
+    Ok(rows)
+}
+
+async fn lock_organization_for_app(
+    txn: &DatabaseTransaction,
+    tenant: Uuid,
+    require_active: bool,
+) -> Result<()> {
+    txn.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT id FROM tenants WHERE id=$1 AND kind='organization' AND status<>'deleted'
+         AND (NOT $2 OR status='active') FOR UPDATE",
+        [tenant.into(), require_active.into()],
+    ))
+    .await?
+    .ok_or(Error::Invalid("not_found"))?;
+    Ok(())
 }
 
 /// The grant is organizational admission only. Changing it advances this tenant's
@@ -178,12 +198,8 @@ pub async fn set_app_grant(
 ) -> Result<()> {
     let txn = db.begin().await?;
     super::permissions::require_super(&txn, actor).await?;
-    txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT id FROM apps WHERE id=$1 AND NOT system AND tenant_mode IN ('organization','both') AND organization_access='restricted' FOR SHARE",
-        [app.into()])).await?.ok_or(Error::Invalid("invalid_app"))?;
-    txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT id FROM tenants WHERE id=$1 AND kind='organization' AND status<>'deleted' FOR UPDATE",
-        [tenant.into()])).await?.ok_or(Error::Invalid("not_found"))?;
+    lock_restricted_app(&txn, app, allow).await?;
+    lock_organization_for_app(&txn, tenant, allow).await?;
     set_app_grant_locked(&txn, tenant, app, allow).await?;
     if allow {
         txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
@@ -198,7 +214,7 @@ pub async fn set_app_grant(
         } else {
             "tenant.app.revoked"
         },
-        format!("{tenant}/{app}"),
+        &format!("{tenant}/{app}"),
     )
     .await?;
     txn.commit().await?;
@@ -207,7 +223,7 @@ pub async fn set_app_grant(
 
 /// Called only after the caller locks app (shared) then organization (exclusive).
 async fn set_app_grant_locked(
-    txn: &sea_orm::DatabaseTransaction,
+    txn: &DatabaseTransaction,
     tenant: Uuid,
     app: Uuid,
     allow: bool,
@@ -248,37 +264,35 @@ pub async fn review_app_request(
     actor: &super::permissions::Actor,
     tenant: Uuid,
     app: Uuid,
+    request_id: Uuid,
     approve: bool,
 ) -> Result<()> {
     let txn = db.begin().await?;
     super::permissions::require_super(&txn, actor).await?;
-    txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT id FROM apps WHERE id=$1 AND status='active' AND NOT system AND tenant_mode IN ('organization','both') AND organization_access='restricted' FOR SHARE",
-        [app.into()])).await?.ok_or(Error::Invalid("invalid_app"))?;
-    txn.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT id FROM tenants WHERE id=$1 AND kind='organization' AND status='active' FOR UPDATE",
-        [tenant.into()],
-    ))
-    .await?
-    .ok_or(Error::Invalid("not_found"))?;
-    let request = txn
-        .query_one_raw(Statement::from_sql_and_values(
+    lock_restricted_app(&txn, app, approve).await?;
+    lock_organization_for_app(&txn, tenant, approve).await?;
+    let status = if approve { "approved" } else { "rejected" };
+    let updated = txn
+        .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT status FROM tenant_app_requests WHERE tenant_id=$1 AND app_id=$2 FOR UPDATE",
-            [tenant.into(), app.into()],
+            "UPDATE tenant_app_requests
+             SET status=$4, reviewed_by=$5, reviewed_at=now(), updated_at=now()
+             WHERE tenant_id=$1 AND app_id=$2 AND request_id=$3 AND status='pending'",
+            [
+                tenant.into(),
+                app.into(),
+                request_id.into(),
+                status.into(),
+                actor.session.user_id.into(),
+            ],
         ))
-        .await?
-        .ok_or(Error::Invalid("not_found"))?;
-    if request.try_get::<String>("", "status")? != "pending" {
+        .await?;
+    if updated.rows_affected() == 0 {
         return Err(Error::Invalid("request_not_pending"));
     }
     if approve {
         set_app_grant_locked(&txn, tenant, app, true).await?;
     }
-    txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "UPDATE tenant_app_requests SET status=$3,reviewed_by=$4,reviewed_at=now(),updated_at=now() WHERE tenant_id=$1 AND app_id=$2",
-        [tenant.into(),app.into(),(if approve {"approved"} else {"rejected"}).into(),actor.session.user_id.into()])).await?;
     audit(
         &txn,
         actor.session.user_id,
@@ -287,7 +301,7 @@ pub async fn review_app_request(
         } else {
             "tenant.app.rejected"
         },
-        format!("{tenant}/{app}"),
+        &format!("{tenant}/{app}"),
     )
     .await?;
     txn.commit().await?;
@@ -298,11 +312,50 @@ pub async fn review_app_request(
 pub struct PendingAppRequest {
     pub tenant_id: Uuid,
     pub tenant_name: String,
+    pub tenant_status: String,
     pub app_id: Uuid,
     pub app_name: String,
+    pub app_status: String,
     pub requested_by: String,
 }
-pub async fn pending_app_requests<C: ConnectionTrait>(db: &C) -> Result<Vec<PendingAppRequest>> {
-    Ok(PendingAppRequest::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT r.tenant_id,t.name AS tenant_name,r.app_id,a.name AS app_name,u.username::text AS requested_by FROM tenant_app_requests r JOIN tenants t ON t.id=r.tenant_id JOIN apps a ON a.id=r.app_id JOIN users u ON u.id=r.requested_by WHERE r.status='pending' AND t.status='active' AND a.status='active' AND NOT a.system AND a.tenant_mode IN ('organization','both') AND a.organization_access='restricted' ORDER BY r.updated_at ASC LIMIT 50",[])).all(db).await?)
+
+const PENDING_APP_REQUESTS: &str = "r.status='pending'";
+
+pub async fn pending_app_request_count<C: ConnectionTrait>(db: &C) -> Result<i64> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS total FROM tenant_app_requests r WHERE {PENDING_APP_REQUESTS}"
+            ),
+        ))
+        .await?
+        .ok_or(Error::Invalid("not_found"))?;
+    Ok(row.try_get("", "total")?)
+}
+
+pub async fn pending_app_requests<C: ConnectionTrait>(
+    db: &C,
+    page: u64,
+) -> Result<Vec<PendingAppRequest>> {
+    Ok(
+        PendingAppRequest::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!(
+                "SELECT r.tenant_id, t.name AS tenant_name, t.status AS tenant_status,
+                    r.app_id, a.name AS app_name, a.status::text AS app_status,
+                    u.username::text AS requested_by
+             FROM tenant_app_requests r JOIN tenants t ON t.id=r.tenant_id
+             JOIN apps a ON a.id=r.app_id JOIN users u ON u.id=r.requested_by
+             WHERE {PENDING_APP_REQUESTS}
+             ORDER BY r.updated_at, r.tenant_id, r.app_id LIMIT $1 OFFSET $2"
+            ),
+            [
+                (DASHBOARD_PAGE_SIZE as i64).into(),
+                (((page - 1) * DASHBOARD_PAGE_SIZE) as i64).into(),
+            ],
+        ))
+        .all(db)
+        .await?,
+    )
 }

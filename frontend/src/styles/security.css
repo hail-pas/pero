@@ -1,0 +1,152 @@
+.security-hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  margin-bottom: var(--panel-gap);
+  padding: 24px 26px;
+  min-height: 214px;
+  border-radius: 13px;
+  color: white;
+  background:
+    radial-gradient(ellipse at 81% -35%, #4d3c8c, transparent 70%), #23213d;
+}
+.shield-copy {
+  position: relative;
+  max-width: 66%;
+}
+.shield-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #ffffff16;
+  font-size: 12px;
+  font-weight: 650;
+  color: #e3ddff;
+}
+.shield-tag svg {
+  font-size: 15px;
+}
+.shield-copy h2 {
+  font-size: 27px;
+  letter-spacing: -0.04em;
+  margin: 12px 0 4px;
+}
+.shield-copy p {
+  margin: 0 0 16px;
+  color: #e0dcf0;
+  font-size: 14px;
+}
+.shield-copy .MuiButton-root {
+  background: #ffffff15;
+  color: #fff;
+  border: 1px solid #ffffff3d;
+}
+.shield-copy .MuiButton-root:hover {
+  background: #ffffff26;
+}
+.shield-art {
+  position: absolute;
+  inset: 0 5% 0 auto;
+  width: min(36%, 340px);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+.shield-art > * {
+  grid-area: 1/1;
+}
+.shield-art i {
+  width: 100%;
+  aspect-ratio: 2;
+  border: 1px solid #c6b6ff55;
+  border-radius: 50%;
+  transform: rotate(-15deg);
+}
+.shield-art i::after {
+  content: "";
+  position: absolute;
+  left: 80%;
+  top: 10%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #cdc2ff;
+  box-shadow: 0 0 0 3px #b4a1ff26;
+  transform: translate(-50%, -50%);
+}
+.shield-art i:nth-child(2) {
+  width: 82%;
+  border-color: #c6b6ff70;
+}
+.shield-art i:nth-child(2)::after {
+  left: 10%;
+  top: 80%;
+}
+.shield-art i:nth-child(3) {
+  width: 65%;
+  border-color: #c6b6ff88;
+}
+.shield-art i:nth-child(3)::after {
+  left: 50%;
+  top: 100%;
+}
+.shield-art span {
+  display: grid;
+  place-items: center;
+  width: 26%;
+  aspect-ratio: 1;
+  background: linear-gradient(155deg, #68609f, #494275);
+  color: #e9e0ff;
+  border: 1px solid #d9cbff88;
+  border-radius: 24%;
+  box-shadow: 0 16px 45px #17102c69;
+}
+.shield-art svg {
+  width: 52%;
+  height: 52%;
+}
+.security-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-block: 13px;
+}
+.security-row + .security-row {
+  border-top: 1px solid var(--palette-divider);
+}
+.security-form {
+  scroll-margin-top: 85px;
+  outline: 0;
+}
+.panel-grid > .security-form {
+  grid-column: 1;
+}
+.panel-grid > .security-form > .workspace-panel {
+  margin-bottom: 0;
+}
+@media (max-width: 760px) {
+  .security-hero {
+    min-height: 194px;
+    padding: 19px 16px;
+  }
+  .shield-copy {
+    max-width: 80%;
+  }
+  .shield-copy h2 {
+    font-size: 23px;
+  }
+  .shield-art {
+    right: -100px;
+    width: 245px;
+    opacity: 0.6;
+  }
+}
+
+.shield-copy form {
+  width: fit-content;
+}
+.shield-copy form .MuiStack-root > :empty {
+  display: none;
+}

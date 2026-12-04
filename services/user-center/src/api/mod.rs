@@ -86,7 +86,8 @@ fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
     }
     let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
     let token = token.trim_start_matches(' ');
-    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
+    (scheme.eq_ignore_ascii_case("Bearer") && pero_http_client_core::is_bearer_token(token))
+        .then_some(token)
 }
 
 #[cfg(test)]

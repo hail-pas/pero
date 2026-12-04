@@ -54,35 +54,11 @@ pub(crate) async fn deliver_one(state: &AppState) -> Result<bool, DbErr> {
 }
 
 pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            // Keep the batch bounded while allowing unrelated deliveries to proceed.
-            let mut workers = tokio::task::JoinSet::new();
-            for _ in 0..4 {
-                let state = state.clone();
-                workers.spawn(async move {
-                    for _ in 0..5 {
-                        match deliver_one(&state).await {
-                            Ok(true) => {}
-                            Ok(false) => break,
-                            Err(error) => {
-                                tracing::error!(%error,"Account synchronization queue unavailable");
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-            while let Some(result) = workers.join_next().await {
-                if let Err(error) = result {
-                    tracing::error!(%error, "Account synchronization worker stopped unexpectedly");
-                }
-            }
-        }
-    })
+    tokio::spawn(super::delivery::poll_queue(
+        state,
+        "account_sync",
+        async |state| deliver_one(&state).await,
+    ))
 }
 
 // Both point lookups and paginated reconciliation use the same account projection.

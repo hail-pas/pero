@@ -4,18 +4,6 @@ use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
-#[sea_orm(
-    rs_type = "Enum",
-    db_type = "Enum",
-    enum_name = "code_challenge_method"
-)]
-pub enum CodeChallengeMethod {
-    #[sea_orm(string_value = "plain")]
-    Plain,
-    #[sea_orm(string_value = "S256")]
-    S256,
-}
-#[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "Enum", db_type = "Enum", enum_name = "common_status")]
 pub enum CommonStatus {
     #[sea_orm(string_value = "active")]

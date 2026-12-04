@@ -5,7 +5,10 @@ use sea_orm::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{ManagementError, password::PasswordIdentityService, session::SessionService};
+use super::{
+    ManagementError, contact::ContactChannel, password::PasswordIdentityService,
+    session::SessionService,
+};
 use crate::db::entity::{
     apps, identities, identity_providers, oauth_clients, refresh_tokens, sso_sessions,
     user_app_access, user_consents, users,
@@ -18,7 +21,7 @@ pub async fn revoke_sessions<C: ConnectionTrait>(
     user_id: Uuid,
     selection: Condition,
     reason: &str,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<u64, sea_orm::DbErr> {
     let filter = Condition::all()
         .add(sso_sessions::Column::UserId.eq(user_id))
         .add(selection);
@@ -28,7 +31,7 @@ pub async fn revoke_sessions<C: ConnectionTrait>(
         .filter(filter.clone())
         .into_query();
     let now = OffsetDateTime::now_utc();
-    sso_sessions::Entity::update_many()
+    let changed = sso_sessions::Entity::update_many()
         .col_expr(sso_sessions::Column::RevokedAt, Expr::value(Some(now)))
         .col_expr(sso_sessions::Column::RevokeReason, Expr::value(reason))
         .filter(filter)
@@ -41,7 +44,7 @@ pub async fn revoke_sessions<C: ConnectionTrait>(
             .filter(refresh_tokens::Column::SessionId.in_subquery(ids))
     })
     .await?;
-    Ok(())
+    Ok(changed.rows_affected)
 }
 
 /// Withdraw consent and existing grants without removing the user's app access eligibility.
@@ -202,12 +205,12 @@ pub async fn revoke_account_sessions(
     session: &crate::state::session::SsoSession,
     config: &crate::config::SsoConfig,
     selection: Condition,
-) -> Result<(), ManagementError> {
+) -> Result<u64, ManagementError> {
     let txn = db.begin().await?;
     lock_account_session(&txn, session, config).await?;
-    revoke_sessions(&txn, session.user_id, selection, "user_revoked").await?;
+    let changed = revoke_sessions(&txn, session.user_id, selection, "user_revoked").await?;
     txn.commit().await?;
-    Ok(())
+    Ok(changed)
 }
 
 /// Withdraw only the selected application device(s), keeping browser SSO intact.
@@ -317,10 +320,23 @@ pub async fn close_account(
     super::tenant::ensure_other_active_owner(&txn, session.user_id).await?;
     SessionService::revoke_all_login_state_for_user_in_db(&txn, user.id, "account_closed").await?;
     super::contact::invalidate_contact_credentials(&txn, user.id, None).await?;
-    super::security::execute(&txn,
-        "UPDATE enrollments SET status='revoked' WHERE (email=$1::citext OR phone=$2::citext) AND status IN ('pending_verification','pending_approval','ready')",
-        vec![user.email.clone().into(), user.phone.clone().into()],
-    ).await?;
+    let email = ContactChannel::Email.verified_value(&user);
+    let phone = ContactChannel::Phone.verified_value(&user);
+    super::security::execute(
+        &txn,
+        "UPDATE enrollments SET status='revoked'
+         WHERE (email=$1::citext OR phone=$2::citext)
+           AND status IN ('pending_verification','pending_approval','ready')",
+        vec![email.into(), phone.into()],
+    )
+    .await?;
+    super::security::execute(
+        &txn,
+        "DELETE FROM notification_outbox o USING enrollments e
+         WHERE o.enrollment_id=e.id AND (e.email=$1::citext OR e.phone=$2::citext)",
+        vec![email.into(), phone.into()],
+    )
+    .await?;
     super::security::execute(
         &txn,
         "DELETE FROM notification_outbox WHERE user_id=$1",
@@ -329,9 +345,9 @@ pub async fn close_account(
     .await?;
     super::security::execute(
         &txn,
-        "DELETE FROM notification_outbox o USING enrollments e
-         WHERE o.enrollment_id=e.id AND (e.email=$1::citext OR e.phone=$2::citext)",
-        vec![user.email.clone().into(), user.phone.clone().into()],
+        "UPDATE tenant_invitations SET status='revoked'
+         WHERE status='pending' AND (invited_by=$1 OR email=$2::citext)",
+        vec![user.id.into(), email.into()],
     )
     .await?;
     super::security::execute(&txn,"UPDATE user_app_access SET status='disabled',token_version=token_version+1,updated_at=now() WHERE user_id=$1",vec![user.id.into()]).await?;

@@ -84,8 +84,16 @@ pub enum LoginEventType {
 }
 RS
 
+cat >"${ENTITY_DIR}/oauth_clients.rs" <<'RS'
+pub struct Model {
+    pub secret_hash: Option<String>,
+    pub previous_secret_hash: Option<String>,
+}
+RS
+
 cat >"${ENTITY_DIR}/mod.rs" <<'RS'
 pub mod login_events;
+pub mod oauth_clients;
 pub mod sea_orm_active_enums;
 pub mod users;
 RS
@@ -99,6 +107,14 @@ assert_not_contains "${ENTITY_DIR}/login_events.rs" "select_as = \"text\""
 
 assert_contains "${ENTITY_DIR}/users.rs" "column_type = \"custom(\\\"citext\\\")\""
 assert_not_contains "${ENTITY_DIR}/users.rs" "ignore,"
+
+for field in secret_hash previous_secret_hash; do
+    awk -v field="pub ${field}:" '
+        index($0, field) && previous ~ /serde\(skip_serializing\)/ { found=1 }
+        { previous=$0 }
+        END { exit !found }
+    ' "${ENTITY_DIR}/oauth_clients.rs" || fail "expected ${field} to be hidden"
+done
 
 test -f "${DB_DIR}/enums.rs" || fail "expected enum file to move into db/enums.rs"
 assert_not_contains "${ENTITY_DIR}/mod.rs" "sea_orm_active_enums"

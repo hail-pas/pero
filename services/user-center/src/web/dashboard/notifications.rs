@@ -101,7 +101,7 @@ pub async fn list(
         csrf_token,
         jar,
     } = AdminPage::new(&state, jar, admin);
-    let page = query.page.unwrap_or(1).clamp(1, 1_000_000);
+    let page = crate::config::page_number(query.page);
     let size = crate::config::DASHBOARD_PAGE_SIZE;
     let result = async {
         let summary = Summary::find_by_statement(Statement::from_string(DbBackend::Postgres,

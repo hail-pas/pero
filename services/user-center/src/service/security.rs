@@ -18,27 +18,15 @@ pub async fn execute<C: ConnectionTrait>(
     .await?;
     Ok(())
 }
-#[derive(FromQueryResult)]
-pub(super) struct AdminRole {
-    pub role: String,
-    pub permission_revision: i64,
-}
-
-pub(super) async fn admin_role<C: ConnectionTrait>(
-    db: &C,
-    user: Uuid,
-) -> Result<Option<AdminRole>, DbErr> {
-    AdminRole::find_by_statement(Statement::from_sql_and_values(
+pub async fn role<C: ConnectionTrait>(db: &C, user: Uuid) -> Result<Option<String>, DbErr> {
+    db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT role, permission_revision FROM admin_roles WHERE user_id=$1",
+        "SELECT role FROM admin_roles WHERE user_id=$1",
         [user.into()],
     ))
-    .one(db)
-    .await
-}
-
-pub async fn role<C: ConnectionTrait>(db: &C, user: Uuid) -> Result<Option<String>, DbErr> {
-    Ok(admin_role(db, user).await?.map(|row| row.role))
+    .await?
+    .map(|row| row.try_get("", "role"))
+    .transpose()
 }
 
 pub async fn mfa_enabled<C: ConnectionTrait>(db: &C, user: Uuid) -> Result<bool, DbErr> {

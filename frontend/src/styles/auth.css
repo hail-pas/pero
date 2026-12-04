@@ -1,0 +1,141 @@
+.auth-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-height: 100dvh;
+  background: var(--palette-background-paper);
+}
+.auth-visual {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
+  min-height: 620px;
+  padding: clamp(28px, 3.4vw, 50px);
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+  overflow: hidden;
+  background: linear-gradient(155deg, #f2f7ff, #eef3ff 48%, #f8f5ff);
+  border-inline-end: 1px solid var(--palette-divider);
+}
+[data-color-scheme="dark"] .auth-visual {
+  background: linear-gradient(155deg, #202334, #25243d 48%, #252337);
+}
+.auth-visual::before,
+.auth-visual::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  border: 1px solid #7775c32a;
+  border-radius: 50%;
+}
+.auth-visual::before {
+  width: 520px;
+  height: 520px;
+  right: -180px;
+  top: -160px;
+}
+.auth-visual::after {
+  width: 320px;
+  height: 320px;
+  left: -100px;
+  bottom: -120px;
+}
+.auth-message {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 20px;
+  width: min(100%, 460px);
+  margin-inline: auto;
+}
+.auth-message h2 {
+  font-size: clamp(40px, 3.2vw, 44px);
+}
+.auth-message p {
+  max-width: 380px;
+}
+.auth-kicker {
+  width: fit-content;
+  font-size: 12px;
+  font-weight: 650;
+  border: 1px solid var(--palette-divider);
+  background: rgb(var(--palette-background-paperChannel) / 0.72);
+  border-radius: 8px;
+  padding: 3px 10px;
+}
+.auth-visual small {
+  font-size: 12px;
+  color: var(--palette-text-secondary);
+}
+.auth-area {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 16px clamp(20px, 3vw, 48px) 32px;
+}
+.auth-area > header {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  min-height: 44px;
+}
+.auth-mobile-brand {
+  display: none;
+}
+.auth-body {
+  width: min(100%, 382px);
+  margin: auto;
+  padding-block: 22px;
+}
+.auth-wide {
+  width: min(100%, 560px);
+}
+.auth-body > h1 {
+  font-size: 38px;
+  font-weight: 760;
+  letter-spacing: -0.04em;
+  margin-bottom: 14px;
+}
+.auth-body > .auth-description {
+  font-size: 15px;
+  margin: -7px 0 25px;
+}
+.auth-body footer {
+  margin-top: 18px;
+  text-align: center;
+}
+.auth-body footer:empty {
+  display: none;
+}
+@media (min-width: 900px) and (max-height: 760px) {
+  .auth-message > [aria-hidden="true"] {
+    max-width: 250px;
+  }
+}
+@media (max-width: 899px) {
+  .auth-layout {
+    display: block;
+  }
+  .auth-visual {
+    display: none;
+  }
+  .auth-area {
+    max-width: 600px;
+    margin: 0 auto;
+    padding: 16px 22px;
+  }
+  .auth-mobile-brand {
+    display: block;
+  }
+  .auth-area > header {
+    justify-content: space-between;
+  }
+  .auth-body {
+    margin-top: 22px;
+  }
+  .auth-body > h1 {
+    font-size: 34px;
+  }
+}

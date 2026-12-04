@@ -20,7 +20,7 @@ const { chromium } = require("@playwright/test");
         element.dataset.colorScheme,
         getComputedStyle(element).backgroundColor,
       ]),
-      ["dark", "rgb(20, 26, 33)"],
+      ["dark", "rgb(19, 20, 31)"],
     );
     await startup.close();
 
@@ -79,8 +79,14 @@ const { chromium } = require("@playwright/test");
       false,
     );
     await page.goto(`${base}/account/profile`);
-    await page.waitForURL(`${base}/account/login`);
+    await page.waitForURL(`${base}/account/login?redirect=%2Faccount%2Fprofile`);
     await page.getByRole("heading", { name: "欢迎回来" }).waitFor();
+    const expiredAction = await context.request.post(
+      `${base}/account/enrollments/00000000-0000-0000-0000-000000000001`,
+      { form: { action: "continue" }, maxRedirects: 0 },
+    );
+    assert.equal(expiredAction.status(), 303);
+    assert.equal(expiredAction.headers().location, "/account/login?redirect=%2Faccount%2Frequests");
     await login("logout_user");
     const current = await hints();
     await page.goto(logoutURL(current.expired));

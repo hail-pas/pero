@@ -29,8 +29,6 @@ CREATE TYPE key_algorithm AS ENUM ('RS256', 'RS384', 'RS512', 'ES256', 'ES384', 
 
 CREATE TYPE identity_kind AS ENUM ('password', 'oauth');
 
-CREATE TYPE code_challenge_method AS ENUM ('plain', 'S256');
-
 CREATE TYPE contact_change_type AS ENUM ('email', 'phone');
 
 CREATE TYPE contact_change_status AS ENUM ('pending', 'verified', 'cancelled', 'expired');
@@ -389,6 +387,12 @@ CREATE UNIQUE INDEX ux_tenant_invitation_pending ON tenant_invitations(tenant_id
 CREATE INDEX ix_tenant_invitation_expiry ON tenant_invitations(expires_at) WHERE status='pending';
 CREATE INDEX ix_tenant_invitations_tenant_created ON tenant_invitations(tenant_id,created_at DESC);
 CREATE INDEX ix_tenant_invitations_cleanup ON tenant_invitations(expires_at);
+CREATE INDEX ix_tenant_invitations_email_unaccepted ON tenant_invitations (email)
+    WHERE status <> 'accepted';
+CREATE INDEX ix_tenant_invitations_accepted_user ON tenant_invitations (accepted_user_id)
+    WHERE accepted_user_id IS NOT NULL;
+CREATE INDEX ix_tenant_invitations_pending_inviter ON tenant_invitations (invited_by, tenant_id)
+    WHERE status = 'pending';
 
 -- ============================================================
 -- 4. identity_providers
@@ -426,6 +430,8 @@ CREATE TABLE identity_providers (
 
 CREATE UNIQUE INDEX ux_identity_providers_code
 ON identity_providers (code);
+
+CREATE UNIQUE INDEX ux_identity_providers_local ON identity_providers (kind) WHERE kind = 'local';
 
 CREATE INDEX ix_identity_providers_kind
 ON identity_providers (kind);
@@ -776,7 +782,6 @@ CREATE TABLE authorization_requests (
     nonce text NULL,
 
     code_challenge text NULL,
-    code_challenge_method code_challenge_method NULL,
 
     prompt text NULL,
     max_age bigint NULL CHECK (max_age >= 0),
@@ -833,10 +838,7 @@ COMMENT ON COLUMN authorization_requests.nonce IS
 'OIDC nonce，用于 ID Token 防重放。';
 
 COMMENT ON COLUMN authorization_requests.code_challenge IS
-'PKCE code challenge。';
-
-COMMENT ON COLUMN authorization_requests.code_challenge_method IS
-'PKCE 方法：plain 或 S256。建议只允许 S256。';
+'PKCE S256 code challenge。';
 
 COMMENT ON COLUMN authorization_requests.prompt IS
 'OIDC prompt 参数，可用于强制登录、选择账号等。第一阶段可选。';
@@ -911,7 +913,6 @@ CREATE TABLE authorization_codes (
     nonce text NULL,
 
     code_challenge text NULL,
-    code_challenge_method code_challenge_method NULL,
 
     created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
@@ -981,10 +982,7 @@ COMMENT ON COLUMN authorization_codes.nonce IS
 'OIDC nonce。签发 ID Token 时写入。';
 
 COMMENT ON COLUMN authorization_codes.code_challenge IS
-'PKCE code challenge。';
-
-COMMENT ON COLUMN authorization_codes.code_challenge_method IS
-'PKCE 方法。建议只允许 S256。';
+'PKCE S256 code challenge。';
 
 COMMENT ON COLUMN authorization_codes.expires_at IS
 '授权码过期时间，建议 3-5 分钟。';
@@ -1761,11 +1759,13 @@ CREATE TABLE tenant_app_requests (
     reviewed_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
+    request_id uuid NOT NULL DEFAULT uuidv7(),
     PRIMARY KEY(tenant_id,app_id)
 );
 CREATE INDEX ix_tenant_app_requests_pending ON tenant_app_requests(updated_at)
     WHERE status='pending';
 CREATE INDEX ix_tenant_app_requests_app ON tenant_app_requests(app_id);
+CREATE INDEX ix_tenant_app_requests_requested_by ON tenant_app_requests (requested_by);
 
 CREATE TABLE tenant_app_history (
     app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
@@ -2011,6 +2011,36 @@ END $$;
 CREATE TRIGGER tenant_membership_sync AFTER INSERT OR UPDATE OF status,auth_version ON tenant_members
 FOR EACH ROW EXECUTE FUNCTION enqueue_tenant_membership_sync();
 
+-- Clients with tenant history also see its total active member count. When the
+-- changed member is outside their history, send one refresh hint using a member
+-- they already know. The normal membership trigger handles all other clients.
+CREATE FUNCTION enqueue_tenant_member_count_sync() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF (TG_OP = 'INSERT' AND NEW.status <> 'active') OR
+       (TG_OP = 'UPDATE' AND (OLD.status = 'active') = (NEW.status = 'active')) THEN
+        RETURN NEW;
+    END IF;
+
+    INSERT INTO account_sync_deliveries (client_id, user_id, tenant_id, kind, endpoint)
+    SELECT c.id, visible.user_id, NEW.tenant_id, 'tenant.membership.changed', c.account_sync_uri
+    FROM (
+        SELECT DISTINCT ON (h.app_id) h.app_id, h.user_id
+        FROM tenant_app_history h
+        WHERE h.tenant_id = NEW.tenant_id
+        ORDER BY h.app_id, h.user_id
+    ) visible
+    JOIN oauth_clients c ON c.app_id = visible.app_id
+    WHERE c.status = 'active' AND c.account_sync_uri IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM tenant_app_history h
+          WHERE h.app_id = visible.app_id AND h.tenant_id = NEW.tenant_id AND h.user_id = NEW.user_id
+      );
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER tenant_member_count_sync AFTER INSERT OR UPDATE OF status ON tenant_members
+    FOR EACH ROW EXECUTE FUNCTION enqueue_tenant_member_count_sync();
+
 CREATE FUNCTION enqueue_tenant_status_sync() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF (OLD.status,OLD.auth_version,OLD.name,OLD.max_members)
@@ -2049,16 +2079,4 @@ CREATE TRIGGER tenant_status_sync
     EXECUTE FUNCTION enqueue_tenant_status_sync();
 
 -- 数据初始化
-INSERT INTO apps (id, code, name, status, system, max_sessions, created_at, updated_at)
-VALUES (
-    gen_random_uuid(),
-    'user-center',
-    '用户中心',
-    'active',
-    true,
-    0,
-    now(),
-    now()
-) ON CONFLICT (code) DO UPDATE SET system = true;
-
 INSERT INTO registration_policies (mode) VALUES ('invite_only');

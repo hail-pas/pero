@@ -117,7 +117,14 @@ async fn github_link(needs_mfa: bool) {
     let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
     fixture.migrate(&db).await;
     let cache = pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap();
-    let state = AppState::new(config, db.clone(), cache, GithubHttp);
+    let state = AppState::new(
+        config,
+        db.clone(),
+        cache,
+        GithubHttp {
+            public_email: needs_mfa,
+        },
+    );
     let user = Uuid::now_v7();
     let local = Uuid::now_v7();
     let github = Uuid::now_v7();
@@ -276,7 +283,9 @@ async fn github_link(needs_mfa: bool) {
     fixture.cleanup().await;
 }
 
-struct GithubHttp;
+struct GithubHttp {
+    public_email: bool,
+}
 
 #[async_trait::async_trait]
 impl pero_http_client_core::HttpClient for GithubHttp {
@@ -286,9 +295,13 @@ impl pero_http_client_core::HttpClient for GithubHttp {
     ) -> pero_http_client_core::HttpClientResult<pero_http_client_core::HttpResponse> {
         let response = match request.uri().path() {
             "/login/oauth/access_token" => serde_json::json!({"access_token":"github-test-token"}),
+            "/user" if self.public_email => {
+                serde_json::json!({"id":123456,"email":"public@example.test"})
+            }
             "/user" => serde_json::json!({"id":123456,"login":"github-link"}),
             "/user/emails" => serde_json::json!([
-                {"email":"link@example.test","primary":true,"verified":true}
+                {"email":"unverified@example.test","primary":true,"verified":false},
+                {"email":"link@example.test","primary":false,"verified":true}
             ]),
             path => panic!("unexpected GitHub path {path}"),
         };
@@ -641,7 +654,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     let (status, denied) = b
         .call(&app, "/account/reauth/enrollment-oidc", Some(&[]))
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
     assert_eq!(denied["error"], "unauthorized");
     let (_, replayed) = b
         .call(
@@ -832,7 +845,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     let (status, denied) = b
         .call(&app, "/account/reauth/enrollment-oidc", Some(&[]))
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
     assert_eq!(denied["error"], "unauthorized");
     assert!(
         state
@@ -1232,6 +1245,18 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         csrf: String::new(),
     };
     browser.call(&app, "/account/login", None).await;
+    let (_, missing) = browser
+        .call(
+            &app,
+            "/account/login",
+            Some(&[
+                ("identifier_type", "username"),
+                ("identifier", "missing-activity-user"),
+                ("password", "wrong-password"),
+            ]),
+        )
+        .await;
+    assert_eq!(missing["data"]["error"], "invalid_credentials", "{missing}");
     let (_, login) = browser
         .call(
             &app,
@@ -1251,6 +1276,10 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         .call(&app, gate["redirect"].as_str().unwrap(), None)
         .await;
     assert_eq!(challenge["data"]["pending"], true);
+    let (_, update) = browser
+        .call(&app, "/account/profile", Some(&[("nickname", "pending")]))
+        .await;
+    assert_eq!(update["redirect"], "/sso/mfa?redirect=%2Faccount%2Fprofile");
     assert!(
         state
             .session_service()
@@ -1419,8 +1448,7 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         dashboard["redirect"],
         "/sso/mfa?redirect=%2Fdashboard%2Fevents"
     );
-    // A primary-only session can reach account settings, but must finish MFA
-    // before changing its application's preference through the reauth screen.
+    // A primary-only session can open the reauthentication challenge.
     let (_, reauth) = browser
         .call(
             &app,
@@ -1440,7 +1468,10 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
     .unwrap();
     let target = "/dashboard/events?event_type=login_success";
     let (_, profile) = browser.call(&app, "/account/profile", None).await;
-    assert_eq!(profile["view"], "ProfileView");
+    assert_eq!(
+        profile["redirect"],
+        "/sso/mfa?redirect=%2Faccount%2Fprofile"
+    );
     let (_, security) = browser.call(&app, "/account/security", None).await;
     assert!(security["data"]["mfa_verification"]["token"].is_string());
     assert_eq!(security["data"]["redirect"], "/account/security");
@@ -1561,6 +1592,8 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         )
         .await;
     assert_eq!(verified["redirect"], target);
+    let (_, profile) = browser.call(&app, "/account/profile", None).await;
+    assert_eq!(profile["view"], "ProfileView");
     let (_, dashboard) = browser.call(&app, target, None).await;
     assert_eq!(dashboard["view"], "ActivityListView");
     let (_, write) = browser.call(&app, "/dashboard/admins", Some(&[])).await;

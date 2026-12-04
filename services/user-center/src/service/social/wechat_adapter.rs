@@ -100,6 +100,9 @@ impl SocialProviderAdapter for WechatAdapter {
 
         check_error(&json)?;
 
+        if json.get("openid").and_then(Value::as_str) != Some(&openid) {
+            return Err("wechat userinfo subject mismatch".into());
+        }
         let nickname = str_field(&json, "nickname");
         let headimgurl = str_field(&json, "headimgurl");
 

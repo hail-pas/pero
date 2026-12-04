@@ -8,7 +8,7 @@ import type { ThemeCssVariables } from "./types";
 type ThemeConfig = {
   classesPrefix: string;
   cssVariables: ThemeCssVariables;
-  fontFamily: Record<"primary" | "secondary", string>;
+  fontFamily: string;
   palette: Record<
     "primary" | "secondary" | "info" | "success" | "warning" | "error",
     PaletteColorNoChannels
@@ -38,20 +38,17 @@ export const themeConfig: ThemeConfig = {
   /** **************************************
    * Typography
    *************************************** */
-  fontFamily: {
-    primary: "DM Sans Variable",
-    secondary: "Barlow",
-  },
+  fontFamily: "DM Sans Variable",
   /** **************************************
    * Palette
    *************************************** */
   palette: {
     primary: {
-      lighter: "#D0ECFE",
-      light: "#73BAFB",
-      main: "#1877F2",
-      dark: "#0C44AE",
-      darker: "#042174",
+      lighter: "#EEEBFF",
+      light: "#BEAFFB",
+      main: "#5345C4",
+      dark: "#4235A8",
+      darker: "#30227D",
       contrastText: "#FFFFFF",
     },
     secondary: {
@@ -84,7 +81,7 @@ export const themeConfig: ThemeConfig = {
       main: "#FFAB00",
       dark: "#B76E00",
       darker: "#7A4100",
-      contrastText: "#1C252E",
+      contrastText: "#191A2B",
     },
     error: {
       lighter: "#FFE9D5",
@@ -95,16 +92,16 @@ export const themeConfig: ThemeConfig = {
       contrastText: "#FFFFFF",
     },
     grey: {
-      "50": "#FCFDFD",
-      "100": "#F9FAFB",
-      "200": "#F4F6F8",
-      "300": "#DFE3E8",
-      "400": "#C4CDD5",
-      "500": "#919EAB",
-      "600": "#637381",
-      "700": "#454F5B",
-      "800": "#1C252E",
-      "900": "#141A21",
+      "50": "#FCFCFF",
+      "100": "#F6F7FB",
+      "200": "#F1F2F8",
+      "300": "#E1E2EC",
+      "400": "#BFC0D4",
+      "500": "#77798D",
+      "600": "#626477",
+      "700": "#414358",
+      "800": "#191A2B",
+      "900": "#13141F",
     },
     common: { black: "#000000", white: "#FFFFFF" },
   },

@@ -80,7 +80,16 @@ impl<'a> Target<'a> {
 }
 
 #[derive(Serialize)]
+struct CurrentDevice {
+    user_agent: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    last_seen_at: time::OffsetDateTime,
+}
+
+#[derive(Serialize)]
 struct SecurityView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_device: Option<CurrentDevice>,
     csrf_token: String,
     layout: super::dto::AccountLayout,
     enabled: bool,
@@ -136,7 +145,7 @@ pub(crate) async fn pending_target(
     pending_session_target(state, &session).await
 }
 
-pub(super) async fn pending_session_target(
+pub(in crate::web) async fn pending_session_target(
     state: &AppState,
     session: &sso_sessions::Model,
 ) -> Result<Option<&'static str>, Box<Response>> {
@@ -291,6 +300,11 @@ async fn page(
     util::view_response(
         "SecurityView",
         SecurityView {
+            current_device: (target.path == "/account/security" && !pending && !s.recovery_pending)
+                .then(|| CurrentDevice {
+                    user_agent: s.user_agent.clone(),
+                    last_seen_at: s.last_seen_at,
+                }),
             providers,
             readiness,
             layout,

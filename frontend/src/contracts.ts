@@ -4,6 +4,15 @@ export interface AdminAccess {
   global_permissions: string[];
   app_grants: Record<string, string[]>;
 }
+export interface ApprovalSummary {
+  registrations: number;
+  apps: Record<string, number>;
+  tenants: number;
+}
+export interface Approvals {
+  approvals: ApprovalSummary;
+  approval_apps: { id: string; name: string }[];
+}
 export interface PermissionDefinition {
   code: string;
   scope: string;
@@ -144,9 +153,27 @@ export interface ProgressList {
   total_pages: number;
   pending_count: number;
 }
+export type ApprovalQueueData = AccountPage & Approvals;
+export interface SignInDay {
+  day: string;
+  success: number;
+  failure: number;
+}
 export interface ViewDataMap {
-  DashboardEmptyView: AccountPage;
+  DashboardOverviewView: ApprovalQueueData & {
+    applications: { total: number; active: number } | null;
+    active_users: number | null;
+    activity: {
+      days: SignInDay[];
+      recent: Pick<
+        ViewDataMap["ActivityListView"]["rows"][number],
+        "id" | "username" | "provider_name" | "event_type" | "created_at"
+      >[];
+    } | null;
+  };
+  ApprovalQueueView: ApprovalQueueData;
   SecurityView: {
+    current_device?: { user_agent: string | null; last_seen_at: string };
     layout?: UserLayout;
     csrf_token: string;
     enabled: boolean;
@@ -216,7 +243,14 @@ export interface ViewDataMap {
     user_agent: string | null;
     current: boolean;
     authentication_pending: boolean;
-    app_sessions: { id: string; app_id: string; sso_session_id: string; app_name: string; max_sessions: number; created_at: string }[];
+    app_sessions: {
+      id: string;
+      app_id: string;
+      sso_session_id: string;
+      app_name: string;
+      max_sessions: number;
+      created_at: string;
+    }[];
     created_at: string;
     last_seen_at: string;
     expires_at: string;
@@ -316,7 +350,7 @@ export interface ViewDataMap {
     opens_immediately?: boolean;
     admission_error?: string | null;
     granted?: boolean;
-    application?: { status: string; reason: string } | null;
+    application?: { id: string; status: string; reason: string } | null;
     login_url?: string | null;
   };
   SelectAccountView: CsrfPage & {
@@ -379,10 +413,28 @@ export interface ViewDataMap {
       inherited: boolean;
       can_invite: boolean;
     };
+  AccountRequestsView: AccountPage & {
+    progress: ProgressList;
+    applications: {
+      app_id: string;
+      app_name: string;
+      app_code: string;
+      tenant_id: string | null;
+      tenant_name: string | null;
+      status: string;
+      reason: string | null;
+      updated_at: string;
+    }[];
+    invitations: {
+      id: string;
+      tenant_name: string;
+      status: string;
+      expires_at: string;
+    }[];
+  };
   AdmissionView: AccountPage & {
     mfa_enabled: boolean;
     username: string;
-    progress: ProgressList;
     rows: {
       id: string;
       name: string;
@@ -396,6 +448,7 @@ export interface ViewDataMap {
       self_service_open?: boolean;
       opens_immediately?: boolean;
       admission_error?: string | null;
+      request_id: string | null;
       request_status?: string | null;
       request_reason?: string | null;
       require_mfa: boolean;
@@ -455,7 +508,10 @@ export interface ViewDataMap {
   };
   ProviderListView: ListPage & { providers: ProviderSummary[] };
   AppFormView: FormPage & { app_id: string };
-  UserFormView: FormPage & { user_id: string; invitation_domains: string[] | null };
+  UserFormView: FormPage & {
+    user_id: string;
+    invitation_domains: string[] | null;
+  };
   ProviderFormView: FormPage & { provider_id: string };
   AppMembersView: RowsPage<{
     user_id: string;
@@ -495,26 +551,114 @@ export interface ViewDataMap {
     all_apps: [string, string, string][];
     error: string;
   };
-  TenantAdminView: AccountPage & {tenants: TenantAdminList;pending_requests?:{tenant_id:string;tenant_name:string;app_id:string;app_name:string;requested_by:string}[]};
-  TenantAdminDetailView: AccountPage & {tenant: TenantAdminRow;members: TenantAdminMembers;apps:TenantAdminApp[]};
-  TenantListView: AccountPage & { tenants: TenantSummary[]; creation_policy: TenantCreationPolicy };
-  TenantDetailView: AccountPage & {tenant: TenantSummary;members: TenantAdminMembers;member_count:number;invitations: TenantInvitation[];current_user_id:string;can_invite:boolean;apps:TenantAdminApp[]};
-  TenantChoiceView: CsrfPage & {token:string;choices:{id:string;kind:string;name:string;role:string}[]};
+  TenantAdminView: AccountPage & {
+    tenants: TenantAdminList;
+    pending_requests: {
+      tenant_id: string;
+      tenant_name: string;
+      tenant_status: string;
+      app_id: string;
+      app_name: string;
+      app_status: string;
+      requested_by: string;
+    }[];
+    pending_page: number;
+    pending_total_pages: number;
+  };
+  TenantAdminDetailView: AccountPage & {
+    tenant: TenantAdminRow;
+    members: TenantAdminMembers;
+    apps: TenantAdminApp[];
+  };
+  TenantListView: AccountPage & {
+    tenants: TenantSummary[];
+    creation_policy: TenantCreationPolicy;
+  };
+  TenantDetailView: AccountPage & {
+    tenant: TenantSummary;
+    members: TenantAdminMembers;
+    member_count: number;
+    invitations: TenantInvitation[];
+    current_user_id: string;
+    can_invite: boolean;
+    apps: TenantAdminApp[];
+  };
+  TenantChoiceView: CsrfPage & {
+    token: string;
+    choices: { id: string; kind: string; name: string; role: string }[];
+  };
   ProviderDetailView: AccountPage & {
     provider: ProviderSummary;
     keys: KeySummary[];
-    signing_health: { healthy: boolean; expiring: boolean };
+    signing_health: { healthy: boolean; expiring: boolean } | null;
     error: string;
   };
 }
-export type TenantCreationPolicy = { enabled: boolean; max_tenants: number; tenant_count: number };
-export type TenantSummary = {id:string;kind:string;name:string;slug:string|null;role:string;status:string;platform_suspended:boolean;max_members:number};
-export type TenantAdminRow = {id:string;name:string;slug:string|null;status:string;platform_suspended:boolean;members:number;max_members:number;created_by:string|null;owner_name:string|null;created_at:string};
-export type TenantAdminList = {rows:TenantAdminRow[];page:number;total_pages:number;q:string;status:string};
-export type TenantAdminMembers = {rows:TenantMember[];total:number;page:number;total_pages:number;q:string};
-export type TenantAdminApp = {id:string;name:string;code:string;status:string;organization_access:string;granted:boolean;request_status:string|null};
-export type TenantMember = {user_id:string;username:string;name:string;role:string;status:string};
-export type TenantInvitation = {id:string;email:string;role:string;status:string;expires_at:string};
+export type TenantCreationPolicy = {
+  enabled: boolean;
+  max_tenants: number;
+  tenant_count: number;
+};
+export type TenantSummary = {
+  id: string;
+  kind: string;
+  name: string;
+  slug: string | null;
+  role: string;
+  status: string;
+  platform_suspended: boolean;
+  max_members: number;
+};
+export type TenantAdminRow = {
+  id: string;
+  name: string;
+  slug: string | null;
+  status: string;
+  platform_suspended: boolean;
+  members: number;
+  max_members: number;
+  created_by: string | null;
+  owner_name: string | null;
+  created_at: string;
+};
+export type TenantAdminList = {
+  rows: TenantAdminRow[];
+  page: number;
+  total_pages: number;
+  q: string;
+  status: string;
+};
+export type TenantAdminMembers = {
+  rows: TenantMember[];
+  total: number;
+  page: number;
+  total_pages: number;
+  q: string;
+};
+export type TenantAdminApp = {
+  id: string;
+  name: string;
+  code: string;
+  status: string;
+  organization_access: string;
+  granted: boolean;
+  request_status: string | null;
+  request_id: string | null;
+};
+export type TenantMember = {
+  user_id: string;
+  username: string;
+  name: string;
+  role: string;
+  status: string;
+};
+export type TenantInvitation = {
+  id: string;
+  email: string;
+  role: string;
+  status: string;
+  expires_at: string;
+};
 export type ViewName = keyof ViewDataMap;
 export type ViewEnvelope<V extends ViewName = ViewName> = {
   [K in V]: { view: K; data: ViewDataMap[K] };
@@ -540,7 +684,11 @@ export type ActionResponse = {
   redirect?: string;
   error?: string;
   code?: number;
-  data?: { secret?: string; nonce?: string; purpose?: string };
+  data?: Partial<Approvals> & {
+    secret?: string;
+    nonce?: string;
+    purpose?: string;
+  };
   view?: never;
 };
 export type Envelope = ViewEnvelope | ActionResponse;

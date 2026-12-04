@@ -50,6 +50,7 @@ pub enum LoginFlow<'a> {
 pub enum SocialLoginError {
     ProviderNotFound,
     ProviderMisconfigured,
+    IdentityUnavailable,
     InvalidState,
     TokenExchangeFailed(String),
     UserinfoFailed(String),

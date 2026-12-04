@@ -37,7 +37,7 @@ pub enum TokenEndpointError {
 }
 
 impl TokenEndpointError {
-    pub(super) fn error(code: OAuth2ErrorCode) -> Self {
+    pub(crate) fn error(code: OAuth2ErrorCode) -> Self {
         Self::OAuth { code, desc: None }
     }
 

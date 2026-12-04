@@ -5,10 +5,7 @@ use crate::db::{
     entity::{identities, users},
     enums::{IdentityKind, UserStatus},
 };
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set,
-    TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, Set, TransactionTrait};
 
 async fn lock_user(
     db: &sea_orm::DatabaseTransaction,
@@ -113,12 +110,18 @@ pub async fn set_status(
         super::tenant::ensure_other_active_owner(&txn, id).await?;
         super::admin::protect_last_super_admin(&txn, id).await?;
         super::enrollment::invalidate_sponsor(&txn, id).await?;
+        super::security::execute(
+            &txn,
+            "UPDATE tenant_invitations SET status='revoked' WHERE invited_by=$1 AND status='pending'",
+            vec![id.into()],
+        )
+        .await?;
     }
     active.status = Set(status.clone());
     active.updated_at = Set(time::OffsetDateTime::now_utc());
     active.update(&txn).await?;
     if status != UserStatus::Active {
-        PasswordIdentityService::invalidate_reset_tokens(&txn, id).await?;
+        super::contact::invalidate_contact_credentials(&txn, id, None).await?;
         super::application_request::close(&txn, Some(id), None).await?;
         super::session::SessionService::revoke_all_login_state_for_user_in_db(
             &txn,
@@ -151,11 +154,7 @@ pub async fn reset_password(
     access.require_global(P::UsersPasswordReset)?;
 
     let user = lock_user(&txn, id).await?;
-    let identity = identities::Entity::find()
-        .filter(identities::Column::UserId.eq(user.id))
-        .filter(identities::Column::Kind.eq(IdentityKind::Password))
-        .filter(identities::Column::UnboundAt.is_null())
-        .one(&txn)
+    let identity = PasswordIdentityService::find(&txn, id)
         .await?
         .ok_or(ManagementError::Invalid("no_password_identity"))?;
     PasswordIdentityService::update_hashed(&txn, identity, hash, time::OffsetDateTime::now_utc())

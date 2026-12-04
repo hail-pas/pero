@@ -6,7 +6,6 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::entity::authorization_requests;
-use crate::db::enums::CodeChallengeMethod;
 
 pub struct CreateParams {
     pub diagnostic_session_id: Option<Uuid>,
@@ -18,7 +17,6 @@ pub struct CreateParams {
     pub client_state: Option<String>,
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<CodeChallengeMethod>,
     pub prompt: Option<String>,
     pub max_age: Option<i64>,
     pub login_hint: Option<String>,
@@ -41,7 +39,6 @@ pub async fn create(
         client_state: Set(params.client_state),
         nonce: Set(params.nonce),
         code_challenge: Set(params.code_challenge),
-        code_challenge_method: Set(params.code_challenge_method),
         prompt: Set(params.prompt),
         max_age: Set(params.max_age),
         login_hint: Set(params.login_hint),

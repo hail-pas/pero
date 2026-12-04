@@ -1,7 +1,7 @@
 // PERO_RUN_MODE=local ./bootstrap --config-dir config --keys-dir config/keys
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set,
     Statement, TransactionTrait,
@@ -9,11 +9,10 @@ use sea_orm::{
 use serde::Deserialize;
 
 use user_center::config;
-use user_center::db::entity::{
-    apps, identity_provider_keys, identity_providers, user_app_access, users,
-};
-use user_center::db::enums::{CommonStatus, IdentityProviderKind, UserStatus};
+use user_center::db::entity::{identity_provider_keys, identity_providers, users};
+use user_center::db::enums::{IdentityProviderKind, UserStatus};
 use user_center::db::init::init_db;
+use user_center::service::contact::ContactChannel;
 use user_center::service::password::PasswordIdentityService;
 
 #[derive(Debug, Parser)]
@@ -42,26 +41,33 @@ struct Cli {
     #[arg(
         long,
         value_name = "TASK",
-        action = clap::ArgAction::Append,
+        value_enum,
+        default_values = ["provider", "admin"],
         help = "Task(s) to run: provider, admin. Default: provider, admin"
     )]
-    only: Vec<String>,
+    only: Vec<Task>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, ValueEnum)]
+enum Task {
+    Provider,
+    Admin,
+}
+
+#[derive(Deserialize)]
 struct BootstrapConfig {
     provider: Option<ProviderConfig>,
     admin: Option<AdminConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ProviderConfig {
     code: String,
     name: String,
     kid: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AdminConfig {
     username: String,
     password: String,
@@ -76,6 +82,12 @@ fn validate_provider(p: &ProviderConfig) -> Result<(), String> {
     if p.name.trim().is_empty() {
         return Err("provider.name 不能为空".into());
     }
+    if p.kid
+        .as_deref()
+        .is_some_and(|kid| matches!(kid.trim(), "" | "." | ".."))
+    {
+        return Err("provider.kid 格式不正确".into());
+    }
     Ok(())
 }
 
@@ -85,14 +97,16 @@ async fn run_provider(
     cfg: &ProviderConfig,
     oidc_issuer: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    validate_provider(cfg)?;
-
+    let txn = db.begin().await?;
     let existing = identity_providers::Entity::find()
-        .filter(identity_providers::Column::Code.eq(&cfg.code))
-        .one(db)
+        .filter(identity_providers::Column::Code.eq(cfg.code.trim()))
+        .one(&txn)
         .await?;
 
     let provider_id = if let Some(p) = existing {
+        if p.kind != IdentityProviderKind::Local || p.issuer.as_deref() != Some(oidc_issuer) {
+            return Err("已有 Provider 与本地签发者配置不一致".into());
+        }
         tracing::info!(code = %cfg.code, "Provider 已存在，跳过创建: {}", p.id);
         p.id
     } else {
@@ -117,18 +131,19 @@ async fn run_provider(
             created_at: Set(now),
             updated_at: Set(now),
         };
-        provider.insert(db).await?;
+        provider.insert(&txn).await?;
         tracing::info!(code = %cfg.code, "✓ Provider 创建成功: {}", id);
         id
     };
 
-    insert_signing_key(db, keys_dir, provider_id, cfg.kid.as_deref()).await?;
+    insert_signing_key(&txn, keys_dir, provider_id, cfg.kid.as_deref()).await?;
 
+    txn.commit().await?;
     Ok(())
 }
 
 async fn insert_signing_key(
-    db: &sea_orm::DatabaseConnection,
+    db: &sea_orm::DatabaseTransaction,
     keys_dir: &Path,
     provider_id: uuid::Uuid,
     kid_override: Option<&str>,
@@ -159,9 +174,11 @@ async fn insert_signing_key(
     let public_pem = std::fs::read_to_string(&public_pem_path)?;
     let private_pem = std::fs::read_to_string(&private_pem_path)?;
 
+    pero_utils::oauth::jwk::validate_signing_key(&public_pem, Some(&private_pem))?;
+
     let kid = kid_override
-        .map(|k| k.to_owned())
-        .unwrap_or_else(|| format!("key-{}", &uuid::Uuid::now_v7().to_string()[..8]));
+        .map(|k| k.trim().to_owned())
+        .unwrap_or_else(|| format!("key-{}", uuid::Uuid::now_v7()));
     let kid_clone = kid.clone();
     let key_id = uuid::Uuid::now_v7();
     let now = time::OffsetDateTime::now_utc();
@@ -200,26 +217,20 @@ async fn insert_signing_key(
 
 fn validate_admin(a: &AdminConfig, password_policy: &config::PasswordConfig) -> Result<(), String> {
     let username = a.username.trim();
-    if username.len() < 3 || username.len() > 64 {
-        return Err("admin.username 需要 3-64 个字符".into());
-    }
+    user_center::db::helper::user::validate_username(username)
+        .map_err(|error| format!("admin.username: {error}"))?;
     password_policy
         .validate_password(&a.password)
         .map_err(|error| format!("admin.password: {error}"))?;
-    if let Some(email) = &a.email
-        && (!email.contains('@') || email.trim().is_empty())
-    {
-        return Err("admin.email 格式不正确".into());
-    }
-    if let Some(phone) = &a.phone {
-        let phone = phone.trim();
-        let digits = phone.strip_prefix('+').unwrap_or(phone);
-        if phone.is_empty()
-            || digits.is_empty()
-            || !digits.chars().all(|c| c.is_ascii_digit())
-            || digits.len() < 7
+    for (channel, value) in [
+        (ContactChannel::Email, &a.email),
+        (ContactChannel::Phone, &a.phone),
+    ] {
+        if value
+            .as_ref()
+            .is_some_and(|value| !channel.is_valid_format(value.trim()))
         {
-            return Err("admin.phone 格式不正确".into());
+            return Err(format!("admin.{} 格式不正确", channel.key()));
         }
     }
     Ok(())
@@ -256,31 +267,14 @@ fn admin_user_model(
     }
 }
 
-async fn find_system_app(
-    db: &sea_orm::DatabaseConnection,
-) -> Result<apps::Model, Box<dyn std::error::Error>> {
-    apps::Entity::find()
-        .filter(apps::Column::Code.eq(config::SYSTEM_APP_CODE))
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            format!(
-                "系统应用 '{}' 不存在，请先执行数据库迁移",
-                config::SYSTEM_APP_CODE
-            )
-            .into()
-        })
-}
-
 async fn run_admin(
     db: &sea_orm::DatabaseConnection,
     cfg: &AdminConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let system_app = find_system_app(db).await?;
     let txn = db.begin().await?;
 
     let existing = users::Entity::find()
-        .filter(users::Column::Username.eq(&cfg.username))
+        .filter(users::Column::Username.eq(cfg.username.trim()))
         .one(&txn)
         .await?;
 
@@ -309,17 +303,6 @@ async fn run_admin(
     )
     .await?;
     tracing::info!("✓ 密码身份创建成功");
-
-    user_app_access::ActiveModel {
-        user_id: Set(user_id),
-        app_id: Set(system_app.id),
-        status: Set(CommonStatus::Active),
-        created_at: Set(now),
-        updated_at: Set(now),
-        ..Default::default()
-    }
-    .insert(&txn)
-    .await?;
 
     user_center::service::security::execute(
         &txn,
@@ -350,50 +333,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let bootstrap_content = std::fs::read_to_string(&bootstrap_path)?;
-    let bootstrap_cfg: BootstrapConfig = toml::from_str(&bootstrap_content)?;
-
-    let tasks: Vec<String> = if cli.only.is_empty() {
-        vec!["provider".to_owned(), "admin".to_owned()]
-    } else {
-        cli.only
-    };
-
-    let valid_tasks = ["provider", "admin"];
-    for task in &tasks {
-        if !valid_tasks.contains(&task.as_str()) {
-            return Err(format!("未知任务 '{}'，可选值: {:?}", task, valid_tasks).into());
-        }
-    }
+    let bootstrap_cfg: BootstrapConfig =
+        toml::from_str(&bootstrap_content).map_err(|e: toml::de::Error| {
+            // Parser diagnostics may quote a line containing a credential.
+            let offset = e.span().map_or(0, |span| span.start);
+            let line = bootstrap_content.as_bytes()[..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            format!("Invalid bootstrap.toml at line {line}")
+        })?;
 
     tracing::info!("连接数据库...");
     let app_config = pero_config::ConfigLoader::new()
         .config_dir(&cli.config_dir)
         .load::<config::AppConfig>()?;
-    if tasks.iter().any(|task| task == "admin")
-        && let Some(cfg) = &bootstrap_cfg.admin
-    {
+    let provider = if cli.only.contains(&Task::Provider) {
+        let cfg = bootstrap_cfg
+            .provider
+            .as_ref()
+            .ok_or("bootstrap.toml 缺少 [provider]")?;
+        validate_provider(cfg)?;
+        Some(cfg)
+    } else {
+        None
+    };
+    let admin = if cli.only.contains(&Task::Admin) {
+        let cfg = bootstrap_cfg
+            .admin
+            .as_ref()
+            .ok_or("bootstrap.toml 缺少 [admin]")?;
         validate_admin(cfg, &app_config.password)?;
-    }
+        Some(cfg)
+    } else {
+        None
+    };
     let (db, _guard) = init_db(&app_config).await?;
-    let oidc_issuer = app_config.oidc.issuer.clone();
-    tracing::info!("数据库连接成功");
-
-    if tasks.contains(&"provider".to_owned()) {
-        tracing::info!("━━━ 创建 Provider ━━━");
-        if let Some(cfg) = &bootstrap_cfg.provider {
-            run_provider(&db, &cli.keys_dir, cfg, &oidc_issuer).await?;
-        } else {
-            tracing::warn!("bootstrap.toml 未配置 [provider]，跳过");
-        }
+    if let Some(cfg) = provider {
+        run_provider(&db, &cli.keys_dir, cfg, &app_config.oidc.issuer).await?;
     }
-
-    if tasks.contains(&"admin".to_owned()) {
-        tracing::info!("━━━ 创建超级管理员 ━━━");
-        if let Some(cfg) = &bootstrap_cfg.admin {
-            run_admin(&db, cfg).await?;
-        } else {
-            tracing::warn!("bootstrap.toml 未配置 [admin]，跳过");
-        }
+    if let Some(cfg) = admin {
+        run_admin(&db, cfg).await?;
     }
 
     tracing::info!("━━━ 完成 ━━━");

@@ -242,6 +242,18 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         .status(),
         200
     );
+    assert_eq!(
+        user_center::web::dashboard::keys::create(
+            State(state.clone()),
+            key_jar.clone(),
+            database::management_context(&db).await,
+            Path(row.id),
+            Form(key_form())
+        )
+        .await
+        .status(),
+        404
+    );
     let mut invalid = key_form();
     invalid.kid = "unsupported-encryption".into();
     invalid.key_use = "enc".into();
@@ -257,6 +269,15 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         .status(),
         400
     );
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE identity_provider_keys SET active=false, activate_at=now()-interval '1 minute',
+         expires_at=now()+interval '1 day' WHERE provider_id=$1 AND kid='local-signing'",
+        [local_id.into()],
+    ))
+    .await
+    .unwrap();
+    user_center::service::keys::maintain(&db).await.unwrap();
     assert_eq!(
         user_center::db::helper::signing_key::require_active_signing_key(&db)
             .await
@@ -300,20 +321,42 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         state.cookie_factory().social_state_cookie_name(),
         prepared.state_hash,
     ));
-    let response = user_center::web::sso::social::callback(
-        State(callback_state.clone()),
-        jar,
-        pero_api_axum::extractor::ClientIp(None),
-        Path("wechat".into()),
-        axum::http::HeaderMap::new(),
-        axum::extract::Query(user_center::web::sso::social::CallbackParams {
-            code: Some("one-use-code".into()),
-            state: Some(callback_state_token(&prepared.authorize_url)),
-            error: None,
-        }),
-    )
-    .await;
+    let callback = |state, jar| {
+        user_center::web::sso::social::callback(
+            State(state),
+            jar,
+            pero_api_axum::extractor::ClientIp(None),
+            Path("wechat".into()),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query(user_center::web::sso::social::CallbackParams {
+                code: Some("one-use-code".into()),
+                state: Some(callback_state_token(&prepared.authorize_url)),
+                error: None,
+            }),
+        )
+    };
+    let offline_cache =
+        serde_json::from_value(serde_json::json!({"url":"redis://127.0.0.1:1"})).unwrap();
+    let offline = AppState::new(
+        (*state.config).clone(),
+        db.clone(),
+        pero_cache_redis::RedisCacheStore::from_config(&offline_cache).unwrap(),
+        ProviderHttp,
+    );
+    let response = callback(offline, jar.clone()).await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let response = callback(callback_state.clone(), jar.clone()).await;
     assert_eq!(response.headers()["location"], "/dashboard");
+    let repeated = callback(callback_state.clone(), jar).await;
+    assert!(
+        repeated.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("invalid_state")
+    );
     // Proactive linking must retain the exact session that initiated the flow.
     for same_session in [true, false] {
         let (raw, session_id) = sessions
@@ -437,10 +480,11 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     );
     service.delete_social_link_cache(&pending).await;
 
-    user_center::service::provider::toggle_enabled(
+    user_center::service::provider::set_enabled(
         &db,
         &database::management_actor(&db).await,
         row.id,
+        false,
     )
     .await
     .unwrap();

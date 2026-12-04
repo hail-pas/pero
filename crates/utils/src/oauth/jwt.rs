@@ -233,22 +233,6 @@ pub fn verify_access_token(
     decode_rsa_claims(token, &decoding_key, &validation, TokenPurpose::Access)
 }
 
-pub fn verify_access_token_with_rsa_components(
-    token: &str,
-    issuer: &str,
-    audience: &str,
-    n: &str,
-    e: &str,
-) -> Result<AccessTokenClaims, jsonwebtoken::errors::Error> {
-    let key = DecodingKey::from_rsa_components(n, e)?;
-    decode_rsa_claims(
-        token,
-        &key,
-        &rsa_validation(issuer, audience),
-        TokenPurpose::Access,
-    )
-}
-
 pub fn verify_id_token(
     token: &str,
     issuer: &str,
@@ -274,19 +258,6 @@ pub fn verify_logout_hint(
     let mut validation = rsa_validation(issuer, audience);
     validation.validate_exp = false;
     decode_rsa_claims(token, &key, &validation, TokenPurpose::Identity)
-}
-
-pub fn verify_id_token_with_rsa_components(
-    token: &str,
-    issuer: &str,
-    audience: &str,
-    n: &str,
-    e: &str,
-) -> Result<IdTokenClaims, jsonwebtoken::errors::Error> {
-    let decoding_key = DecodingKey::from_rsa_components(n, e)?;
-    let validation = rsa_validation(issuer, audience);
-
-    decode_rsa_claims(token, &decoding_key, &validation, TokenPurpose::Identity)
 }
 
 enum TokenPurpose {

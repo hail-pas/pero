@@ -1,12 +1,9 @@
-use axum::extract::{Query, State};
-use axum::response::{IntoResponse, Response};
-use axum_extra::extract::cookie::CookieJar;
-use pero_cache_redis::rate_limit_key::rl_reset_submit;
-use pero_cache_redis::{RateLimitError, enforce_rate_limit};
-
 use crate::service::account::{AccountService, PasswordResetError};
 use crate::state::app::AppState;
 use crate::web::sso::dto::{ResetPasswordForm, ResetPasswordView};
+use axum::extract::{Query, State};
+use axum::response::Response;
+use axum_extra::extract::cookie::CookieJar;
 
 /// GET/POST /sso/reset-password 查询参数
 #[derive(Debug, serde::Deserialize)]
@@ -83,29 +80,7 @@ pub async fn post_reset(
         return render_reset(jar, &state, token, "invalid_csrf".to_owned(), String::new());
     }
 
-    let account_svc = AccountService::new(&state);
-    let user_id = match account_svc.verify_password_reset_token(&token) {
-        Ok(id) => id,
-        Err(e) => {
-            return render_reset_error(jar, &state, token, e);
-        }
-    };
-
-    let Ok(key) = rl_reset_submit.key(&user_id.to_string()) else {
-        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match enforce_rate_limit(&state.cache, &key, 5).await {
-        Ok(()) => {}
-        Err(RateLimitError::Denied { .. }) => {
-            return render_reset(jar, &state, token, "rate_limited".to_owned(), String::new());
-        }
-        Err(RateLimitError::Redis(e)) => {
-            tracing::error!(error = %e, "rate_limit_check redis error");
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
-
-    match account_svc
+    match AccountService::new(&state)
         .reset_password(&token, &form.new_password, &form.confirm_password)
         .await
     {

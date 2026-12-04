@@ -22,12 +22,24 @@ pub trait ParseConfigurable: Validatable + DeserializeOwned {
 }
 
 fn config_error(err: config_rs::ConfigError) -> ValidationError {
+    // Parser messages can quote the original line or rejected value, including secrets.
+    use config_rs::ConfigError;
+    let detail = match err {
+        ConfigError::FileParse {
+            uri: Some(path), ..
+        } => format!("Invalid configuration file: {path}"),
+        ConfigError::Type { key: Some(key), .. } | ConfigError::At { key: Some(key), .. } => {
+            format!("Invalid configuration field: {key}")
+        }
+        ConfigError::NotFound(key) => format!("Missing configuration field: {key}"),
+        _ => "Check the configuration syntax and field types".to_owned(),
+    };
     ValidationError::new(
         ValidationErrorKind::MalformedInput,
         "Failed to load config",
         ValidationReport::new(ValidationSource::new(ValidationLocation::Config)),
     )
-    .with_detail(err.to_string())
+    .with_detail(detail)
 }
 
 #[derive(Debug, Clone)]

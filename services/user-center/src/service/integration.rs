@@ -108,7 +108,6 @@ pub async fn start(
             client_state: Some(ticket.clone()),
             nonce: Some(value.nonce.clone()),
             code_challenge: Some(pair.code_challenge),
-            code_challenge_method: Some(crate::db::enums::CodeChallengeMethod::S256),
             prompt: Some("consent".into()),
             max_age: None,
             login_hint: None,

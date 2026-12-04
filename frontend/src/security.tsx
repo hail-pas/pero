@@ -1,16 +1,9 @@
 import {
   Alert,
-  Box,
   Button,
   Chip,
   MenuItem,
-  Pagination,
   Stack,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableRow,
   TextField,
   Typography,
 } from "@mui/material";
@@ -23,7 +16,16 @@ import { ProviderIcon } from "./components/provider-icon";
 import { FieldsForm } from "./forms";
 import type { ViewDataMap, ViewEnvelope } from "./contracts";
 import { date, dateTimeInput, errorText } from "./api";
-import { Empty, Heading, MetaGrid, Panel, type Actions } from "./shared";
+import {
+  Heading,
+  Panel,
+  PaginationFooter,
+  Status,
+  type Actions,
+} from "./shared";
+import { DataList, ListIdentity } from "./components/data-list";
+import { Label } from "./components/label";
+import { SessionList } from "./session-list";
 import { labelValue, t, useLocale } from "./i18n";
 
 export type SecurityView =
@@ -68,6 +70,13 @@ export function Security({
     IdentityListView: t("关联账号"),
     AuditListView: t("操作审计"),
   };
+  const pagination = "total_pages" in data && (
+    <PaginationFooter
+      count={data.rows.length}
+      totalPages={data.total_pages}
+      page={data.page}
+    />
+  );
   return (
     <>
       <Heading
@@ -107,7 +116,7 @@ export function Security({
       {(view === "ActivityListView" || view === "AuditListView") && (
         <Panel title={t("检索条件")}>
           <FieldsForm
-            compact
+            filters
             submitSize="small"
             key={params.toString()}
             fields={[
@@ -117,8 +126,6 @@ export function Security({
                   view === "AuditListView" ? t("操作者用户名") : t("用户名"),
               },
               { name: "ip", label: t("IP 地址") },
-              { name: "from", label: t("开始时间"), type: "datetime-local" },
-              { name: "to", label: t("结束时间"), type: "datetime-local" },
               ...(view === "AuditListView"
                 ? [
                     { name: "action", label: t("操作路由") },
@@ -126,6 +133,8 @@ export function Security({
                     { name: "request_id", label: t("请求编号") },
                   ]
                 : [{ name: "provider_id", label: t("身份源 ID") }]),
+              { name: "from", label: t("开始时间"), type: "datetime-local" },
+              { name: "to", label: t("结束时间"), type: "datetime-local" },
             ]}
             initial={Object.fromEntries(
               [
@@ -170,128 +179,64 @@ export function Security({
               "撤销会话会同时撤销关联刷新令牌。接入应用的退出生效时间取决于其在线校验方式。",
             )}
           </Alert>
-          {data.rows.map((session) => (
-            <Panel
-              key={session.id}
-              title={t("登录会话")}
-              action={
-                <Stack
-                  direction="row"
-                  spacing={1}
-                  sx={{ alignItems: "center" }}
+          <Panel title={t("登录会话")}>
+            <SessionList
+              label={t("登录会话")}
+              currentLabel={t("当前设备")}
+              rows={data.rows}
+              actions={(session) => (
+                <Button
+                  size="small"
+                  color="warning"
+                  onClick={() =>
+                    ask(
+                      "退出此设备",
+                      "/account/sessions/revoke",
+                      { scope: "one", session_id: session.id },
+                      "此会话及其关联刷新令牌将失效。",
+                    )
+                  }
                 >
-                  {session.current && (
-                    <Chip size="small" color="primary" label={t("当前设备")} />
-                  )}
-                  {session.authentication_pending && (
-                    <Chip
-                      size="small"
-                      color="warning"
-                      label={t("待完成身份验证")}
-                    />
-                  )}
+                  {t("退出此设备")}
+                </Button>
+              )}
+              appActions={(app, session) => (
+                <>
                   <Button
+                    size="small"
                     color="warning"
                     onClick={() =>
                       ask(
-                        "退出此设备",
+                        "退出此应用设备",
                         "/account/sessions/revoke",
-                        { scope: "one", session_id: session.id },
-                        "此会话及其关联刷新令牌将失效。",
+                        { scope: "app", session_id: app.id },
+                        "只结束此应用设备会话，保留其他应用和全局登录。",
                       )
                     }
                   >
-                    {t("退出此设备")}
+                    {t("退出此应用设备")}
                   </Button>
-                </Stack>
-              }
-            >
-              <Typography
-                variant="subtitle2"
-                sx={{ overflowWrap: "anywhere", mb: 2 }}
-              >
-                {session.user_agent || t("未知设备")}
-              </Typography>
-              <MetaGrid
-                columns={2}
-                items={[
-                  [t("IP 地址"), session.ip || "—"],
-                  [t("到期时间"), date(session.expires_at)],
-                  [t("登录时间"), date(session.created_at)],
-                  [t("最近活动"), date(session.last_seen_at)],
-                ]}
-              />
-              {!!session.app_sessions?.length && (
-                <Stack spacing={1.5} sx={{ mt: 2.5 }}>
-                  {session.app_sessions.map((app) => (
-                    <Box
-                      key={app.id}
-                      sx={{
-                        border: 1,
-                        borderColor: "divider",
-                        borderRadius: 1.5,
-                        p: 1.5,
-                        minWidth: 0,
-                      }}
+                  {session.current && (
+                    <Button
+                      size="small"
+                      color="inherit"
+                      onClick={() =>
+                        ask(
+                          "退出此应用的其他设备",
+                          "/account/sessions/revoke",
+                          { scope: "app_others", app_id: app.app_id },
+                          "保留当前设备，只结束此应用的其他设备会话。",
+                        )
+                      }
                     >
-                      <Stack
-                        direction={{ xs: "column", sm: "row" }}
-                        spacing={1.5}
-                        sx={{
-                          justifyContent: "space-between",
-                          alignItems: { xs: "stretch", sm: "center" },
-                        }}
-                      >
-                        <Typography
-                          variant="body2"
-                          sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}
-                        >
-                          {app.app_name} · {labelValue("最大登录设备数", app.max_sessions === 0 ? t("不限制") : app.max_sessions)}
-                          {" · "}
-                          {date(app.created_at)}
-                        </Typography>
-                        <Stack
-                          direction="row"
-                          sx={{ flexWrap: "wrap", gap: 1, flexShrink: 0 }}
-                        >
-                          <Button
-                            size="small"
-                            color="warning"
-                            onClick={() =>
-                              ask(
-                                "退出此应用设备",
-                                "/account/sessions/revoke",
-                                { scope: "app", session_id: app.id },
-                                "只结束此应用设备会话，保留其他应用和全局登录。",
-                              )
-                            }
-                          >
-                            {t("退出此应用设备")}
-                          </Button>
-                          {session.current && (
-                            <Button
-                              size="small"
-                              color="inherit"
-                              onClick={() =>
-                                ask(
-                                  "退出此应用的其他设备",
-                                  "/account/sessions/revoke",
-                                  { scope: "app_others", app_id: app.app_id },
-                                  "保留当前设备，只结束此应用的其他设备会话。",
-                                )
-                              }
-                            >
-                              {t("退出此应用的其他设备")}
-                            </Button>
-                          )}
-                        </Stack>
-                      </Stack>
-                    </Box>
-                  ))}
-                </Stack>
+                      {t("退出此应用的其他设备")}
+                    </Button>
+                  )}
+                </>
               )}
-            </Panel>
-          ))}
+            />
+            {pagination}
+          </Panel>
         </>
       )}
       {view === "ActivityListView" && (
@@ -309,57 +254,54 @@ export function Security({
               <MenuItem value="">{t("全部")}</MenuItem>
               {["login_success", "login_failure", "logout"].map((value) => (
                 <MenuItem key={value} value={value}>
-                      {eventName(value)}
+                  {eventName(value)}
                 </MenuItem>
               ))}
             </TextField>
           }
         >
-          <Box sx={{ overflowX: "auto" }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  {[
-                    t("时间"),
-                    ...(location.pathname.startsWith("/dashboard")
-                      ? [t("用户")]
-                      : []),
-                    t("事件"),
-                    t("登录方式"),
-                    t("IP 地址"),
-                    t("设备"),
-                  ].map((label) => (
-                    <TableCell key={label}>{label}</TableCell>
-                  ))}
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {data.rows.map((event) => (
-                  <TableRow key={event.id}>
-                    <TableCell sx={{ whiteSpace: "nowrap" }}>
-                      {date(event.created_at)}
-                    </TableCell>
-                    {location.pathname.startsWith("/dashboard") && (
-                      <TableCell>
-                        {event.username || event.user_id || "—"}
-                      </TableCell>
-                    )}
-                    <TableCell>
-                      {eventName(event.event_type)}
-                    </TableCell>
-                    <TableCell>
-                      {event.provider_name ||
-                        (event.event_type === "logout" ? "—" : t("本地账户"))}
-                    </TableCell>
-                    <TableCell>{event.ip || "—"}</TableCell>
-                    <TableCell sx={{ overflowWrap: "anywhere", minWidth: 160 }}>
-                      {event.user_agent || "—"}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </Box>
+          <DataList
+            label={t("认证事件")}
+            rows={data.rows}
+            rowKey={(event) => event.id}
+            columns={[
+              { label: t("时间"), render: (event) => date(event.created_at) },
+              ...(location.pathname.startsWith("/dashboard")
+                ? [
+                    {
+                      label: t("用户"),
+                      render: (event: (typeof data.rows)[number]) =>
+                        event.username || event.user_id || "—",
+                    },
+                  ]
+                : []),
+              {
+                label: t("事件"),
+                render: (event) => (
+                  <Label
+                    color={
+                      event.event_type === "login_success"
+                        ? "success"
+                        : event.event_type === "login_failure"
+                          ? "error"
+                          : "default"
+                    }
+                  >
+                    {eventName(event.event_type)}
+                  </Label>
+                ),
+              },
+              {
+                label: t("登录方式"),
+                render: (event) =>
+                  event.provider_name ||
+                  (event.event_type === "logout" ? "—" : t("本地账户")),
+              },
+              { label: t("IP 地址"), render: (event) => event.ip || "—" },
+              { label: t("设备"), render: (event) => event.user_agent || "—" },
+            ]}
+          />
+          {pagination}
         </Panel>
       )}
       {view === "AuthorizationListView" && (
@@ -369,12 +311,40 @@ export function Security({
               "撤销会移除该应用所有客户端的数据授权并使现有令牌失效，保留应用访问资格。下次访问需重新授权。",
             )}
           </Alert>
-          {data.rows.map((grant) => (
-            <Panel
-              key={grant.client_id}
-              title={grant.app_name}
-              action={
+          <Panel title={t("已授权应用")}>
+            <DataList
+              label={t("已授权应用")}
+              rows={data.rows}
+              rowKey={(grant) => grant.client_id}
+              columns={[
+                {
+                  label: t("应用"),
+                  render: (grant) => (
+                    <ListIdentity
+                      name={grant.app_name}
+                      avatar={{ variant: "rounded" }}
+                    />
+                  ),
+                },
+                { label: t("客户端"), render: (grant) => grant.client_name },
+                {
+                  label: t("权限范围"),
+                  render: (grant) => (
+                    <Stack direction="row" sx={{ flexWrap: "wrap", gap: 0.5 }}>
+                      {grant.scopes.map((scope) => (
+                        <Chip key={scope} label={scope} size="small" />
+                      ))}
+                    </Stack>
+                  ),
+                },
+                {
+                  label: t("授权时间"),
+                  render: (grant) => date(grant.granted_at),
+                },
+              ]}
+              actions={(grant) => (
                 <Button
+                  size="small"
                   color="warning"
                   onClick={() =>
                     ask(
@@ -387,21 +357,10 @@ export function Security({
                 >
                   {t("撤销应用授权")}
                 </Button>
-              }
-            >
-              <Typography variant="body2" sx={{ mb: 1 }}>
-                {labelValue("客户端", grant.client_name)}
-              </Typography>
-              <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1, mb: 1 }}>
-                {grant.scopes.map((scope) => (
-                  <Chip key={scope} label={scope} size="small" />
-                ))}
-              </Stack>
-              <Typography variant="body2" color="text.secondary">
-                {labelValue("授权时间", date(grant.granted_at))}
-              </Typography>
-            </Panel>
-          ))}
+              )}
+            />
+            {pagination}
+          </Panel>
         </>
       )}
       {view === "IdentityListView" && (
@@ -426,21 +385,41 @@ export function Security({
               {data.has_password ? t("已设置登录密码") : t("尚未设置本地密码")}
             </Typography>
           </Panel>
-          {data.rows.map((identity) => (
-            <Panel
-              key={identity.id}
-              title={
-                <Stack
-                  component="span"
-                  direction="row"
-                  sx={{ alignItems: "center", gap: 1 }}
-                >
-                  <ProviderIcon icon={identity.provider_icon} />
-                  {identity.provider_name}
-                </Stack>
-              }
-              action={
+          <Panel title={t("关联账号")}>
+            <DataList
+              label={t("关联账号")}
+              rows={data.rows}
+              rowKey={(identity) => identity.id}
+              columns={[
+                {
+                  label: t("身份提供方"),
+                  render: (identity) => (
+                    <Stack
+                      direction="row"
+                      sx={{ alignItems: "center", gap: 1 }}
+                    >
+                      <ProviderIcon icon={identity.provider_icon} />
+                      <ListIdentity name={identity.provider_name} />
+                    </Stack>
+                  ),
+                },
+                {
+                  label: t("状态"),
+                  render: (identity) => (
+                    <Status
+                      value={identity.enabled}
+                      label={identity.enabled ? undefined : t("身份源已停用")}
+                    />
+                  ),
+                },
+                {
+                  label: t("最近登录"),
+                  render: (identity) => date(identity.last_login_at),
+                },
+              ]}
+              actions={(identity) => (
                 <Button
+                  size="small"
                   color="warning"
                   onClick={() =>
                     ask(
@@ -453,16 +432,9 @@ export function Security({
                 >
                   {t("解绑账号")}
                 </Button>
-              }
-            >
-              {!identity.enabled && (
-                <Chip size="small" label={t("身份源已停用")} sx={{ mb: 1 }} />
               )}
-              <Typography variant="body2">
-                {labelValue("最近登录", date(identity.last_login_at))}
-              </Typography>
-            </Panel>
-          ))}
+            />
+          </Panel>
           <Panel title={t("绑定其他账号")}>
             <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
               {data.providers.map((provider) => (
@@ -519,71 +491,54 @@ export function Security({
               </TextField>
             }
           >
-            <Box sx={{ overflowX: "auto" }}>
-              <Table>
-                <TableHead>
-                  <TableRow>
-                    {[
-                      t("时间"),
-                      t("操作者"),
-                      t("操作目标"),
-                      t("处理结果"),
-                      t("IP 地址"),
-                      t("请求编号"),
-                    ].map((label) => (
-                      <TableCell key={label}>{label}</TableCell>
-                    ))}
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {data.rows.map((event) => (
-                    <TableRow key={event.id}>
-                      <TableCell sx={{ whiteSpace: "nowrap" }}>
-                        {date(event.created_at)}
-                      </TableCell>
-                      <TableCell>{event.actor_username}</TableCell>
-                      <TableCell
-                        sx={{
-                          whiteSpace: "normal",
-                          overflowWrap: "anywhere",
-                          minWidth: 240,
-                          maxWidth: 360,
-                        }}
+            <DataList
+              label={t("管理操作")}
+              rows={data.rows}
+              rowKey={(event) => event.id}
+              columns={[
+                { label: t("时间"), render: (event) => date(event.created_at) },
+                { label: t("操作者"), render: (event) => event.actor_username },
+                {
+                  label: t("操作目标"),
+                  render: (event) => (
+                    <ListIdentity
+                      name={event.target}
+                      to={`/dashboard/audit/${event.id}`}
+                    />
+                  ),
+                },
+                {
+                  label: t("处理结果"),
+                  render: (event) => (
+                    <Stack
+                      direction="row"
+                      sx={{ alignItems: "center", flexWrap: "wrap", gap: 0.5 }}
+                    >
+                      <Label
+                        color={
+                          event.outcome === "success"
+                            ? "success"
+                            : event.outcome === "failure"
+                              ? "error"
+                              : "warning"
+                        }
                       >
-                        <Button
-                          component={RouterLink}
-                          to={`/dashboard/audit/${event.id}`}
-                        >
-                          {event.target}
-                        </Button>
-                      </TableCell>
-                      <TableCell>
-                        {eventName(event.outcome)}{" "}
-                        {event.http_status ?? ""}
-                      </TableCell>
-                      <TableCell>{event.ip || "—"}</TableCell>
-                      <TableCell>{event.request_id || "—"}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </Box>
+                        {eventName(event.outcome)}
+                      </Label>
+                      {event.http_status}
+                    </Stack>
+                  ),
+                },
+                { label: t("IP 地址"), render: (event) => event.ip || "—" },
+                {
+                  label: t("请求编号"),
+                  render: (event) => event.request_id || "—",
+                },
+              ]}
+            />
+            {pagination}
           </Panel>
         </>
-      )}
-      {!data.rows.length && <Empty text={t("暂无记录。")} />}
-      {"total_pages" in data && data.total_pages > 1 && (
-        <Stack sx={{ alignItems: "flex-end", mt: 3 }}>
-          <Pagination
-            count={data.total_pages}
-            page={data.page}
-            onChange={(_, value) => {
-              const next = new URLSearchParams(params);
-              next.set("page", String(value));
-              setParams(next);
-            }}
-          />
-        </Stack>
       )}
     </>
   );
@@ -601,16 +556,21 @@ export function AuditDetail({
       <Heading title={t("审计详情")} back="/dashboard/audit" />
       <Panel title={t("操作记录")}>
         <Stack spacing={1}>
-          {([
-            [t("时间"), date(e.created_at)],
-            [t("操作者"), `${e.actor_username} (${e.actor_id})`],
-            [t("操作路由"), e.action],
-            [t("操作目标"), e.target],
-            [t("处理结果"), `${eventName(e.outcome)} · ${e.http_status ?? "—"}`],
-            [t("IP 地址"), e.ip],
-            [t("设备"), e.user_agent],
-            [t("请求编号"), e.request_id],
-          ] as const).map(([label, value]) => (
+          {(
+            [
+              [t("时间"), date(e.created_at)],
+              [t("操作者"), `${e.actor_username} (${e.actor_id})`],
+              [t("操作路由"), e.action],
+              [t("操作目标"), e.target],
+              [
+                t("处理结果"),
+                `${eventName(e.outcome)} · ${e.http_status ?? "—"}`,
+              ],
+              [t("IP 地址"), e.ip],
+              [t("设备"), e.user_agent],
+              [t("请求编号"), e.request_id],
+            ] as const
+          ).map(([label, value]) => (
             <Typography key={label} sx={{ overflowWrap: "anywhere" }}>
               {labelValue(label, value || "—")}
             </Typography>
@@ -621,46 +581,23 @@ export function AuditDetail({
         <Typography variant="body2" sx={{ mb: 2 }}>
           {t("仅展示允许记录的配置字段，不包含密码、密钥和联系方式。")}
         </Typography>
-        {!Object.keys(e.details).length ? (
-          <Typography>{t("暂无字段变更记录")}</Typography>
-        ) : (
-          <Box sx={{ overflowX: "auto" }}>
-            <Table>
-              <TableHead>
-                <TableRow>
-                  {[t("字段"), t("变更前"), t("变更后")].map((v) => (
-                    <TableCell key={v}>{v}</TableCell>
-                  ))}
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {Object.entries(e.details).map(([key, v]) => (
-                  <TableRow key={key}>
-                    <TableCell>{key}</TableCell>
-                    <TableCell
-                      sx={{
-                        whiteSpace: "normal",
-                        overflowWrap: "anywhere",
-                        maxWidth: 360,
-                      }}
-                    >
-                      {JSON.stringify(v.before)}
-                    </TableCell>
-                    <TableCell
-                      sx={{
-                        whiteSpace: "normal",
-                        overflowWrap: "anywhere",
-                        maxWidth: 360,
-                      }}
-                    >
-                      {JSON.stringify(v.after)}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </Box>
-        )}
+        <DataList
+          label={t("配置变更")}
+          rows={Object.entries(e.details)}
+          rowKey={([key]) => key}
+          emptyText="暂无字段变更记录"
+          columns={[
+            { label: t("字段"), render: ([key]) => key },
+            {
+              label: t("变更前"),
+              render: ([, change]) => JSON.stringify(change.before),
+            },
+            {
+              label: t("变更后"),
+              render: ([, change]) => JSON.stringify(change.after),
+            },
+          ]}
+        />
       </Panel>
     </>
   );

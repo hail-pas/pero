@@ -8,7 +8,7 @@ use axum::{
     extract::State,
     response::{IntoResponse, Response},
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -17,7 +17,6 @@ pub struct Input {
     #[serde(default)]
     client_id: String,
     client_secret: Option<String>,
-    token_type_hint: Option<String>,
 }
 fn json(value: serde_json::Value) -> Response {
     (
@@ -30,14 +29,14 @@ fn json(value: serde_json::Value) -> Response {
         .into_response()
 }
 async fn refresh(
-    state: &AppState,
+    db: &DatabaseTransaction,
     token: &str,
     client: &oauth_clients::Model,
 ) -> Result<Option<refresh_tokens::Model>, sea_orm::DbErr> {
     refresh_tokens::Entity::find()
         .filter(refresh_tokens::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(token)))
         .filter(refresh_tokens::Column::ClientId.eq(client.id))
-        .one(&state.db)
+        .one(db)
         .await
 }
 pub async fn introspect(
@@ -46,7 +45,7 @@ pub async fn introspect(
     headers: axum::http::HeaderMap,
     Form(mut input): Form<Input>,
 ) -> Response {
-    let client = match super::client_auth::authenticate(
+    let (txn, client) = match super::client_auth::authenticate(
         &state,
         &headers,
         &mut input.client_id,
@@ -62,13 +61,14 @@ pub async fn introspect(
     if client.r#type != crate::db::enums::OauthClientType::Confidential {
         return axum::http::StatusCode::UNAUTHORIZED.into_response();
     }
-    match inspect(&state, &input.token, &client).await {
+    match inspect(&txn, &state.config, &input.token, &client).await {
         Ok(v) => json(v),
         Err(e) => crate::web::util::dependency_error(e),
     }
 }
 async fn inspect(
-    state: &AppState,
+    db: &DatabaseTransaction,
+    config: &crate::config::AppConfig,
     token: &str,
     client: &oauth_clients::Model,
 ) -> Result<serde_json::Value, sea_orm::DbErr> {
@@ -79,14 +79,14 @@ async fn inspect(
         mfa_verified_at,
         tenant,
         ..
-    }) = token_status::active_access(state, token).await?
+    }) = token_status::active_access_in(db, config, token).await?
         && (owner.id == client.id
             || owner.app_id == client.app_id
                 && owner.r#type == crate::db::enums::OauthClientType::Public)
     {
         // A confidential backend may validate its own app's native/public access tokens.
         // Public callers, other apps and sibling confidential clients remain isolated.
-        let is_superadmin = crate::service::security::role(&state.db, user.id)
+        let is_superadmin = crate::service::security::role(db, user.id)
             .await?
             .as_deref()
             == Some("super_admin");
@@ -101,7 +101,7 @@ async fn inspect(
             "exp":claims.exp,"iat":claims.iat,"iss":claims.iss,"aud":claims.aud,"sid":claims.sid,"token_type":"Bearer",
             "is_superadmin":is_superadmin,"mfa_verified":mfa_verified,
             "mfa_verified_at": mfa_verified_at.map(time::OffsetDateTime::unix_timestamp),
-            "mfa_valid_for_seconds": mfa_verified.then_some(state.config.sso.mfa_max_age_seconds),
+            "mfa_valid_for_seconds": mfa_verified.then_some(config.sso.mfa_max_age_seconds),
             "tenant_id":claims.tenant_id,"tenant_kind":claims.tenant_kind
         });
         if let Some(context) = tenant {
@@ -115,14 +115,14 @@ async fn inspect(
             .extend(profile.as_object().unwrap().clone());
         return Ok(response);
     }
-    let Some(rt) = refresh(state, token, client).await? else {
+    let Some(rt) = refresh(db, token, client).await? else {
         return Ok(serde_json::json!({"active":false}));
     };
     let now = time::OffsetDateTime::now_utc();
     if rt.revoked_at.is_some()
         || rt.expires_at <= now
         || !crate::service::scope::allowed(&rt.scopes, &client.scopes)
-        || crate::service::access::active_app_access(&state.db, rt.user_id, client.app_id)
+        || crate::service::access::active_app_access(db, rt.user_id, client.app_id)
             .await?
             .is_none()
     {
@@ -131,8 +131,7 @@ async fn inspect(
     let mut tenant_context = None;
     if let Some(id) = rt.tenant_id {
         let Some(ctx) =
-            crate::service::tenant_context::active(&state.db, rt.user_id, client.app_id, id)
-                .await?
+            crate::service::tenant_context::active(db, rt.user_id, client.app_id, id).await?
         else {
             return Ok(serde_json::json!({"active":false}));
         };
@@ -143,9 +142,7 @@ async fn inspect(
         }
         tenant_context = Some(ctx);
     } else {
-        let app = apps::Entity::find_by_id(client.app_id)
-            .one(&state.db)
-            .await?;
+        let app = apps::Entity::find_by_id(client.app_id).one(db).await?;
         if !app.is_some_and(|a| a.system) {
             return Ok(serde_json::json!({"active":false}));
         }
@@ -154,7 +151,7 @@ async fn inspect(
         return Ok(serde_json::json!({"active":false}));
     };
     if crate::service::app_session::sso_for_client(
-        &state.db,
+        db,
         sid,
         rt.user_id,
         client.id,
@@ -168,15 +165,15 @@ async fn inspect(
     }
     let session = crate::db::helper::session::app_query(
         now,
-        state.config.sso.session_idle_ttl_seconds,
+        config.sso.session_idle_ttl_seconds,
         client.app_id,
     )
     .filter(sso_sessions::Column::Id.eq(rt.session_id))
     .filter(sso_sessions::Column::UserId.eq(rt.user_id))
-    .one(&state.db)
+    .one(db)
     .await?;
     let user = crate::db::entity::users::Entity::find_by_id(rt.user_id)
-        .one(&state.db)
+        .one(db)
         .await?;
     if session.is_none()
         || !user.is_some_and(|u| {
@@ -198,7 +195,7 @@ pub async fn revoke(
     headers: axum::http::HeaderMap,
     Form(mut input): Form<Input>,
 ) -> Response {
-    let client = match super::client_auth::authenticate(
+    let (txn, client) = match super::client_auth::authenticate(
         &state,
         &headers,
         &mut input.client_id,
@@ -210,9 +207,8 @@ pub async fn revoke(
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    let _ = &input.token_type_hint; // A hint never prevents trying both supported token types.
     let result = async {
-        let target = if let Some(rt) = refresh(&state, &input.token, &client).await? {
+        let target = if let Some(rt) = refresh(&txn, &input.token, &client).await? {
             if rt.expires_at <= time::OffsetDateTime::now_utc()
                 || rt.revoked_at.is_some() && rt.revoke_reason.as_deref() != Some("rotation")
                 || crate::db::helper::session::app_query(
@@ -222,36 +218,38 @@ pub async fn revoke(
                 )
                 .filter(sso_sessions::Column::Id.eq(rt.session_id))
                 .filter(sso_sessions::Column::UserId.eq(rt.user_id))
-                .one(&state.db)
+                .one(&txn)
                 .await?
                 .is_none()
-                || !crate::service::tenant_context::grant_context_is_current(
-                    &state.db,
-                    rt.user_id,
-                    rt.app_id,
-                    rt.tenant_id,
-                    rt.tenant_version,
-                    rt.tenant_member_version,
-                )
-                .await?
             {
                 None
             } else {
-                rt.client_session_id.map(|sid| (rt.user_id, sid))
+                rt.client_session_id.map(|sid| {
+                    (
+                        rt.user_id,
+                        sid,
+                        rt.tenant_id,
+                        rt.tenant_version,
+                        rt.tenant_member_version,
+                    )
+                })
             }
         } else {
-            token_status::active_access(&state, &input.token)
+            token_status::active_access_in(&txn, &state.config, &input.token)
                 .await?
                 .filter(|access| access.client.id == client.id)
-                .map(|access| (access.user.id, access.client_session_id))
+                .map(|access| {
+                    (
+                        access.user.id,
+                        access.client_session_id,
+                        access.tenant.as_ref().map(|ctx| ctx.tenant_id),
+                        access.claims.tenant_version,
+                        access.claims.tenant_member_version,
+                    )
+                })
         };
-        if let Some((user, sid)) = target {
-            let txn = state.db.begin().await?;
-            // Match issuance's client -> app -> access -> user lock order.
-            oauth_clients::Entity::find_by_id(client.id)
-                .lock_shared()
-                .one(&txn)
-                .await?;
+        if let Some((user, sid, tenant, tenant_version, member_version)) = target {
+            // Client policy is already locked by authenticate. Follow issuance's app/access order.
             apps::Entity::find_by_id(client.app_id)
                 .lock_shared()
                 .one(&txn)
@@ -260,6 +258,19 @@ pub async fn revoke(
                 .lock_exclusive()
                 .one(&txn)
                 .await?;
+            if !crate::service::tenant_context::lock_context(&txn, user, tenant).await?
+                || !crate::service::tenant_context::grant_context_is_current(
+                    &txn,
+                    user,
+                    client.app_id,
+                    tenant,
+                    tenant_version,
+                    member_version,
+                )
+                .await?
+            {
+                return Ok(());
+            }
             crate::service::app_session::revoke_client(&txn, sid, user, client.id, "token_revoked")
                 .await?;
             txn.commit().await?;

@@ -1,41 +1,4 @@
-use base64::Engine;
-use rand::Rng;
-
 use crate::encode::append_query_param;
-
-pub fn generate_state() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    crate::crypto::sha256_hex(&token)
-}
-
-pub struct AuthorizeUrlParams<'a> {
-    pub endpoint: &'a str,
-    pub client_id: &'a str,
-    pub redirect_uri: &'a str,
-    pub scope: &'a str,
-    pub state: &'a str,
-    pub code_challenge: &'a str,
-    pub prompt: Option<&'a str>,
-}
-
-pub fn build_authorize_url(params: &AuthorizeUrlParams<'_>) -> String {
-    let mut url = params.endpoint.to_owned();
-    append_query_param(&mut url, "response_type", "code");
-    append_query_param(&mut url, "client_id", params.client_id);
-    append_query_param(&mut url, "redirect_uri", params.redirect_uri);
-    if !params.scope.is_empty() {
-        append_query_param(&mut url, "scope", params.scope);
-    }
-    append_query_param(&mut url, "state", params.state);
-    append_query_param(&mut url, "code_challenge", params.code_challenge);
-    append_query_param(&mut url, "code_challenge_method", "S256");
-    if let Some(prompt) = params.prompt {
-        append_query_param(&mut url, "prompt", prompt);
-    }
-    url
-}
 
 pub fn build_code_redirect_url(redirect_uri: &str, code: &str, state: Option<&str>) -> String {
     let mut url = redirect_uri.to_owned();
@@ -74,6 +37,13 @@ pub fn issuer_endpoint(issuer: &str, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn code_redirect_preserves_question_marks_in_registered_query_values() {
+        let url =
+            super::build_code_redirect_url("https://rp.test/cb?next=/search?", "abc", Some("xyz"));
+        assert_eq!(url, "https://rp.test/cb?next=/search?&code=abc&state=xyz");
+    }
+
     #[test]
     fn endpoints_preserve_issuer_path_prefix() {
         for issuer in ["https://id.example/tenant", "https://id.example/tenant/"] {

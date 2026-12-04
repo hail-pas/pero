@@ -50,8 +50,10 @@ export default defineConfig(({ command }) => ({
                 "/account/reauth",
                 "/sso/mfa",
                 "/dashboard/admins",
+                "/dashboard/approvals",
                 "/dashboard/registration",
                 "/account/applications",
+                "/account/requests",
                 "/sso/select-account",
                 "/oauth2/authorize/access",
                 "/account/login",
@@ -79,6 +81,7 @@ export default defineConfig(({ command }) => ({
               ) ||
               /^\/dashboard\/users\/[^/]+\/security$/.test(pathname) ||
               /^\/dashboard\/audit\/[^/]+$/.test(pathname) ||
+              /^\/(?:account|dashboard)\/tenants(?:\/[^/]+)?$/.test(pathname) ||
               /^\/dashboard(?:\/(?:apps|users|providers)(?:\/[^/]+(?:\/edit)?)?)?$/.test(
                 pathname,
               );

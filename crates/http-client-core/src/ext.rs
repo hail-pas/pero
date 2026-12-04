@@ -4,6 +4,15 @@ use std::time::Duration;
 
 use crate::client::{HttpClient, HttpClientResult, HttpResponse};
 
+/// Bearer credentials use the token alphabet and optional trailing padding (RFC 6750).
+pub fn is_bearer_token(token: &str) -> bool {
+    let content = token.trim_end_matches('=');
+    !content.is_empty()
+        && content
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+}
+
 pub struct HttpClientRequest<'a> {
     client: &'a dyn HttpClient,
     method: Method,
@@ -32,13 +41,17 @@ impl<'a> HttpClientRequest<'a> {
         self
     }
 
-    pub fn bearer_auth(mut self, token: &str) -> Self {
-        self.headers.insert(
-            http::header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}"))
-                .unwrap_or_else(|_| HeaderValue::from_static("Bearer")),
-        );
-        self
+    pub fn bearer_auth(mut self, token: &str) -> HttpClientResult<Self> {
+        let invalid =
+            || AppError::internal("http_client_invalid_bearer", "Invalid bearer credential");
+        if !is_bearer_token(token) {
+            return Err(invalid());
+        }
+        let mut header =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid())?;
+        header.set_sensitive(true);
+        self.headers.insert(http::header::AUTHORIZATION, header);
+        Ok(self)
     }
 
     /// Limit the complete transport operation, including retries and response reads.
@@ -185,6 +198,22 @@ mod tests {
             .build_request()
             .unwrap_err();
         assert!(!error.to_string().contains("private"));
+    }
+
+    #[test]
+    fn bearer_credentials_are_validated_and_redacted() {
+        let request = || UnusedClient.get("https://example.test");
+        for token in ["", " ", "invalid\nvalue", "a=b", "==", "a,b"] {
+            assert!(request().bearer_auth(token).is_err());
+        }
+        let built = request()
+            .bearer_auth("valid-token")
+            .unwrap()
+            .build_request()
+            .unwrap();
+        let header = &built.headers()[http::header::AUTHORIZATION];
+        assert_eq!(header, "Bearer valid-token");
+        assert!(header.is_sensitive());
     }
 
     #[tokio::test]

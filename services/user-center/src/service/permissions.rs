@@ -138,7 +138,7 @@ pub fn catalog() -> serde_json::Value {
     ];
     serde_json::Value::Array(definitions.into_iter().map(|(permission,name,risk)|serde_json::json!({"code":permission,"scope":if permission.is_app(){"app"}else{"global"},"group":permission.code().split('.').next(),"name":name,"risk":risk,"dependencies":permission.dependencies()})).collect())
 }
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, sea_orm::FromJsonQueryResult)]
 pub struct Grants {
     pub revision: i64,
     pub global_permissions: BTreeSet<Permission>,
@@ -162,6 +162,10 @@ impl Access {
                     .app_grants
                     .get(&id)
                     .is_some_and(|s| s.contains(&p)))
+    }
+    pub fn has_app_permission(&self, p: Permission) -> bool {
+        p.is_app()
+            && (self.super_admin || self.grants.app_grants.values().any(|set| set.contains(&p)))
     }
     pub fn app_ids(&self, p: Permission) -> Vec<Uuid> {
         self.grants
@@ -189,58 +193,48 @@ impl Access {
         }
     }
 }
-#[derive(FromQueryResult)]
-struct GlobalRow {
-    permission: String,
-}
-#[derive(FromQueryResult)]
-struct AppRow {
-    app_id: Uuid,
-    permission: String,
-}
-fn parse(code: String) -> Result<Permission, ManagementError> {
-    serde_json::from_value(serde_json::Value::String(code))
-        .map_err(|_| ManagementError::Invalid("forbidden"))
-}
+/// Read a role's revision and permission sets in one PostgreSQL snapshot.
+/// The outer query supplies the admin_roles row as r.
+pub(crate) const GRANTS_SQL: &str = "CASE WHEN r.role='admin' THEN jsonb_build_object(
+    'revision', r.permission_revision,
+    'global_permissions', ARRAY(SELECT permission FROM admin_permissions WHERE user_id=r.user_id),
+    'app_grants', COALESCE((
+        SELECT jsonb_object_agg(app_id, permissions) FROM (
+            SELECT g.app_id, array_agg(g.permission) AS permissions
+            FROM admin_app_permissions g JOIN apps a ON a.id=g.app_id
+            WHERE g.user_id=r.user_id AND NOT a.system GROUP BY g.app_id
+        ) AS per_app
+    ), '{}'::jsonb)
+) END";
+
 pub async fn load<C: ConnectionTrait>(db: &C, user: Uuid) -> Result<Access, ManagementError> {
-    let role = sec::admin_role(db, user)
-        .await?
-        .ok_or(ManagementError::Invalid("forbidden"))?;
-    if role.role == "super_admin" {
-        return Ok(Access {
-            super_admin: true,
-            ..Default::default()
-        });
+    #[derive(FromQueryResult)]
+    struct Role {
+        role: String,
+        grants: Option<Grants>,
     }
-    if role.role != "admin" {
-        return Err(ManagementError::Invalid("forbidden"));
-    }
-    let mut grants = Grants {
-        revision: role.permission_revision,
-        ..Default::default()
-    };
-    for row in GlobalRow::find_by_statement(Statement::from_sql_and_values(
+    let row = Role::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT permission FROM admin_permissions WHERE user_id=$1",
+        format!("SELECT r.role, {GRANTS_SQL} AS grants FROM admin_roles r WHERE r.user_id=$1"),
         [user.into()],
     ))
-    .all(db)
+    .one(db)
     .await?
-    {
-        let p = parse(row.permission)?;
-        if p.is_app() {
-            return Err(ManagementError::Invalid("forbidden"));
+    .ok_or(ManagementError::Invalid("forbidden"))?;
+    match (row.role.as_str(), row.grants) {
+        ("super_admin", None) => Ok(Access {
+            super_admin: true,
+            ..Default::default()
+        }),
+        ("admin", Some(grants)) => {
+            validate(&grants)?;
+            Ok(Access {
+                super_admin: false,
+                grants,
+            })
         }
-        grants.global_permissions.insert(p);
+        _ => Err(ManagementError::Invalid("forbidden")),
     }
-    for row in AppRow::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,"SELECT g.app_id,g.permission FROM admin_app_permissions g JOIN apps a ON a.id=g.app_id WHERE g.user_id=$1 AND NOT a.system",[user.into()])).all(db).await? {
-  let p=parse(row.permission)?; if !p.is_app(){return Err(ManagementError::Invalid("forbidden"));} grants.app_grants.entry(row.app_id).or_default().insert(p);
- }
-    validate(&grants)?;
-    Ok(Access {
-        super_admin: false,
-        grants,
-    })
 }
 fn validate(g: &Grants) -> Result<(), ManagementError> {
     for (set, app) in std::iter::once((&g.global_permissions, false))
@@ -369,12 +363,7 @@ pub async fn replace(
         ..Default::default()
     };
     for grant in input.app_grants {
-        let a = crate::db::entity::apps::Entity::find_by_id(grant.app_id)
-            .one(&txn)
-            .await?
-            .ok_or(ManagementError::Invalid("not_found"))?;
-        if a.system
-            || grant.permissions.is_empty()
+        if grant.permissions.is_empty()
             || after
                 .app_grants
                 .insert(grant.app_id, grant.permissions)
@@ -389,6 +378,24 @@ pub async fn replace(
     {
         return Ok(());
     }
+    if !after.app_grants.is_empty() {
+        let app_ids: Vec<_> = after.app_grants.keys().copied().collect();
+        let apps = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT count(*) AS total, count(*) FILTER (WHERE system) AS protected
+             FROM apps WHERE id = ANY($1::uuid[])",
+                [app_ids.into()],
+            ))
+            .await?
+            .ok_or(ManagementError::Invalid("not_found"))?;
+        if apps.try_get::<i64>("", "total")? != after.app_grants.len() as i64 {
+            return Err(ManagementError::Invalid("not_found"));
+        }
+        if apps.try_get::<i64>("", "protected")? > 0 {
+            return Err(ManagementError::Invalid("invalid_request"));
+        }
+    }
     sec::execute(
         &txn,
         "DELETE FROM admin_permissions WHERE user_id=$1",
@@ -401,23 +408,37 @@ pub async fn replace(
         vec![target.into()],
     )
     .await?;
-    for p in &after.global_permissions {
+    if !after.global_permissions.is_empty() {
+        let codes: Vec<_> = after
+            .global_permissions
+            .iter()
+            .map(|p| p.code().to_owned())
+            .collect();
         sec::execute(
             &txn,
-            "INSERT INTO admin_permissions(user_id,permission) VALUES($1,$2)",
-            vec![target.into(), p.code().into()],
+            "INSERT INTO admin_permissions(user_id,permission) SELECT $1, unnest($2::text[])",
+            vec![target.into(), codes.into()],
         )
         .await?;
     }
-    for (id, set) in &after.app_grants {
-        for p in set {
-            sec::execute(
-                &txn,
-                "INSERT INTO admin_app_permissions(user_id,app_id,permission) VALUES($1,$2,$3)",
-                vec![target.into(), (*id).into(), p.code().into()],
-            )
-            .await?;
-        }
+    if !after.app_grants.is_empty() {
+        let (ids, codes): (Vec<_>, Vec<_>) = after
+            .app_grants
+            .iter()
+            .flat_map(|(id, grants)| grants.iter().map(|p| (*id, p.code().to_owned())))
+            .unzip();
+        sec::execute(
+            &txn,
+            "INSERT INTO admin_app_permissions(user_id,app_id,permission)
+             SELECT $1, id, code FROM unnest($2::uuid[], $3::text[]) AS grants(id, code)",
+            vec![target.into(), ids.into(), codes.into()],
+        )
+        .await?;
+    }
+    if before.global_permissions.contains(&Permission::UsersCreate)
+        && !after.global_permissions.contains(&Permission::UsersCreate)
+    {
+        super::enrollment::invalidate_sponsor(&txn, target).await?;
     }
     after.revision = txn
         .query_one_raw(Statement::from_sql_and_values(

@@ -61,20 +61,25 @@ pub async fn list(
         Ok(None) => return axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(e) => return util::dependency_error(e),
     };
-    let page = query.page.unwrap_or(1).clamp(1, 1_000_000);
-    let requests_page = query.requests_page.unwrap_or(1).clamp(1, 1_000_000);
-    let (requests, more_requests) = if !app.system
-        && admin.access.can_app(id, Permission::AppsMembersManage)
-    {
-        match application_request::pending(&state.db, id, requests_page, admin.access.super_admin)
+    let page = crate::config::page_number(query.page);
+    let requests_page = crate::config::page_number(query.requests_page);
+    let (requests, more_requests) =
+        if !app.system && admin.access.can_app(id, Permission::AppsMembersManage) {
+            match application_request::pending(
+                &state.db,
+                id,
+                requests_page,
+                admin.access.super_admin,
+                admin.user.id,
+            )
             .await
-        {
-            Ok(requests) => requests,
-            Err(error) => return util::dependency_error(error),
-        }
-    } else {
-        (Vec::new(), false)
-    };
+            {
+                Ok(requests) => requests,
+                Err(error) => return util::dependency_error(error),
+            }
+        } else {
+            (Vec::new(), false)
+        };
     let mut members = user_app_access::Entity::find()
         .inner_join(users::Entity)
         .filter(user_app_access::Column::AppId.eq(id))

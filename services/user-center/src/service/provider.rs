@@ -294,10 +294,11 @@ async fn save_on(
     Ok(saved)
 }
 
-pub async fn toggle_enabled(
+pub async fn set_enabled(
     db: &DatabaseConnection,
     actor: &Actor,
     id: uuid::Uuid,
+    enabled: bool,
 ) -> Result<(), ProviderError> {
     let txn = db.begin().await?;
     permissions::require_super(&txn, actor)
@@ -308,10 +309,16 @@ pub async fn toggle_enabled(
         .one(&txn)
         .await?
         .ok_or(ProviderError::Invalid("not_found"))?;
-    current.enabled = !current.enabled;
-    validate_configuration(&current, current.client_secret_enc.is_some())?;
-    let mut active: ip::ActiveModel = current.clone().into();
-    active.enabled = Set(current.enabled);
+    editable(&current.kind)?;
+    if current.enabled == enabled {
+        return Ok(());
+    }
+    current.enabled = enabled;
+    if enabled {
+        validate_configuration(&current, current.client_secret_enc.is_some())?;
+    }
+    let mut active: ip::ActiveModel = current.into();
+    active.enabled = Set(enabled);
     active.updated_at = Set(time::OffsetDateTime::now_utc());
     active.update(&txn).await?;
     txn.commit().await?;

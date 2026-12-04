@@ -74,10 +74,6 @@ impl ReqwestHttpClient {
             max_response_bytes: config.max_response_bytes,
         })
     }
-
-    pub fn inner(&self) -> &Client {
-        &self.client
-    }
 }
 
 #[async_trait::async_trait]

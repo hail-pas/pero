@@ -6,13 +6,15 @@ import {
   Button,
   Stack,
   Typography,
-  Pagination,
-  Avatar,
   TextField,
   Box,
-  Container,
 } from "@mui/material";
-import { Link as RouterLink, useSearchParams } from "react-router-dom";
+import {
+  Link as RouterLink,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router-dom";
 import {
   FieldsForm,
   invitationExceptionFields,
@@ -20,12 +22,19 @@ import {
   invitationValues,
   type Field,
 } from "./forms";
-import { Heading, Panel, type Actions } from "./shared";
+import {
+  Heading,
+  PaginationFooter,
+  Panel,
+  Status,
+  type Actions,
+} from "./shared";
+import { DataList, ListIdentity } from "./components/data-list";
+import { Label } from "./components/label";
 import { date, errorText, type Values } from "./api";
 import type { ProgressList, ViewDataMap } from "./contracts";
 import { labelValue, t, useLocale } from "./i18n";
-import { LanguageSwitcher } from "./language-switcher";
-import { ThemeSwitcher } from "./theme-switcher";
+import { AuthLayout } from "./components/auth-layout";
 
 const emailField: Field = {
   name: "email",
@@ -41,7 +50,7 @@ const phoneField: Field = {
   hint: "请填写国际区号，例如 +8613800000000。",
   validate: (value) => {
     const phone = String(value ?? "").trim();
-    if (phone && !/^\+[0-9]{7,15}$/.test(phone))
+    if (phone && !/^\+[1-9][0-9]{6,14}$/.test(phone))
       return () => errorText("invalid_phone");
   },
 };
@@ -210,26 +219,17 @@ export function Enrollment({
       description = t("验证手机号并完成账户注册。");
   }
   return (
-    <Container
-      component="main"
-      maxWidth="sm"
-      sx={{
-        minHeight: "100dvh",
-        px: { xs: 2, sm: 3 },
-        py: { xs: 4, sm: 6, md: 8 },
-      }}
-    >
-      <Stack direction="row" sx={{ justifyContent: "space-between", mb: 3 }}>
-        {!hasFlow && (
-          <Button component={RouterLink} to="/sso/login">
-            {t("返回登录")}
-          </Button>
-        )}
-        <Stack direction="row" sx={{ ml: "auto", alignItems: "center" }}>
-          <ThemeSwitcher />
-          <LanguageSwitcher />
-        </Stack>
-      </Stack>
+    <AuthLayout wide>
+      {!hasFlow && (
+        <Button
+          component={RouterLink}
+          to="/sso/login"
+          size="small"
+          sx={{ mb: 1.5 }}
+        >
+          {t("返回登录")}
+        </Button>
+      )}
       {(failure || data.error) && (
         <Alert
           severity={
@@ -493,7 +493,7 @@ export function Enrollment({
           {t("退出本次注册流程")}
         </Button>
       )}
-    </Container>
+    </AuthLayout>
   );
 }
 export function AccountInvitationButton({
@@ -658,8 +658,7 @@ export function Admission({
   data,
   mutate,
   ask,
-  editor,
-}: { data: ViewDataMap["AdmissionView"] } & Actions) {
+}: { data: ViewDataMap["AdmissionView"] } & Pick<Actions, "mutate" | "ask">) {
   const { error: failure, busy, run } = useAction();
   const [search, setSearch] = useState("");
   const apps = data.rows.filter(
@@ -673,106 +672,169 @@ export function Admission({
     <>
       {failure && <Alert severity="error">{failure}</Alert>}
       <Heading
-        title={t("应用准入与注销")}
-        description={t(
-          "退出应用会撤销该应用访问资格；注销账户会移除个人资料并退出所有会话。",
-        )}
+        title={t("我的应用")}
+        description={t("打开已授权的应用，或申请新的访问权限。")}
+        action={
+          <Button
+            component={RouterLink}
+            to="/account/requests"
+            variant="outlined"
+          >
+            {t("查看申请记录")}
+          </Button>
+        }
       />
-      <Panel title={t("我的应用")}>
-        <TextField
-          fullWidth
-          label={t("搜索应用")}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          sx={{ mb: 3 }}
-        />
-        {!apps.length && <Typography>{t("暂无可用应用")}</Typography>}
-        <Box
-          sx={{
-            display: "grid",
-            gridTemplateColumns: {
-              xs: "1fr",
-              sm: "repeat(2, 1fr)",
-              lg: "repeat(3, 1fr)",
-            },
-            gap: 2,
-          }}
-        >
-          {apps.map((app) => (
-            <Stack
-              key={app.id}
-              spacing={2}
-              sx={{ border: 1, borderColor: "divider", borderRadius: 2, p: 3 }}
-            >
-              <Stack direction="row" spacing={2} sx={{ alignItems: "center" }}>
-                <Avatar src={app.logo_url || undefined} variant="rounded">
-                  {app.name.slice(0, 1)}
-                </Avatar>
-                <Typography variant="h6">{app.name}</Typography>
-              </Stack>
-              <Typography variant="body2" sx={{ flex: 1 }}>
-                {app.description}
-              </Typography>
-              <Typography variant="body2">
-                {app.require_mfa
-                  ? t("此应用已开启 MFA")
-                  : t("此应用未开启 MFA")}
-              </Typography>
-              {!data.mfa_enabled && !app.require_mfa ? (
-                <Button component={RouterLink} to="/account/security">
-                  {t("设置验证器以开启 MFA")}
-                </Button>
-              ) : (
-                <Button
-                  disabled={busy}
-                  onClick={() =>
-                    run(() =>
-                      mutate(`/account/applications/${app.id}/mfa`, {
-                        action: app.require_mfa ? "disable_mfa" : "enable_mfa",
-                      }),
-                    )
-                  }
-                >
-                  {app.require_mfa
-                    ? t("关闭此应用的 MFA")
-                    : t("开启此应用的 MFA")}
-                </Button>
-              )}
-              {app.homepage_url && /^https?:\/\//i.test(app.homepage_url) ? (
-                <Button
-                  component="a"
-                  href={app.homepage_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  variant="contained"
-                >
-                  {t("打开应用")}
-                </Button>
-              ) : (
-                <Typography variant="caption">
-                  {t("请联系管理员配置应用主页")}
-                </Typography>
-              )}
-            </Stack>
-          ))}
-        </Box>
-      </Panel>
-      {data.progress && (
-        <Progress data={data.progress} actions={{ mutate, ask, editor }} />
+      {data.rows.some((row) => row.status === "active") && (
+        <Panel title={t("已开通的应用")}>
+          <TextField
+            fullWidth
+            label={t("搜索应用")}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            sx={{ mb: 3 }}
+          />
+          <DataList
+            label={t("我的应用")}
+            rows={apps}
+            rowKey={(app) => app.id}
+            emptyText="暂无可用应用"
+            columns={[
+              {
+                label: t("应用"),
+                render: (app) => (
+                  <ListIdentity
+                    name={app.name}
+                    secondary={app.description}
+                    avatar={{ src: app.logo_url, variant: "rounded" }}
+                  />
+                ),
+              },
+              {
+                label: "MFA",
+                render: (app) => (
+                  <Status
+                    value={app.require_mfa}
+                    label={t(
+                      app.require_mfa ? "此应用已开启 MFA" : "此应用未开启 MFA",
+                    )}
+                  />
+                ),
+              },
+            ]}
+            actions={(app) => (
+              <>
+                {!data.mfa_enabled && !app.require_mfa ? (
+                  <Button
+                    size="small"
+                    component={RouterLink}
+                    to="/account/security"
+                  >
+                    {t("设置验证器以开启 MFA")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="small"
+                    disabled={busy}
+                    onClick={() =>
+                      run(() =>
+                        mutate(`/account/applications/${app.id}/mfa`, {
+                          action: app.require_mfa
+                            ? "disable_mfa"
+                            : "enable_mfa",
+                        }),
+                      )
+                    }
+                  >
+                    {app.require_mfa
+                      ? t("关闭此应用的 MFA")
+                      : t("开启此应用的 MFA")}
+                  </Button>
+                )}
+                {app.homepage_url && /^https?:\/\//i.test(app.homepage_url) ? (
+                  <Button
+                    size="small"
+                    component="a"
+                    href={app.homepage_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    variant="contained"
+                  >
+                    {t("打开应用")}
+                  </Button>
+                ) : (
+                  <Typography variant="caption" color="text.secondary">
+                    {t("请联系管理员配置应用主页")}
+                  </Typography>
+                )}
+              </>
+            )}
+          />
+        </Panel>
       )}
       <Panel title={t("应用访问资格")}>
-        <Stack spacing={2}>
-          {data.rows.map((r) => {
+        <DataList
+          label={t("应用访问资格")}
+          rows={data.rows}
+          rowKey={(row) => row.id}
+          columns={[
+            {
+              label: t("应用"),
+              render: (row) => (
+                <ListIdentity
+                  name={row.name}
+                  secondary={row.code}
+                  avatar={{ src: row.logo_url, variant: "rounded" }}
+                />
+              ),
+            },
+            {
+              label: t("状态"),
+              render: (row) => (
+                <Status
+                  value={row.status}
+                  label={
+                    row.status ? admissionStatus(row.status) : t("尚未加入")
+                  }
+                />
+              ),
+            },
+            {
+              label: t("申请"),
+              render: (row) => {
+                if (row.status === "active" && !row.organization_admission)
+                  return "—";
+                if (row.request_status === "pending") {
+                  return (
+                    <Status value="pending_approval" label={t("申请待审批")} />
+                  );
+                }
+                if (
+                  row.status !== "disabled" &&
+                  row.request_status === "rejected"
+                ) {
+                  return (
+                    <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
+                      <Status value="rejected" />
+                      {row.request_reason && (
+                        <Typography variant="caption" color="text.secondary">
+                          {row.request_reason}
+                        </Typography>
+                      )}
+                    </Stack>
+                  );
+                }
+                return row.status !== "disabled" &&
+                  row.request_status === "closed" ? (
+                  <Label>{t("申请已关闭")}</Label>
+                ) : (
+                  "—"
+                );
+              },
+            },
+          ]}
+          actions={(r) => {
             const explicit = r.status === "active" && !r.organization_admission;
             const pending = !explicit && r.request_status === "pending";
-            const rejected =
-              !explicit &&
-              r.status !== "disabled" &&
-              r.request_status === "rejected";
-            const closed =
-              !explicit &&
-              r.status !== "disabled" &&
-              r.request_status === "closed";
             const canApply =
               !explicit &&
               r.status !== "disabled" &&
@@ -780,25 +842,10 @@ export function Admission({
               r.self_service_open !== false;
             const endpoint = `/account/applications/${r.id}`;
             return (
-              <Stack
-                direction={{ xs: "column", sm: "row" }}
-                spacing={2}
-                sx={{
-                  alignItems: { xs: "stretch", sm: "center" },
-                  overflowWrap: "anywhere",
-                }}
-                key={r.id}
-              >
-                <Typography sx={{ flex: 1 }}>
-                  {r.name} ·{" "}
-                  {r.status ? admissionStatus(r.status) : t("尚未加入")}
-                  {pending && ` · ${t("申请待审批")}`}
-                  {rejected && ` · ${t("已拒绝")}`}
-                  {rejected && r.request_reason && ` · ${r.request_reason}`}
-                  {closed && ` · ${t("申请已关闭")}`}
-                </Typography>
+              <>
                 {canApply && (!pending || r.opens_immediately) && (
                   <Button
+                    size="small"
                     disabled={busy}
                     onClick={() =>
                       run(() => mutate(endpoint, { action: "join" }))
@@ -813,9 +860,10 @@ export function Admission({
                 )}
                 {pending && (
                   <Button
+                    size="small"
                     disabled={busy}
                     onClick={() =>
-                      run(() => mutate(endpoint, { action: "withdraw" }))
+                      run(() => mutate(endpoint, { action: "withdraw", request_id: r.request_id }))
                     }
                   >
                     {t("撤回申请")}
@@ -825,15 +873,22 @@ export function Admission({
                   r.status !== "disabled" &&
                   r.admission_error &&
                   (!pending || r.opens_immediately) && (
-                    <Stack sx={{ alignItems: "flex-start" }}>
-                      <Typography>{errorText(r.admission_error)}</Typography>
-                      <Button component={RouterLink} to="/account/profile">
+                    <>
+                      <Typography variant="caption" color="text.secondary">
+                        {errorText(r.admission_error)}
+                      </Typography>
+                      <Button
+                        size="small"
+                        component={RouterLink}
+                        to="/account/profile"
+                      >
                         {t("个人资料")}
                       </Button>
-                    </Stack>
+                    </>
                   )}
                 {r.status === "active" ? (
                   <Button
+                    size="small"
                     color="error"
                     onClick={() =>
                       ask(
@@ -847,20 +902,29 @@ export function Admission({
                     {t("退出应用")}
                   </Button>
                 ) : r.status === "disabled" ? (
-                  <Typography>{t("请联系管理员重新授权")}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {t("请联系管理员重新授权")}
+                  </Typography>
                 ) : r.organization_only ? (
-                  <Typography>{t("此应用仅支持组织空间。")}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {t("此应用仅支持组织空间。")}
+                  </Typography>
                 ) : r.self_service_open === false &&
                   !pending &&
                   !r.admission_error ? (
-                  <Typography>{t("此应用暂未开放自助申请。")}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {t("此应用暂未开放自助申请。")}
+                  </Typography>
                 ) : null}
-              </Stack>
+              </>
             );
-          })}
-        </Stack>
+          }}
+        />
       </Panel>
-      <Panel title={t("注销账户")}>
+      <Panel
+        title={t("注销账户")}
+        description={t("注销账户会移除个人资料并退出所有会话。")}
+      >
         <Alert severity="warning" sx={{ mb: 2 }}>
           {t(
             "此操作不可恢复。所有应用资格和登录凭据将被撤销；管理员须先移除管理员身份。",
@@ -892,6 +956,95 @@ export function Admission({
   );
 }
 
+export function AccountRequests({
+  data,
+  ...actions
+}: { data: ViewDataMap["AccountRequestsView"] } & Actions) {
+  return (
+    <>
+      <Heading title={t("我的申请与邀请")} />
+      <Panel title={t("应用访问申请")}>
+        <DataList
+          label={t("应用访问申请")}
+          rows={data.applications}
+          rowKey={(row) => `${row.tenant_id ?? "personal"}:${row.app_id}`}
+          emptyText="暂无应用访问申请"
+          columns={[
+            {
+              label: t("应用"),
+              render: (row) => (
+                <ListIdentity name={row.app_name} secondary={row.app_code} />
+              ),
+            },
+            {
+              label: t("工作空间"),
+              render: (row) =>
+                row.tenant_id ? (
+                  <Button
+                    component={RouterLink}
+                    to={`/account/tenants/${row.tenant_id}`}
+                    size="small"
+                  >
+                    {row.tenant_name}
+                  </Button>
+                ) : (
+                  t("个人空间")
+                ),
+            },
+            {
+              label: t("申请状态"),
+              render: (row) => (
+                <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
+                  <Status
+                    value={
+                      row.status === "pending" ? "pending_approval" : row.status
+                    }
+                  />
+                  {row.reason && (
+                    <Typography variant="caption" color="text.secondary">
+                      {row.reason}
+                    </Typography>
+                  )}
+                </Stack>
+              ),
+            },
+            { label: t("更新时间"), render: (row) => date(row.updated_at) },
+          ]}
+        />
+      </Panel>
+      <Progress data={data.progress} actions={actions} />
+      <Panel title={t("组织邀请")}>
+        <DataList
+          label={t("组织邀请")}
+          rows={data.invitations}
+          rowKey={(row) => row.id}
+          emptyText="暂无组织邀请"
+          columns={[
+            { label: t("组织"), render: (row) => row.tenant_name },
+            {
+              label: t("状态"),
+              render: (row) => (
+                <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
+                  <Status
+                    value={row.status}
+                    label={row.status === "pending" ? t("待接受") : undefined}
+                  />
+                  {row.status === "pending" && (
+                    <Typography variant="caption" color="text.secondary">
+                      {t("请打开邀请邮件中的链接继续办理。")}
+                    </Typography>
+                  )}
+                </Stack>
+              ),
+            },
+            { label: t("到期时间"), render: (row) => date(row.expires_at) },
+          ]}
+        />
+      </Panel>
+    </>
+  );
+}
+
 function Progress({
   data,
   admin = false,
@@ -901,19 +1054,24 @@ function Progress({
   admin?: boolean;
   actions: Actions;
 }) {
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
+  const { hash } = useLocation();
+  const navigate = useNavigate();
   const { error: failure, busy, run } = useAction();
+  const title = t(admin ? "最近申请与邀请" : "开户申请与邀请");
+  const showProgress = (next: URLSearchParams) =>
+    navigate({ search: next.toString(), hash }, { flushSync: true });
   const update = (values: Record<string, unknown>) => {
     const next = new URLSearchParams(params);
     next.delete("page");
     Object.entries(values).forEach(([k, v]) =>
       typeof v === "boolean" || v ? next.set(k, String(v)) : next.delete(k),
     );
-    setParams(next, { flushSync: true });
+    showProgress(next);
     return Promise.resolve();
   };
   return (
-    <Panel title={admin ? t("最近申请与邀请") : t("我的申请与邀请")}>
+    <Panel id={admin ? "pending-approvals" : undefined} title={title}>
       {failure && <Alert severity="error">{failure}</Alert>}
       {admin && (
         <Typography sx={{ mb: 2 }}>
@@ -921,7 +1079,7 @@ function Progress({
         </Typography>
       )}
       <FieldsForm
-        compact
+        filters
         submitSize="small"
         key={params.toString()}
         fields={[
@@ -956,36 +1114,51 @@ function Progress({
         submit={update}
         label={t("查询")}
       />
-      <Stack spacing={2} sx={{ mt: 3 }}>
-        {data.rows.length === 0 && <Typography>{t("暂无记录")}</Typography>}
-        {data.rows.map((r) => (
-          <Stack
-            key={r.id}
-            spacing={1}
-            sx={{
-              borderBottom: 1,
-              borderColor: "divider",
-              pb: 2,
-              overflowWrap: "anywhere",
-            }}
-          >
-            <Typography>
-              {r.email || t("无联系方式")} · {r.app_name || t("平台账户")} ·{" "}
-              {r.invitation ? t("邀请") : t("申请")} ·{" "}
-              {admissionStatus(r.status)}
-            </Typography>
-            <Typography variant="caption">
-              {date(r.created_at)} ·{" "}
-              {labelValue("到期时间", date(r.expires_at))}
-            </Typography>
-            {r.reason && <Typography variant="body2">{r.reason}</Typography>}
-            <Stack
-              direction="row"
-              sx={{ flexWrap: "wrap", alignItems: "center", gap: 1 }}
-            >
+      <Box sx={{ mt: 3 }}>
+        <DataList
+          label={title}
+          rows={data.rows}
+          rowKey={(row) => row.id}
+          columns={[
+            {
+              label: t("联系方式"),
+              render: (row) => (
+                <ListIdentity name={row.email || t("无联系方式")} />
+              ),
+            },
+            {
+              label: t("应用"),
+              render: (row) => row.app_name || t("平台账户"),
+            },
+            {
+              label: t("类型"),
+              render: (row) => t(row.invitation ? "邀请" : "申请"),
+            },
+            {
+              label: t("状态"),
+              render: (row) => (
+                <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
+                  <Status
+                    value={row.status}
+                    label={admissionStatus(row.status)}
+                  />
+                  {row.reason && (
+                    <Typography variant="caption" color="text.secondary">
+                      {row.reason}
+                    </Typography>
+                  )}
+                </Stack>
+              ),
+            },
+            { label: t("创建时间"), render: (row) => date(row.created_at) },
+            { label: t("到期时间"), render: (row) => date(row.expires_at) },
+          ]}
+          actions={(r) => (
+            <>
               {admin && r.status === "pending_approval" && (
                 <>
                   <Button
+                    size="small"
                     onClick={() =>
                       actions.ask(
                         "批准申请",
@@ -997,6 +1170,7 @@ function Progress({
                     {t("批准")}
                   </Button>
                   <Button
+                    size="small"
                     color="warning"
                     onClick={() =>
                       actions.editor(
@@ -1024,6 +1198,7 @@ function Progress({
                 <>
                   {!admin && (
                     <Button
+                      size="small"
                       disabled={busy}
                       onClick={() =>
                         run(() =>
@@ -1038,6 +1213,7 @@ function Progress({
                   )}
                   {admin && r.invitation && (
                     <Button
+                      size="small"
                       onClick={() =>
                         actions.ask(
                           "获取激活链接",
@@ -1052,6 +1228,7 @@ function Progress({
                   )}
                   {r.email && (
                     <Button
+                      size="small"
                       onClick={() =>
                         actions.ask(
                           "重发邮件",
@@ -1064,6 +1241,7 @@ function Progress({
                     </Button>
                   )}
                   <Button
+                    size="small"
                     color="warning"
                     onClick={() =>
                       actions.ask(
@@ -1077,19 +1255,16 @@ function Progress({
                   </Button>
                 </>
               )}
-            </Stack>
-          </Stack>
-        ))}
-        <Pagination
-          page={data.page || 1}
-          count={Math.max(1, data.total_pages || 1)}
-          onChange={(_, page) => {
-            const next = new URLSearchParams(params);
-            next.set("page", String(page));
-            setParams(next, { flushSync: true });
-          }}
+            </>
+          )}
         />
-      </Stack>
+      </Box>
+      <PaginationFooter
+        page={data.page || 1}
+        totalPages={data.total_pages || 1}
+        count={data.rows.length}
+        hash={hash}
+      />
     </Panel>
   );
 }
@@ -1100,6 +1275,7 @@ export function AppMembers({
   editor,
 }: { data: ViewDataMap["AppMembersView"] } & Actions) {
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const endpoint = `/dashboard/apps/${data.app_id}/members`;
   const canManage =
     !data.system && can(data.layout, "apps.members.manage", data.app_id);
@@ -1107,7 +1283,7 @@ export function AppMembers({
   function showRequestsPage(page: number) {
     const next = new URLSearchParams(params);
     next.set("requests_page", String(page));
-    setParams(next);
+    navigate({ search: next.toString(), hash: "#pending-approvals" });
   }
   return (
     <>
@@ -1116,50 +1292,28 @@ export function AppMembers({
         description={data.app_name}
         back={`/dashboard/apps/${data.app_id}`}
       />
-      <Panel title={t("查询成员")}>
-        <FieldsForm
-          fields={[
-            { name: "q", label: t("用户名或昵称") },
-            {
-              name: "status",
-              label: t("状态"),
-              options: [
-                ["", t("全部")],
-                ["active", t("已启用")],
-                ["disabled", t("已停用")],
-              ],
-            },
-          ]}
-          initial={{
-            q: params.get("q") || "",
-            status: params.get("status") || "",
-          }}
-          submit={(v) => {
-            const next = new URLSearchParams(params);
-            next.delete("page");
-            Object.entries(v).forEach(([key, value]) => {
-              if (value) next.set(key, String(value));
-              else next.delete(key);
-            });
-            setParams(next, { flushSync: true });
-            return Promise.resolve();
-          }}
-          label={t("查询")}
-        />
-      </Panel>
       {canManage && (
-        <Panel title={t("待审访问申请")}>
-          <Stack spacing={2}>
-            {!data.requests?.length && <Typography>{t("暂无记录")}</Typography>}
-            {data.requests?.map((request) => (
-              <Stack
-                key={request.id}
-                direction="row"
-                spacing={1}
-                sx={{ alignItems: "center" }}
-              >
-                <Typography sx={{ flex: 1 }}>{request.username}</Typography>
+        <Panel id="pending-approvals" title={t("待审访问申请")}>
+          <DataList
+            label={t("待审访问申请")}
+            rows={data.requests ?? []}
+            rowKey={(request) => request.id}
+            columns={[
+              {
+                label: t("申请人"),
+                render: (request) => (
+                  <ListIdentity name={request.username} avatar={{}} />
+                ),
+              },
+              {
+                label: t("状态"),
+                render: () => <Status value="pending_approval" />,
+              },
+            ]}
+            actions={(request) => (
+              <>
                 <Button
+                  size="small"
                   onClick={() =>
                     ask("批准", endpoint, {
                       action: "approve",
@@ -1170,6 +1324,8 @@ export function AppMembers({
                   {t("批准")}
                 </Button>
                 <Button
+                  size="small"
+                  color="error"
                   onClick={() =>
                     editor(
                       "拒绝",
@@ -1182,25 +1338,41 @@ export function AppMembers({
                 >
                   {t("拒绝")}
                 </Button>
-              </Stack>
-            ))}
-            {(requestsPage > 1 || data.more_requests) && (
-              <Stack direction="row" spacing={1}>
+              </>
+            )}
+          />
+          {(requestsPage > 1 || data.more_requests) && (
+            <Stack
+              direction="row"
+              sx={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                pt: 1.5,
+                borderTop: 1,
+                borderColor: "divider",
+              }}
+            >
+              <Typography variant="caption" color="text.secondary">
+                {t("第 {{0}} 页", { "0": requestsPage })}
+              </Typography>
+              <Box>
                 <Button
+                  size="small"
                   disabled={requestsPage === 1}
                   onClick={() => showRequestsPage(requestsPage - 1)}
                 >
                   {t("上一页")}
                 </Button>
                 <Button
+                  size="small"
                   disabled={!data.more_requests}
                   onClick={() => showRequestsPage(requestsPage + 1)}
                 >
                   {t("下一页")}
                 </Button>
-              </Stack>
-            )}
-          </Stack>
+              </Box>
+            </Stack>
+          )}
         </Panel>
       )}
       {canManage && (
@@ -1215,53 +1387,101 @@ export function AppMembers({
         </Panel>
       )}
       <Panel title={t("应用成员")}>
-        <Stack spacing={2}>
-          {!data.rows.length && <Typography>{t("暂无记录")}</Typography>}
-          {data.rows.map((r) => (
-            <Stack
-              key={r.user_id}
-              direction={{ xs: "column", sm: "row" }}
-              spacing={2}
-              sx={{
-                alignItems: { xs: "stretch", sm: "center" },
-                overflowWrap: "anywhere",
-              }}
-            >
-              <Typography sx={{ flex: 1 }}>
-                {r.nickname || r.username} · {r.username} ·{" "}
-                {admissionStatus(r.status)}
-              </Typography>
-              {canManage && (
-                <Button
-                  onClick={() =>
-                    ask(
-                      r.status === "active"
-                        ? t("撤销应用访问")
-                        : t("授予访问资格"),
-                      endpoint,
-                      {
-                        action: r.status === "active" ? "revoke" : "restore",
-                        user_id: r.user_id,
-                      },
-                      () => `${t("用户名")} · ${r.username}`,
-                    )
-                  }
-                >
-                  {r.status === "active" ? t("撤销") : t("恢复访问")}
-                </Button>
-              )}
-            </Stack>
-          ))}
-          <Pagination
-            page={data.page}
-            count={Math.max(1, data.total_pages)}
-            onChange={(_, page) => {
-              const next = new URLSearchParams(params);
-              next.set("page", String(page));
-              setParams(next, { flushSync: true });
+        <Box sx={{ mb: 2 }}>
+          <FieldsForm
+            filters
+            submitSize="small"
+            key={`${params.get("q") || ""}:${params.get("status") || ""}`}
+            fields={[
+              { name: "q", label: t("用户名或昵称") },
+              {
+                name: "status",
+                label: t("状态"),
+                options: [
+                  ["", t("全部")],
+                  ["active", t("已启用")],
+                  ["disabled", t("已停用")],
+                ],
+              },
+            ]}
+            initial={{
+              q: params.get("q") || "",
+              status: params.get("status") || "",
             }}
+            submit={(v) => {
+              const next = new URLSearchParams(params);
+              next.delete("page");
+              Object.entries(v).forEach(([key, value]) => {
+                if (value) next.set(key, String(value));
+                else next.delete(key);
+              });
+              setParams(next, { flushSync: true });
+              return Promise.resolve();
+            }}
+            label={t("查询")}
           />
-        </Stack>
+        </Box>
+        <DataList
+          label={t("应用成员")}
+          rows={data.rows}
+          rowKey={(row) => row.user_id}
+          columns={[
+            {
+              label: t("成员"),
+              render: (row) => (
+                <ListIdentity
+                  name={row.nickname || row.username}
+                  secondary={
+                    row.nickname !== row.username && row.nickname
+                      ? row.username
+                      : undefined
+                  }
+                  avatar={{}}
+                />
+              ),
+            },
+            {
+              label: t("状态"),
+              render: (row) => (
+                <Status
+                  value={row.status}
+                  label={admissionStatus(row.status)}
+                />
+              ),
+            },
+          ]}
+          actions={
+            canManage
+              ? (row) => (
+                  <Button
+                    size="small"
+                    color={row.status === "active" ? "error" : "primary"}
+                    onClick={() =>
+                      ask(
+                        row.status === "active"
+                          ? t("撤销应用访问")
+                          : t("授予访问资格"),
+                        endpoint,
+                        {
+                          action:
+                            row.status === "active" ? "revoke" : "restore",
+                          user_id: row.user_id,
+                        },
+                        () => `${t("用户名")} · ${row.username}`,
+                      )
+                    }
+                  >
+                    {row.status === "active" ? t("撤销") : t("恢复访问")}
+                  </Button>
+                )
+              : undefined
+          }
+        />
+        <PaginationFooter
+          page={data.page}
+          totalPages={data.total_pages}
+          count={data.rows.length}
+        />
       </Panel>
     </>
   );

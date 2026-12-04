@@ -9,7 +9,7 @@ use crate::web::dashboard::dto::{
     ProviderDetailView, ProviderFormData, ProviderFormView, ProviderListView,
 };
 use crate::web::dashboard::guard::{AdminContext, AdminPage};
-use crate::web::util::{self, CsrfOnly, view_response};
+use crate::web::util::{self, view_response};
 use pero_api_axum::{json_error, json_ok};
 
 #[derive(Debug, Deserialize)]
@@ -30,7 +30,7 @@ pub async fn list(
         ..
     } = AdminPage::new(&state, jar, admin);
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = crate::config::page_number(query.page);
 
     let (providers_list, total_pages) =
         match crate::db::helper::admin::list_providers(&state.db, page).await {
@@ -113,27 +113,30 @@ pub async fn detail(
     Path(id): Path<uuid::Uuid>,
     admin: AdminContext,
 ) -> Response {
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
     let provider = match crate::db::helper::admin::find_provider_by_id(&state.db, id).await {
         Ok(Some(p)) => p,
         Err(error) => return util::dependency_error(error),
         _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
     };
 
-    let keys = match crate::db::helper::admin::list_keys_by_provider(&state.db, provider.id).await {
-        Ok(data) => data,
-        Err(error) => return util::dependency_error(error),
-    };
-
-    let signing_health = match crate::service::keys::health(&state.db, id).await {
-        Ok(v) => v,
-        Err(e) => return util::dependency_error(e),
-    };
+    let (keys, signing_health) =
+        if provider.kind == IdentityProviderKind::Local && admin.access.super_admin {
+            match tokio::try_join!(
+                crate::db::helper::admin::list_keys_by_provider(&state.db, id),
+                crate::service::keys::health(&state.db, id)
+            ) {
+                Ok((keys, health)) => (keys, Some(health)),
+                Err(error) => return util::dependency_error(error),
+            }
+        } else {
+            (Vec::new(), None)
+        };
+    let AdminPage {
+        layout,
+        csrf_token,
+        jar,
+        ..
+    } = AdminPage::new(&state, jar, admin);
     let tpl = ProviderDetailView {
         signing_health,
         layout,
@@ -230,17 +233,19 @@ pub async fn update(
     }
 }
 
-pub async fn toggle_enabled(
+pub async fn set_enabled(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: super::guard::AdminContext,
     Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<CsrfOnly>,
+    axum::Form(form): axum::Form<super::dto::SetEnabled>,
 ) -> Response {
     if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
         return response;
     }
-    match crate::service::provider::toggle_enabled(&state.db, &admin.actor(&state), id).await {
+    match crate::service::provider::set_enabled(&state.db, &admin.actor(&state), id, form.enabled)
+        .await
+    {
         Ok(()) => json_ok(),
         Err(error) => provider_error(error),
     }

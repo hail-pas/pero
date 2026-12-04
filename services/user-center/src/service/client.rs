@@ -10,6 +10,8 @@ use sea_orm::{
     TransactionTrait,
 };
 
+pub(crate) const SUPPORTED_GRANT_TYPES: &[&str] = &["authorization_code", "refresh_token"];
+
 pub(crate) async fn save_security_change(
     db: &DatabaseConnection,
     actor: &Actor,
@@ -64,6 +66,9 @@ pub(crate) async fn save_security_change(
     if current.as_ref() != Some(expected) {
         return Err(ManagementError::Invalid("policy_conflict"));
     }
+    if !active.is_changed() {
+        return Ok(());
+    }
     if revoke_reason.is_some() {
         active.token_version = Set(expected.token_version + 1);
     }
@@ -98,6 +103,26 @@ pub(crate) fn valid_login_uri(uri: &str) -> bool {
 
 impl ClientInput {
     fn validate(&self) -> Result<(), ManagementError> {
+        if self
+            .grant_types
+            .iter()
+            .any(|grant| !SUPPORTED_GRANT_TYPES.contains(&grant.as_str()))
+        {
+            return Err(ManagementError::Invalid("unsupported_grant_type"));
+        }
+        if self
+            .scopes
+            .iter()
+            .any(|scope| !super::scope::valid_token(scope))
+        {
+            return Err(ManagementError::Invalid("invalid_scope"));
+        }
+        if self.access_token_ttl <= 0 || self.refresh_token_ttl <= 0 || self.id_token_ttl <= 0 {
+            return Err(ManagementError::Invalid("invalid_token_ttl"));
+        }
+        if self.client_type == OauthClientType::Public && !self.secret.is_empty() {
+            return Err(ManagementError::Invalid("invalid_request"));
+        }
         if self.redirect_uris.is_empty() {
             return Err(ManagementError::Invalid("invalid_redirect_uri"));
         }
@@ -129,9 +154,9 @@ impl ClientInput {
         active.post_logout_redirect_uris = Set(self.post_logout_redirect_uris);
         active.scopes = Set(self.scopes);
         active.grant_types = Set(self.grant_types);
-        active.access_token_ttl_seconds = Set(self.access_token_ttl.max(60));
-        active.refresh_token_ttl_seconds = Set(self.refresh_token_ttl.max(60));
-        active.id_token_ttl_seconds = Set(self.id_token_ttl.max(60));
+        active.access_token_ttl_seconds = Set(self.access_token_ttl);
+        active.refresh_token_ttl_seconds = Set(self.refresh_token_ttl);
+        active.id_token_ttl_seconds = Set(self.id_token_ttl);
         active.updated_at = Set(time::OffsetDateTime::now_utc());
     }
 }
@@ -212,9 +237,6 @@ pub async fn update(
     input.validate()?;
     let current = find(db, id).await?;
     let public = input.client_type == OauthClientType::Public;
-    if public && !input.secret.is_empty() {
-        return Err(ManagementError::Invalid("invalid_request"));
-    }
     if !public && current.secret_hash.is_none() && input.secret.is_empty() {
         return Err(ManagementError::Invalid("secret_required"));
     }
@@ -280,25 +302,27 @@ pub async fn reset_secret(
     Ok(secret)
 }
 
-pub async fn toggle_status(
+pub async fn set_enabled(
     db: &DatabaseConnection,
     actor: &Actor,
     id: uuid::Uuid,
+    enabled: bool,
 ) -> Result<(), ManagementError> {
     let current = find(db, id).await?;
     let mut active: oauth_clients::ActiveModel = current.clone().into();
-    active.status = Set(match current.status {
-        CommonStatus::Active => CommonStatus::Disabled,
-        CommonStatus::Disabled => CommonStatus::Active,
-    });
-    active.updated_at = Set(time::OffsetDateTime::now_utc());
+    let status = CommonStatus::from(enabled);
+    let changed = current.status != status;
+    if changed {
+        active.status = Set(status);
+        active.updated_at = Set(time::OffsetDateTime::now_utc());
+    }
     save_security_change(
         db,
         actor,
         P::ClientsManage,
         &current,
         active,
-        Some("client_status_changed"),
+        changed.then_some("client_status_changed"),
     )
     .await?;
     Ok(())

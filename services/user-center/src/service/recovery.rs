@@ -5,6 +5,8 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use super::contact::ContactChannel;
+
 /// Call inside a transaction after locking the user. This also covers tokens
 /// issued before notification ownership metadata was introduced.
 pub async fn invalidate<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<(), DbErr> {
@@ -74,20 +76,19 @@ pub async fn request(
     };
     // Only verified contacts may recover an account; registration alone proves no ownership.
     // Contact changes and issuance use the same user lock.
-    let (channel, recipient) =
-        if let Some(email) = user.email.as_deref().filter(|email| {
-            user.email_verified_at.is_some() && email.eq_ignore_ascii_case(identifier)
-        }) {
-            ("email", email)
-        } else if let Some(phone) = user.phone.as_deref()
-            && user.phone_verified_at.is_some()
-            && (phone == identifier
-                || phone == pero_utils::string::canonical_rate_limit_key(identifier))
-        {
-            ("phone", phone)
-        } else {
-            return Ok(());
-        };
+    let (channel, recipient) = if let Some(email) = ContactChannel::Email
+        .verified_value(&user)
+        .filter(|value| value.eq_ignore_ascii_case(identifier))
+    {
+        ("email", email)
+    } else if let Some(phone) = ContactChannel::Phone
+        .verified_value(&user)
+        .filter(|value| *value == identifier)
+    {
+        ("phone", phone)
+    } else {
+        return Ok(());
+    };
     if !state.config.notification.available(channel) {
         // A disabled channel must not reveal that this verified contact exists.
         return Ok(());
@@ -98,8 +99,7 @@ pub async fn request(
         state.config.password_reset.signing_key.expose_secret(),
     )?;
     let now = time::OffsetDateTime::now_utc();
-    let expires_at =
-        super::verification::expires_in_seconds(state.config.password_reset.ttl_seconds);
+    let expires_at = now + time::Duration::seconds(state.config.password_reset.ttl_seconds as i64);
     password_reset_tokens::ActiveModel {
         id: Set(Uuid::now_v7()),
         user_id: Set(user.id),
@@ -146,16 +146,15 @@ pub fn readiness(
     oidc: bool,
     recovery_codes_remaining: usize,
 ) -> Readiness {
-    let verified_contact = user.email.is_some() && user.email_verified_at.is_some()
-        || user.phone.is_some() && user.phone_verified_at.is_some();
+    let email = ContactChannel::Email.verified_value(user).is_some();
+    let phone = ContactChannel::Phone.verified_value(user).is_some();
     Readiness {
         password,
         oidc,
-        verified_contact,
+        verified_contact: email || phone,
         recovery_codes_remaining,
-        password_recovery: verified_contact
-            && ((user.email_verified_at.is_some() && config.notification.available("email"))
-                || (user.phone_verified_at.is_some() && config.notification.available("phone"))),
+        password_recovery: email && config.notification.available("email")
+            || phone && config.notification.available("phone"),
     }
 }
 

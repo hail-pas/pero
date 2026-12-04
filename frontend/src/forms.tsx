@@ -1,5 +1,6 @@
 import {
   ExpandMoreRounded,
+  SearchRounded,
   Visibility,
   VisibilityOff,
 } from "@mui/icons-material";
@@ -21,7 +22,14 @@ import {
   Stack,
   TextField,
 } from "@mui/material";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { RequestError, requestErrorText, type Values } from "./api";
 import { t, useLocale, type Message } from "./i18n";
 
@@ -56,6 +64,7 @@ export interface Field {
   /** Long values such as URLs or descriptions span the whole row. */
   span?: "full";
   placeholder?: string;
+  labelAction?: React.ReactNode;
   min?: number;
   max?: number;
   step?: number;
@@ -88,7 +97,7 @@ function isEmpty(value: Values[string]) {
 
 export function FieldsForm({
   fields,
-  compact = false,
+  filters = false,
   presets,
   initial = {},
   submit,
@@ -103,7 +112,7 @@ export function FieldsForm({
   submitColor = "primary",
 }: {
   fields: Field[];
-  compact?: boolean;
+  filters?: boolean;
   presets?: FormPreset[];
   initial?: Values;
   submit: (values: Values) => Promise<void>;
@@ -147,14 +156,17 @@ export function FieldsForm({
   const submitting = useRef(false);
   const errorRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    setError(serverError ? { value: new RequestError(serverError) } : undefined);
+    setError(
+      serverError ? { value: new RequestError(serverError) } : undefined,
+    );
   }, [serverError]);
   useEffect(() => {
     if (error) errorRef.current?.focus();
   }, [error]);
 
   const visibleFields = useMemo(
-    () => fields.filter((field) => !field.visibleWhen || field.visibleWhen(values)),
+    () =>
+      fields.filter((field) => !field.visibleWhen || field.visibleWhen(values)),
     [fields, values],
   );
   const isAdvanced = (field: Field) =>
@@ -169,7 +181,11 @@ export function FieldsForm({
 
   function validateField(field: Field) {
     if (field.type === "notice") return "";
-    if (isRequired(field) && field.type !== "checkbox" && isEmpty(values[field.name]))
+    if (
+      isRequired(field) &&
+      field.type !== "checkbox" &&
+      isEmpty(values[field.name])
+    )
       return "此字段为必填项";
     return field.validate?.(values[field.name], values) ?? "";
   }
@@ -263,7 +279,9 @@ export function FieldsForm({
                 slotProps={{
                   input: {
                     "aria-describedby":
-                      f.hint || fieldError ? `${formId}-${f.name}-hint` : undefined,
+                      f.hint || fieldError
+                        ? `${formId}-${f.name}-hint`
+                        : undefined,
                     "aria-invalid": fieldError ? true : undefined,
                   },
                 }}
@@ -286,10 +304,11 @@ export function FieldsForm({
         </Box>
       );
     const options = optionsOf(f, values);
-    return (
+    const input = (
       <TextField
+        className="form-field"
         key={f.name}
-        size={compact ? "small" : undefined}
+        size={filters ? "small" : undefined}
         name={f.name}
         label={t(f.label)}
         value={values[f.name] ?? ""}
@@ -355,9 +374,6 @@ export function FieldsForm({
                 },
               }
             : {}),
-          ...(f.type === "datetime-local" || f.type === "date"
-            ? { inputLabel: { shrink: true } }
-            : {}),
           ...(f.min !== undefined || f.max !== undefined || f.step !== undefined
             ? {
                 htmlInput: {
@@ -376,6 +392,14 @@ export function FieldsForm({
         ))}
       </TextField>
     );
+    return f.labelAction ? (
+      <div key={f.name} className="field-with-action">
+        {input}
+        <span>{f.labelAction}</span>
+      </div>
+    ) : (
+      input
+    );
   }
 
   function renderGrid(list: Field[]) {
@@ -383,20 +407,12 @@ export function FieldsForm({
       <Box
         sx={{
           display: "grid",
-          gridTemplateColumns: compact
-            ? {
-                xs: "minmax(0, 1fr)",
-                sm: "repeat(2, minmax(0, 1fr))",
-                lg: "repeat(3, minmax(0, 1fr))",
-              }
-            : {
-                xs: "minmax(0, 1fr)",
-                sm:
-                  list.length > 3
-                    ? "repeat(2, minmax(0, 1fr))"
-                    : "minmax(0, 1fr)",
-              },
-          gap: compact ? 2 : 2.5,
+          gridTemplateColumns: {
+            xs: "minmax(0, 1fr)",
+            sm:
+              list.length > 3 ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)",
+          },
+          gap: 2.5,
         }}
       >
         {list.map(renderField)}
@@ -435,12 +451,47 @@ export function FieldsForm({
     );
   }
 
+  const formActions = (
+    <Stack
+      className={filters ? "filter-actions" : undefined}
+      direction={fullWidthSubmit ? "column-reverse" : "row"}
+      sx={{ justifyContent: "flex-end", gap: 1, pt: filters ? 0 : 0.5 }}
+    >
+      {onCancel && (
+        <Button disabled={busy} size={submitSize} onClick={onCancel}>
+          {t("取消")}
+        </Button>
+      )}
+      <Button
+        type="submit"
+        fullWidth={fullWidthSubmit}
+        variant="contained"
+        color={submitColor}
+        disabled={busy}
+        size={submitSize}
+        startIcon={filters && <SearchRounded />}
+        sx={
+          !filters && !fullWidthSubmit ? { minWidth: { sm: 128 } } : undefined
+        }
+      >
+        {submittingState ? t("正在提交…") : t(label)}
+      </Button>
+    </Stack>
+  );
   return (
-    <Box component="form" ref={formRef} onSubmit={onSubmit} noValidate>
+    <Box
+      component="form"
+      className={filters ? "filter-form" : undefined}
+      ref={formRef}
+      onSubmit={onSubmit}
+      noValidate
+    >
       <Stack spacing={2.5}>
         {error && (
           <Alert ref={errorRef} tabIndex={-1} severity="error" role="alert">
-            {error.value instanceof Error ? requestErrorText(error.value) : t(error.value)}
+            {error.value instanceof Error
+              ? requestErrorText(error.value)
+              : t(error.value)}
           </Alert>
         )}
         {presets && (
@@ -510,50 +561,24 @@ export function FieldsForm({
             )}
           </Stack>
         )}
-        {mainFields.length > 0 && renderGrouped(mainFields)}
+        {filters ? (
+          <div className="filter-grid">
+            {mainFields.map(renderField)}
+            {formActions}
+          </div>
+        ) : (
+          mainFields.length > 0 && renderGrouped(mainFields)
+        )}
         {advancedFields.length > 0 && (
           <Accordion disableGutters elevation={0}>
             <AccordionSummary expandIcon={<ExpandMoreRounded />}>
               <Typography>{t("可选与高级配置")}</Typography>
             </AccordionSummary>
-            <AccordionDetails>
-              {renderGrouped(advancedFields)}
-            </AccordionDetails>
+            <AccordionDetails>{renderGrouped(advancedFields)}</AccordionDetails>
           </Accordion>
         )}
         {footer}
-        <Box
-          sx={{
-            display: "flex",
-            flexDirection: fullWidthSubmit ? "column-reverse" : "row",
-            justifyContent: fullWidthSubmit ? "stretch" : "flex-end",
-            alignItems: "center",
-            gap: 1,
-            pt: 0.5,
-          }}
-        >
-          {onCancel && (
-            <Button
-              disabled={busy}
-              size={submitSize}
-              onClick={onCancel}
-              sx={fullWidthSubmit ? { width: "100%" } : undefined}
-            >
-              {t("取消")}
-            </Button>
-          )}
-          <Button
-            type="submit"
-            fullWidth={fullWidthSubmit}
-            variant="contained"
-            color={submitColor}
-            disabled={busy}
-            size={submitSize}
-            sx={fullWidthSubmit ? { width: "100%" } : { minWidth: { sm: 128 } }}
-          >
-            {submittingState ? t("正在提交…") : t(label)}
-          </Button>
-        </Box>
+        {!filters && formActions}
       </Stack>
     </Box>
   );
@@ -582,9 +607,15 @@ export const userFields: Field[] = [
   { ...text("nickname", "昵称"), group: "基本信息" },
   { ...text("email", "邮箱"), group: "联系方式", type: "email" },
   { ...text("phone", "手机号"), group: "联系方式" },
-  { ...text("avatar_url", "头像 URL"), group: "基本信息", type: "url", span: "full" },
+  {
+    ...text("avatar_url", "头像 URL"),
+    group: "基本信息",
+    type: "url",
+    span: "full",
+  },
 ];
-const needsInvitationEmail = (values: Values) => values.delivery !== "account_link";
+const needsInvitationEmail = (values: Values) =>
+  values.delivery !== "account_link";
 export const invitationEmailField: Field = {
   name: "email",
   label: "邀请邮箱",
@@ -624,7 +655,9 @@ export function invitationExceptionFields(
   accountLink = false,
 ): Field[] {
   const visible = (values: Values) =>
-    accountLink ? domains.length > 0 : needsInvitationException(values, domains);
+    accountLink
+      ? domains.length > 0
+      : needsInvitationException(values, domains);
   return [
     {
       name: "account_link_exception_notice",
@@ -675,7 +708,11 @@ export function invitationValues(values: Values, domains: string[]): Values {
   };
 }
 export const appFields: Field[] = [
-  { ...text("code", "应用标识", true), group: "基本信息", hint: "用于生成回调地址和区分应用，创建后不可修改。" },
+  {
+    ...text("code", "应用标识", true),
+    group: "基本信息",
+    hint: "用于生成回调地址和区分应用，创建后不可修改。",
+  },
   { ...text("name", "应用名称", true), group: "基本信息" },
   { ...text("homepage_url", "应用主页"), group: "基本信息", span: "full" },
   { ...text("logo_url", "Logo URL"), group: "基本信息", span: "full" },
@@ -900,7 +937,11 @@ export const clientFields: Field[] = [
     span: "full",
     hint: "每行一个完整 URI。公开客户端可将自己控制的域名倒写为私有 Scheme，例如 com.example.app:/callback。",
   },
-  { ...text("scopes", "权限范围"), group: "授权配置", default: "openid,profile,email" },
+  {
+    ...text("scopes", "权限范围"),
+    group: "授权配置",
+    default: "openid,profile,email",
+  },
   {
     ...text("grant_types", "授权类型"),
     group: "授权配置",

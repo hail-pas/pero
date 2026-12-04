@@ -1,4 +1,5 @@
 pub mod admins;
+mod approvals;
 pub mod apps;
 pub mod audit;
 pub mod clients;
@@ -9,6 +10,7 @@ pub mod integration;
 pub mod keys;
 pub mod members;
 pub mod notifications;
+mod overview;
 pub mod providers;
 pub mod sessions;
 pub mod tenants;
@@ -75,7 +77,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/dashboard/events",
             get(crate::web::account::security::admin_activity),
         )
-        .route("/dashboard", get(guard::index))
+        .route("/dashboard", get(overview::get))
+        .route("/dashboard/approvals", get(approvals::list))
+        .route("/dashboard/pending-approvals", get(approvals::summary))
         .route("/dashboard/apps", get(apps::list))
         .route(
             "/dashboard/apps/new",
@@ -94,7 +98,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/dashboard/apps/{id}/edit",
             get(apps::edit_form).post(apps::update),
         )
-        .route("/dashboard/apps/{id}/toggle", post(apps::toggle_status))
+        .route("/dashboard/apps/{id}/set-enabled", post(apps::set_enabled))
         .route(
             "/dashboard/clients/{id}/account-sync",
             post(clients::account_sync_settings),
@@ -118,8 +122,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(clients::reset_secret),
         )
         .route(
-            "/dashboard/clients/{id}/toggle",
-            post(clients::toggle_status),
+            "/dashboard/clients/{id}/set-enabled",
+            post(clients::set_enabled),
         )
         .route("/dashboard/users", get(users::list))
         .route(
@@ -157,8 +161,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(providers::edit_form).post(providers::update),
         )
         .route(
-            "/dashboard/providers/{id}/toggle",
-            post(providers::toggle_enabled),
+            "/dashboard/providers/{id}/set-enabled",
+            post(providers::set_enabled),
         )
         .route("/dashboard/providers/{id}/keys/new", post(keys::create))
         .route(

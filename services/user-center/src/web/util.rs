@@ -84,6 +84,7 @@ pub fn management_response(result: Result<(), crate::service::ManagementError>) 
             .into_response(),
         Err(crate::service::ManagementError::Invalid(code)) => {
             let status = match code {
+                "unauthorized" => axum::http::StatusCode::UNAUTHORIZED,
                 "registration_closed"
                 | "email_domain_not_allowed"
                 | "verified_email_required"

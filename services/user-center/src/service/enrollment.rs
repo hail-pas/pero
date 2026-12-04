@@ -1,6 +1,7 @@
 //! Account registration and invitations with contact verification where required.
 use super::{
-    ManagementError as Error, password::PasswordIdentityService, permissions, security::execute,
+    ManagementError as Error, contact::ContactChannel, password::PasswordIdentityService,
+    permissions, security::execute,
 };
 use crate::{
     db::{
@@ -50,6 +51,21 @@ pub struct Policy {
 impl Policy {
     pub(crate) fn invitations_open(&self) -> bool {
         !self.emergency_stop && self.mode != "closed"
+    }
+
+    pub(crate) fn check_tenant_invitation(
+        &self,
+        address: &str,
+        existing_account: bool,
+    ) -> Result<(), &'static str> {
+        if existing_account {
+            return if self.emergency_stop {
+                Err("registration_closed")
+            } else {
+                Ok(())
+            };
+        }
+        eligible(self, Some(address), true, false)
     }
 }
 
@@ -125,10 +141,7 @@ pub fn email(value: &str) -> Result<String, Error> {
 }
 pub fn phone(value: &str) -> Result<String, Error> {
     let value = value.trim();
-    if !value.starts_with('+')
-        || !super::contact::ContactChannel::Phone.is_valid_format(value)
-        || value.len() > 16
-    {
+    if !super::contact::ContactChannel::Phone.is_valid_format(value) {
         return Err(Error::Invalid("invalid_phone"));
     }
     Ok(value.to_owned())
@@ -175,15 +188,15 @@ fn eligible(
     address: Option<&str>,
     invited: bool,
     exception: bool,
-) -> Result<(), Error> {
+) -> Result<(), &'static str> {
     if !p.invitations_open() || (!invited && p.mode != "self_service") {
-        return Err(Error::Invalid("registration_closed"));
+        return Err("registration_closed");
     }
     if !exception
         && !p.domains.is_empty()
         && !address.is_some_and(|address| email_domain_allowed(&p.domains, address))
     {
-        return Err(Error::Invalid("email_domain_not_allowed"));
+        return Err("email_domain_not_allowed");
     }
     Ok(())
 }
@@ -359,7 +372,8 @@ pub(crate) async fn check<C: ConnectionTrait>(db: &C, row: &Enrollment) -> Resul
             row.email.as_deref(),
             row.invitation,
             row.domain_exception,
-        )?;
+        )
+        .map_err(Error::Invalid)?;
     }
     if let Some(actor) = row.invited_by {
         let user = users::Entity::find_by_id(actor)
@@ -607,7 +621,7 @@ async fn start_contact(
     if is_phone {
         eligible_phone(&p)?;
     } else {
-        eligible(&p, address, invited, exception)?;
+        eligible(&p, address, invited, exception).map_err(Error::Invalid)?;
     }
     let provider_id = social.map(|s| s.0);
     let subject = social.map(|s| s.1);
@@ -1061,7 +1075,7 @@ pub async fn finalize(
             credential,
         )
         .await?;
-        use super::contact::{ContactChannel, ContactError, ContactVerificationService};
+        use super::contact::{ContactError, ContactVerificationService};
         for (channel, value) in [
             (ContactChannel::Email, account_email),
             (ContactChannel::Phone, account_phone),
@@ -1070,20 +1084,21 @@ pub async fn finalize(
             if !state.config.notification.available(channel.key()) {
                 return Err(Error::Invalid("notification_disabled"));
             }
-            ContactVerificationService::create_request_in_transaction(
-                &txn,
-                user.id,
-                channel,
-                value,
-                Some(&state.config.sso.base_url),
-            )
-            .await
-            .map_err(|error| match error {
-                ContactError::ContactTaken => Error::Invalid("contact_taken"),
-                _ => Error::Dependency(sea_orm::DbErr::Custom(
-                    "Could not prepare contact verification".into(),
-                )),
-            })?;
+            ContactVerificationService::new(state)
+                .create_request_in_transaction(
+                    &txn,
+                    user.id,
+                    channel,
+                    value,
+                    Some(&state.config.sso.base_url),
+                )
+                .await
+                .map_err(|error| match error {
+                    ContactError::ContactTaken => Error::Invalid("contact_taken"),
+                    _ => Error::Dependency(sea_orm::DbErr::Custom(
+                        "Could not prepare contact verification".into(),
+                    )),
+                })?;
         }
         identity = Some(created_identity);
         user
@@ -1288,6 +1303,20 @@ pub struct ProgressList {
     pub total_pages: u64,
     pub pending_count: i64,
 }
+
+const PENDING_APPROVAL: &str = "status='pending_approval' AND expires_at>now()";
+
+pub async fn pending_approval_count<C: ConnectionTrait>(db: &C) -> Result<i64, Error> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!("SELECT count(*) AS pending FROM enrollments WHERE {PENDING_APPROVAL}"),
+        ))
+        .await?
+        .ok_or_else(invalid)?;
+    Ok(row.try_get("", "pending")?)
+}
+
 pub async fn list(
     db: &sea_orm::DatabaseConnection,
     query: &ListQuery,
@@ -1307,13 +1336,9 @@ pub async fn list(
     {
         return Err(Error::Invalid("invalid_request"));
     }
-    let page = query.page.unwrap_or(1).clamp(1, 1_000_000);
-    let address = owner
-        .filter(|u| u.email_verified_at.is_some())
-        .and_then(|u| u.email.clone());
-    let phone = owner
-        .filter(|u| u.phone_verified_at.is_some())
-        .and_then(|u| u.phone.clone());
+    let page = crate::config::page_number(query.page);
+    let address = owner.and_then(|u| ContactChannel::Email.verified_value(u));
+    let phone = owner.and_then(|u| ContactChannel::Phone.verified_value(u));
     let owner_id = owner.map(|u| u.id);
     let filter = "FROM (
         SELECT e.*, a.name AS app_name,
@@ -1338,7 +1363,7 @@ pub async fn list(
         total: i64,
         pending: i64,
     }
-    let counts=Counts::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,format!("SELECT count(*) FILTER (WHERE $7='' OR effective_status=$7) AS total, count(*) FILTER (WHERE effective_status='pending_approval') AS pending {filter}"), {
+    let counts=Counts::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,format!("SELECT count(*) FILTER (WHERE $7='' OR effective_status=$7) AS total, count(*) FILTER (WHERE {PENDING_APPROVAL}) AS pending {filter}"), {
         let mut v=values.clone(); v.push(query.status.clone().into()); v
     })).one(db).await?.ok_or_else(invalid)?;
     values.extend([
@@ -1387,14 +1412,8 @@ pub async fn owner_action(
          AND status IN ('pending_verification','pending_approval','ready')",
         [
             id.into(),
-            user.email
-                .as_deref()
-                .filter(|_| user.email_verified_at.is_some())
-                .into(),
-            user.phone
-                .as_deref()
-                .filter(|_| user.phone_verified_at.is_some())
-                .into(),
+            ContactChannel::Email.verified_value(&user).into(),
+            ContactChannel::Phone.verified_value(&user).into(),
         ],
     ))
     .one(&txn)

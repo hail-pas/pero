@@ -2,10 +2,7 @@ import { can, isSuper } from "./permissions";
 import { AddRounded, EditRounded, MoreHorizRounded } from "@mui/icons-material";
 import {
   Alert,
-  Box,
   Button,
-  Card,
-  Divider,
   Menu,
   MenuItem,
   Stack,
@@ -14,12 +11,13 @@ import {
 import { useState } from "react";
 import { Link as RouterLink } from "react-router-dom";
 import { date, lower, errorText } from "./api";
+import { DataList, ListIdentity } from "./components/data-list";
 import type { ViewEnvelope, DetailView, ViewDataMap } from "./contracts";
 import { clientFields, keyFields } from "./forms";
 import { AccountInvitationButton } from "./enrollment";
 import { labelValue, t, useLocale } from "./i18n";
+import { appRequestsLink } from "./pending-approvals";
 import {
-  Empty,
   Heading,
   MetaGrid,
   Panel,
@@ -33,7 +31,11 @@ export function ManagementDetail({
   page,
   ask,
   editor,
-}: { page: ViewEnvelope<DetailView> } & Actions) {
+  appRequests,
+}: {
+  page: ViewEnvelope<DetailView>;
+  appRequests?: Record<string, number>;
+} & Actions) {
   const { view, data } = page;
   const allowed = (p: string) =>
     can(
@@ -59,7 +61,9 @@ export function ManagementDetail({
     : isUser
       ? data.user.status
       : data.provider.enabled;
+  const enabled = status === true || lower(status) === "active";
   const base = `/dashboard/${kind}/${row.id}`;
+  const pending = isApp ? appRequests?.[row.id] : undefined;
   const system = isApp
     ? data.app.system
     : !isUser && lower(data.provider.kind) === "local";
@@ -173,8 +177,10 @@ export function ManagementDetail({
                 superAdmin,
               ],
               [
-                `/dashboard/apps/${row.id}/members`,
-                t("本应用成员"),
+                pending ? appRequestsLink(row.id) : `${base}/members`,
+                pending
+                  ? `${t("本应用成员")} · ${t("待审批 {{0}} 项", { "0": pending })}`
+                  : t("本应用成员"),
                 allowed("apps.members.read"),
               ],
             ]
@@ -274,76 +280,67 @@ export function ManagementDetail({
             </Button>
           }
         >
-          {!data.clients?.length && <Empty text={t("尚未配置客户端")} />}
-          <Stack spacing={2}>
-            {data.clients?.map((client) => (
-              <Card
-                key={client.id}
-                variant="outlined"
-                sx={{ p: { xs: 2, sm: 2.5 }, boxShadow: "none" }}
-              >
-                <Stack
-                  direction={{ xs: "column", sm: "row" }}
-                  spacing={1.5}
-                  sx={{ justifyContent: "space-between" }}
-                >
-                  <Box sx={{ minWidth: 0 }}>
+          <DataList
+            label={t("OAuth 客户端")}
+            rows={data.clients ?? []}
+            rowKey={(client) => client.id}
+            emptyText="尚未配置客户端"
+            columns={[
+              {
+                label: t("客户端"),
+                render: (client) => (
+                  <ListIdentity
+                    name={client.name || client.identifier}
+                    secondary={
+                      client.name && client.name !== client.identifier
+                        ? client.identifier
+                        : undefined
+                    }
+                  />
+                ),
+              },
+              {
+                label: t("类型"),
+                render: (client) =>
+                  t(
+                    lower(client.type) === "public"
+                      ? "公开客户端"
+                      : "机密客户端",
+                  ),
+              },
+              {
+                label: t("状态"),
+                render: (client) => <Status value={client.status} />,
+              },
+              {
+                label: t("回调地址"),
+                render: (client) =>
+                  client.redirect_uris?.length ? (
                     <Stack
-                      direction="row"
-                      spacing={1}
-                      sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}
+                      spacing={0.5}
+                      sx={{ fontFamily: "monospace", fontSize: 12.5 }}
                     >
-                      <Typography variant="subtitle1">
-                        {client.name || client.identifier}
-                      </Typography>
-                      <Status value={client.status} />
+                      {client.redirect_uris.map((uri, index) => (
+                        <span key={index}>{uri}</span>
+                      ))}
                     </Stack>
-                    <Typography
-                      variant="caption"
-                      color="text.secondary"
-                      sx={{ display: "block", mt: 0.5 }}
-                    >
-                      {client.identifier} ·{" "}
-                      {lower(client.type) === "public"
-                        ? t("公开客户端")
-                        : t("机密客户端")}
-                    </Typography>
-                  </Box>
-                </Stack>
-                <Box
-                  sx={{
-                    my: 2,
-                    p: 1.5,
-                    borderRadius: 1.5,
-                    bgcolor: "background.neutral",
-                  }}
-                >
-                  <Typography
-                    variant="caption"
-                    color="text.secondary"
-                    sx={{ display: "block", mb: 0.5 }}
-                  >
-                    {t("回调地址：")}
-                  </Typography>
-                  <Typography
-                    variant="body2"
-                    sx={{ fontFamily: "monospace", fontSize: 12.5 }}
-                  >
-                    {client.redirect_uris?.join(" · ") || "—"}
-                  </Typography>
-                </Box>
-                <ClientActions
-                  client={client}
-                  data={data}
-                  allowed={allowed}
-                  ask={ask}
-                  editor={editor}
-                  canRotateSecret={canRotateSecret}
-                  system={system}
-                />
-              </Card>
-            ))}
-          </Stack>
+                  ) : (
+                    "—"
+                  ),
+              },
+            ]}
+            actions={(client) => (
+              <ClientActions
+                client={client}
+                data={data}
+                allowed={allowed}
+                ask={ask}
+                editor={editor}
+                canRotateSecret={canRotateSecret}
+                system={system}
+              />
+            )}
+          />
         </Panel>
       )}
       {isUser && (
@@ -372,74 +369,65 @@ export function ManagementDetail({
               </Button>
             }
           >
-            {!data.access_list?.length && <Empty text={t("尚无应用授权")} />}
-            <Stack divider={<Divider />}>
-              {data.access_list?.map((access) => (
-                <Stack
-                  key={access.app_id}
-                  direction="row"
-                  sx={{
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    py: 1.5,
-                    gap: 2,
-                  }}
-                >
-                  <Typography variant="subtitle2" sx={{ minWidth: 0 }}>
-                    {access.app_name}
-                  </Typography>
-                  <Stack
-                    direction="row"
-                    spacing={2}
-                    sx={{ alignItems: "center", flexShrink: 0 }}
+            <DataList
+              label={t("应用访问权限")}
+              rows={data.access_list ?? []}
+              rowKey={(access) => access.app_id}
+              emptyText="尚无应用授权"
+              columns={[
+                {
+                  label: t("应用"),
+                  render: (access) => (
+                    <ListIdentity
+                      name={access.app_name}
+                      secondary={access.app_code}
+                      avatar={{ variant: "rounded" }}
+                    />
+                  ),
+                },
+                {
+                  label: t("状态"),
+                  render: (access) => <Status value={access.status} />,
+                },
+              ]}
+              actions={(access) =>
+                lower(access.status) === "disabled" ? (
+                  <Button
+                    size="small"
+                    disabled={
+                      !can(data.layout, "apps.members.manage", access.app_id)
+                    }
+                    onClick={() =>
+                      ask("恢复访问", `${base}/grant-app`, {
+                        app_id: access.app_id,
+                        restore: true,
+                      })
+                    }
                   >
-                    <Status value={access.status} />
-                    {lower(access.status) === "disabled" ? (
-                      <Button
-                        size="small"
-                        disabled={
-                          !can(
-                            data.layout,
-                            "apps.members.manage",
-                            access.app_id,
-                          )
-                        }
-                        onClick={() =>
-                          ask("恢复访问", `${base}/grant-app`, {
-                            app_id: access.app_id,
-                            restore: true,
-                          })
-                        }
-                      >
-                        {t("恢复访问")}
-                      </Button>
-                    ) : (
-                      <Button
-                        size="small"
-                        color="error"
-                        disabled={
-                          !can(
-                            data.layout,
-                            "apps.members.manage",
-                            access.app_id,
-                          ) || lower(access.status) !== "active"
-                        }
-                        onClick={() =>
-                          ask(
-                            "撤销应用权限",
-                            `${base}/revoke-app`,
-                            { app_id: access.app_id },
-                            "撤销后，该用户与此应用相关的授权及令牌将失效。",
-                          )
-                        }
-                      >
-                        {t("撤销权限")}
-                      </Button>
-                    )}
-                  </Stack>
-                </Stack>
-              ))}
-            </Stack>
+                    {t("恢复访问")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="small"
+                    color="error"
+                    disabled={
+                      !can(data.layout, "apps.members.manage", access.app_id) ||
+                      lower(access.status) !== "active"
+                    }
+                    onClick={() =>
+                      ask(
+                        "撤销应用权限",
+                        `${base}/revoke-app`,
+                        { app_id: access.app_id },
+                        "撤销后，该用户与此应用相关的授权及令牌将失效。",
+                      )
+                    }
+                  >
+                    {t("撤销权限")}
+                  </Button>
+                )
+              }
+            />
           </Panel>
           <Panel
             title={t("登录身份")}
@@ -453,51 +441,42 @@ export function ManagementDetail({
               </Button>
             }
           >
-            {data.identities?.length ? (
-              <Stack divider={<Divider />}>
-                {data.identities.map((identity) => (
-                  <Stack
-                    key={identity.id}
-                    direction="row"
-                    sx={{
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      py: 1.5,
-                      gap: 2,
-                    }}
-                  >
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography variant="subtitle2">
-                        {identity.provider_name}
-                      </Typography>
-                      <Typography
-                        variant="caption"
-                        color="text.secondary"
-                        sx={{ display: "block" }}
-                      >
-                        {t(
-                          lower(identity.kind) === "password"
-                            ? "本地密码"
-                            : lower(identity.kind) === "oauth"
-                              ? "第三方登录"
-                              : "未知登录方式",
-                        )}
-                      </Typography>
-                    </Box>
-                    <Typography variant="body2" color="text.secondary">
-                      {t("最近登录")}
-                      {date(identity.last_login_at)}
-                    </Typography>
-                  </Stack>
-                ))}
-              </Stack>
-            ) : (
-              <Empty text={t("暂无登录身份")} />
-            )}
+            <DataList
+              label={t("登录身份")}
+              rows={data.identities ?? []}
+              rowKey={(identity) => identity.id}
+              emptyText="暂无登录身份"
+              columns={[
+                {
+                  label: t("身份提供方"),
+                  render: (identity) => (
+                    <ListIdentity
+                      name={identity.provider_name}
+                      secondary={identity.provider_code}
+                    />
+                  ),
+                },
+                {
+                  label: t("登录方式"),
+                  render: (identity) =>
+                    t(
+                      lower(identity.kind) === "password"
+                        ? "本地密码"
+                        : lower(identity.kind) === "oauth"
+                          ? "第三方登录"
+                          : "未知登录方式",
+                    ),
+                },
+                {
+                  label: t("最近登录"),
+                  render: (identity) => date(identity.last_login_at),
+                },
+              ]}
+            />
           </Panel>
         </>
       )}
-      {!isApp && !isUser && superAdmin && (
+      {!isApp && !isUser && system && superAdmin && (
         <Panel
           title={t("签名密钥")}
           description={t(
@@ -532,166 +511,131 @@ export function ManagementDetail({
                   : t("当前签名能力正常")}
             </Alert>
           )}
-          {!data.keys?.length && <Empty text={t("尚未配置密钥")} />}
-          <Stack spacing={2}>
-            {data.keys?.map((key) => (
-              <Box
-                key={key.id}
-                sx={{
-                  border: 1,
-                  borderColor: "divider",
-                  borderRadius: 1.5,
-                  p: 2,
-                }}
-              >
-                <Stack
-                  direction={{ xs: "column", md: "row" }}
-                  spacing={2}
-                  sx={{ justifyContent: "space-between" }}
-                >
-                  <Box sx={{ minWidth: 0 }}>
-                    <Stack
-                      direction="row"
-                      spacing={1}
-                      sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}
-                    >
-                      <Typography variant="subtitle2">{key.kid}</Typography>
-                      <Typography
-                        variant="caption"
-                        color="text.secondary"
-                        sx={{ fontFamily: "monospace" }}
-                      >
-                        {key.algorithm}
-                      </Typography>
-                      <Status
-                        value={
-                          key.revoked_at
-                            ? "revoked"
-                            : key.active
-                              ? "active"
-                              : "pending"
-                        }
-                      />
-                    </Stack>
-                    <Stack
-                      direction={{ xs: "column", sm: "row" }}
-                      spacing={{ xs: 0.5, sm: 3 }}
-                      sx={{ mt: 1, flexWrap: "wrap", gap: 1 }}
-                    >
-                      <Typography variant="body2" color="text.secondary">
-                        {labelValue("到期时间", date(key.expires_at))}
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        {labelValue("计划激活", date(key.activate_at))}
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        {key.active
-                          ? t("先激活替代密钥后再退役")
-                          : labelValue(
-                              "可安全撤销时间",
-                              key.safe_revoke_at
-                                ? date(key.safe_revoke_at)
-                                : t("现在"),
-                            )}
-                      </Typography>
-                    </Stack>
-                  </Box>
-                  <Stack
-                    direction="row"
-                    sx={{
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      gap: 1,
-                      flexShrink: 0,
-                    }}
+          <DataList
+            label={t("签名密钥")}
+            rows={data.keys ?? []}
+            rowKey={(key) => key.id}
+            emptyText="尚未配置密钥"
+            columns={[
+              {
+                label: "KID",
+                render: (key) => (
+                  <ListIdentity name={key.kid} secondary={key.algorithm} />
+                ),
+              },
+              {
+                label: t("状态"),
+                render: (key) => (
+                  <Status
+                    value={
+                      key.revoked_at
+                        ? "revoked"
+                        : key.active
+                          ? "active"
+                          : "pending"
+                    }
+                  />
+                ),
+              },
+              { label: t("计划激活"), render: (key) => date(key.activate_at) },
+              { label: t("到期时间"), render: (key) => date(key.expires_at) },
+              {
+                label: t("可安全撤销时间"),
+                render: (key) =>
+                  key.active
+                    ? t("先激活替代密钥后再退役")
+                    : key.safe_revoke_at
+                      ? date(key.safe_revoke_at)
+                      : t("现在"),
+              },
+            ]}
+            actions={(key) => (
+              <>
+                {key.activate_at && (
+                  <Button
+                    size="small"
+                    color="inherit"
+                    onClick={() =>
+                      ask(
+                        "取消轮换计划",
+                        `${base}/keys/${encodeURIComponent(key.kid)}/schedule`,
+                        { activate_at: "" },
+                      )
+                    }
                   >
-                    {key.activate_at && (
-                      <Button
-                        size="small"
-                        color="inherit"
-                        onClick={() =>
-                          ask(
-                            "取消轮换计划",
-                            `${base}/keys/${encodeURIComponent(key.kid)}/schedule`,
-                            { activate_at: "" },
-                          )
-                        }
-                      >
-                        {t("取消轮换计划")}
-                      </Button>
-                    )}
-                    <Button
-                      size="small"
-                      disabled={!!key.revoked_at || key.active}
-                      onClick={() =>
-                        editor(
-                          "轮换计划",
-                          `${base}/keys/${encodeURIComponent(key.kid)}/schedule`,
-                          [
-                            {
-                              name: "activate_at",
-                              label: "计划激活时间（RFC3339，带时区）",
-                              required: true,
-                            },
-                          ],
-                          { activate_at: key.activate_at || "" },
-                        )
-                      }
-                    >
-                      {t("轮换计划")}
-                    </Button>
-                    <Button
-                      size="small"
-                      disabled={!!key.revoked_at || key.active}
-                      onClick={() =>
-                        ask(
-                          "激活密钥",
-                          `${base}/keys/${encodeURIComponent(key.kid!)}/activate`,
-                        )
-                      }
-                    >
-                      {t("激活")}
-                    </Button>
-                    <Button
-                      size="small"
-                      color="error"
-                      disabled={
-                        !!key.revoked_at ||
-                        key.active ||
-                        (!!key.safe_revoke_at &&
-                          Date.parse(key.safe_revoke_at) > Date.now())
-                      }
-                      onClick={() =>
-                        ask(
-                          "撤销密钥",
-                          `${base}/keys/${encodeURIComponent(key.kid!)}/revoke`,
-                          {},
-                          "撤销会从公钥集移除此密钥，旧令牌将无法验签。确认已超过安全撤销时间？",
-                        )
-                      }
-                    >
-                      {t("撤销")}
-                    </Button>
-                    <Button
-                      size="small"
-                      color="error"
-                      disabled={!!key.revoked_at}
-                      onClick={() =>
-                        ask(
-                          "紧急撤销泄露密钥",
-                          `${base}/keys/${encodeURIComponent(key.kid)}/revoke`,
-                          { emergency: true },
-                          "仅限密钥泄露：立即停止签名并移除公钥，所有旧令牌验签会失败，可能中断登录。确认继续？",
-                        )
-                      }
-                    >
-                      {t("紧急撤销")}
-                    </Button>
-                  </Stack>
-                </Stack>
-              </Box>
-            ))}
-          </Stack>
+                    {t("取消轮换计划")}
+                  </Button>
+                )}
+                <Button
+                  size="small"
+                  disabled={!!key.revoked_at || key.active}
+                  onClick={() =>
+                    editor(
+                      "轮换计划",
+                      `${base}/keys/${encodeURIComponent(key.kid)}/schedule`,
+                      [
+                        {
+                          name: "activate_at",
+                          label: "计划激活时间（RFC3339，带时区）",
+                          required: true,
+                        },
+                      ],
+                      { activate_at: key.activate_at || "" },
+                    )
+                  }
+                >
+                  {t("轮换计划")}
+                </Button>
+                <Button
+                  size="small"
+                  disabled={!!key.revoked_at || key.active}
+                  onClick={() =>
+                    ask(
+                      "激活密钥",
+                      `${base}/keys/${encodeURIComponent(key.kid!)}/activate`,
+                    )
+                  }
+                >
+                  {t("激活")}
+                </Button>
+                <Button
+                  size="small"
+                  color="error"
+                  disabled={
+                    !!key.revoked_at ||
+                    key.active ||
+                    (!!key.safe_revoke_at &&
+                      Date.parse(key.safe_revoke_at) > Date.now())
+                  }
+                  onClick={() =>
+                    ask(
+                      "撤销密钥",
+                      `${base}/keys/${encodeURIComponent(key.kid!)}/revoke`,
+                      {},
+                      "撤销会从公钥集移除此密钥，旧令牌将无法验签。确认已超过安全撤销时间？",
+                    )
+                  }
+                >
+                  {t("撤销")}
+                </Button>
+                <Button
+                  size="small"
+                  color="error"
+                  disabled={!!key.revoked_at}
+                  onClick={() =>
+                    ask(
+                      "紧急撤销泄露密钥",
+                      `${base}/keys/${encodeURIComponent(key.kid)}/revoke`,
+                      { emergency: true },
+                      "仅限密钥泄露：立即停止签名并移除公钥，所有旧令牌验签会失败，可能中断登录。确认继续？",
+                    )
+                  }
+                >
+                  {t("紧急撤销")}
+                </Button>
+              </>
+            )}
+          />
         </Panel>
       )}
       <Panel title={t("状态与安全")}>
@@ -748,9 +692,13 @@ export function ManagementDetail({
               disabled={
                 system || (isApp ? !allowed("apps.manage") : !superAdmin)
               }
-              onClick={() => ask("切换启用状态", `${base}/toggle`)}
+              onClick={() =>
+                ask(enabled ? "停用" : "启用", `${base}/set-enabled`, {
+                  enabled: !enabled,
+                })
+              }
             >
-              {t("切换启用状态")}
+              {t(enabled ? "停用" : "启用")}
             </Button>
           </>
         )}
@@ -783,11 +731,13 @@ function ClientActions({
   const close = () => setAnchor(null);
   const confidential = lower(client.type) === "confidential";
   const canManage = allowed("clients.manage");
-  const canRotate = canRotateSecret(client.account_sync_enabled) && confidential;
+  const canRotate =
+    canRotateSecret(client.account_sync_enabled) && confidential;
+  const enabled = lower(client.status) === "active";
   const canToggle =
     canManage &&
     (!client.account_sync_enabled ||
-      lower(client.status) === "active" ||
+      enabled ||
       isSuper(data.layout));
   const secondary = [
     canManage
@@ -889,17 +839,18 @@ function ClientActions({
     canToggle
       ? {
           key: "toggle",
-          label: t("切换状态"),
+          label: t(enabled ? "停用" : "启用"),
           onClick: () =>
-            ask("切换客户端状态", `/dashboard/clients/${client.id}/toggle`),
+            ask(
+              enabled ? "停用" : "启用",
+              `/dashboard/clients/${client.id}/set-enabled`,
+              { enabled: !enabled },
+            ),
         }
       : null,
   ].filter((item): item is NonNullable<typeof item> => !!item);
   return (
-    <Stack
-      direction="row"
-      sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}
-    >
+    <>
       {canManage && (
         <Button
           size="small"
@@ -986,10 +937,14 @@ function ClientActions({
         </>
       )}
       {client.previous_secret_expires_at && (
-        <Typography variant="caption" color="text.secondary">
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          sx={{ flexBasis: "100%" }}
+        >
           {labelValue("旧密钥到期", date(client.previous_secret_expires_at))}
         </Typography>
       )}
-    </Stack>
+    </>
   );
 }

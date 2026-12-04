@@ -165,8 +165,17 @@ fn verification_notice(nonce: &str) -> crate::service::verification::Verificatio
     crate::service::verification::VerificationCode {
         code: code.into(),
         nonce: nonce.into(),
-        code_hash: pero_utils::crypto::sha256_hex(code),
     }
+}
+
+fn use_test_redis(state: &mut AppState) {
+    let config = &mut std::sync::Arc::make_mut(&mut state.config).redis;
+    config.url = std::env::var("PERO_TEST_REDIS_URL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    state.cache =
+        std::sync::Arc::new(pero_cache_redis::RedisCacheStore::from_config(config).unwrap());
 }
 
 #[tokio::test]
@@ -174,13 +183,7 @@ fn verification_notice(nonce: &str) -> crate::service::verification::Verificatio
 async fn formatted_identifiers_keep_their_database_identity() {
     let fixture = SecurityFixture::new().await;
     let mut state = fixture.state.clone();
-    let mut redis_config = state.config.redis.clone();
-    redis_config.url = std::env::var("PERO_TEST_REDIS_URL")
-        .unwrap()
-        .parse()
-        .unwrap();
-    state.cache =
-        std::sync::Arc::new(pero_cache_redis::RedisCacheStore::from_config(&redis_config).unwrap());
+    use_test_redis(&mut state);
     let source = std::net::IpAddr::V6(std::net::Ipv6Addr::from(fixture.user.as_u128()));
     let base = format!("9{}", uuid::Uuid::now_v7().as_u128());
     let formatted = format!("{base}-123");
@@ -661,15 +664,29 @@ async fn authorization_code_claims_and_scope() {
     .await;
     let successful_code = pero_utils::crypto::generate_token();
     let pkce = pero_utils::oauth::pkce::PkcePair::generate();
-    sql(&db,"INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at,code_challenge,code_challenge_method) VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid']::text[],now()+interval '5 minutes',$6,'S256')",vec![pero_utils::crypto::sha256_hex(&successful_code).into(),user.into(),app.into(),client.into(),authenticated_session.into(),pkce.code_challenge.into()]).await;
+    sql(&db,"INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at,code_challenge) VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid']::text[],now()+interval '5 minutes',$6)",vec![pero_utils::crypto::sha256_hex(&successful_code).into(),user.into(),app.into(),client.into(),authenticated_session.into(),pkce.code_challenge.into()]).await;
     bind_test_grants(&db, user, app).await;
     let mut successful_form = TokenRequest {
         grant_type: "authorization_code".into(),
         code: Some(successful_code),
         redirect_uri: Some("https://client.example.test/callback".into()),
-        code_verifier: Some(pkce.code_verifier.clone()),
+        code_verifier: None,
         ..refresh_form(client, "")
     };
+    // Failed PKCE checks leave the code available to the legitimate client.
+    for verifier in [None, Some("a".repeat(43))] {
+        successful_form.code_verifier = verifier;
+        assert!(matches!(
+            service
+                .handle_authorization_code(&successful_form, &client_model)
+                .await,
+            Err(TokenEndpointError::OAuth {
+                code: OAuth2ErrorCode::InvalidGrant,
+                ..
+            })
+        ));
+    }
+    successful_form.code_verifier = Some(pkce.code_verifier.clone());
     let Ok(tokens) = service
         .handle_authorization_code(&successful_form, &client_model)
         .await
@@ -771,10 +788,11 @@ async fn authorization_code_claims_and_scope() {
 }
 
 #[tokio::test]
-#[ignore = "requires dedicated PERO_TEST_DATABASE_URL"]
+#[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn recovery_and_contact_expiry() {
     let fixture = SecurityFixture::new().await;
     let mut state = fixture.state.clone();
+    use_test_redis(&mut state);
     let db = state.db.clone();
     let user = fixture.user;
     let provider = fixture.provider;
@@ -917,6 +935,15 @@ async fn recovery_and_contact_expiry() {
             .reset_password(&resets[1], "OtherPassword123", "OtherPassword123")
             .await
             .is_err()
+    );
+
+    let reset_quota = pero_cache_redis::rate_limit_key::rl_reset_submit
+        .key(&user.to_string())
+        .unwrap();
+    assert_eq!(
+        state.cache.get(reset_quota).await.unwrap(),
+        Some(1),
+        "a consumed reset token must not use the account's submission quota"
     );
 
     assert!(
@@ -1111,6 +1138,19 @@ async fn signing_key_rotation() {
             )
             .await;
         }
+        assert_eq!(
+            crate::db::helper::signing_key::find_verification_key_by_kid(&db, "old")
+                .await
+                .unwrap()
+                .is_some(),
+            retains_old_key
+        );
+        assert!(
+            crate::db::helper::signing_key::logout_hint_public_key(&db, "old")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let response = crate::api::jwks::jwks(axum::extract::State(state.clone())).await;
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -1872,8 +1912,8 @@ async fn management_mutations_serialize_and_revoke_atomically() {
     let state = &fixture.state;
     let management_actor = database::management_actor(&state.db).await;
     let (a, b) = tokio::join!(
-        crate::service::app::toggle_status(&state.db, &management_actor, fixture.app),
-        crate::service::app::toggle_status(&state.db, &management_actor, fixture.app)
+        crate::service::app::set_enabled(&state.db, &management_actor, fixture.app, false),
+        crate::service::app::set_enabled(&state.db, &management_actor, fixture.app, false)
     );
     a.unwrap();
     b.unwrap();
@@ -1882,7 +1922,7 @@ async fn management_mutations_serialize_and_revoke_atomically() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(app.status, crate::db::enums::CommonStatus::Active);
+    assert_eq!(app.status, crate::db::enums::CommonStatus::Disabled);
     let (raw, _) = state
         .session_service()
         .create(fixture.user, None, None, None, None)
@@ -1925,7 +1965,7 @@ async fn management_mutations_serialize_and_revoke_atomically() {
     )
     .await;
     assert!(matches!(
-        crate::service::app::toggle_status(&state.db, &management_actor, fixture.app).await,
+        crate::service::app::set_enabled(&state.db, &management_actor, fixture.app, false).await,
         Err(crate::service::ManagementError::Invalid(
             "system_app_protected"
         ))
@@ -2074,7 +2114,7 @@ async fn consent_submissions_bind_to_the_displayed_request_and_session() {
     let pkce = pero_utils::oauth::pkce::PkcePair::generate();
     for client in [fixture.client, client_b] {
         let id = Uuid::now_v7();
-        sql(&state.db,"INSERT INTO authorization_requests(id,client_id,app_id,redirect_uri,scopes,code_challenge,code_challenge_method,expires_at) VALUES($1,$2,$3,'https://client.example.test/callback',ARRAY['openid'],$4,'S256',now()+interval '5 minutes')",vec![id.into(),client.into(),fixture.app.into(),pkce.code_challenge.clone().into()]).await;
+        sql(&state.db,"INSERT INTO authorization_requests(id,client_id,app_id,redirect_uri,scopes,code_challenge,expires_at) VALUES($1,$2,$3,'https://client.example.test/callback',ARRAY['openid'],$4,now()+interval '5 minutes')",vec![id.into(),client.into(),fixture.app.into(),pkce.code_challenge.clone().into()]).await;
         bind_test_grants(&state.db, fixture.user, fixture.app).await;
         let token = state
             .cookie_factory()
@@ -2620,17 +2660,19 @@ async fn access_tokens_stay_revoked_after_policy_restoration() {
     };
     assert_eq!(status(&refreshed.access_token).await, http::StatusCode::OK);
     assert_eq!(status(&rotated.access_token).await, http::StatusCode::OK);
-    crate::service::client::toggle_status(
+    crate::service::client::set_enabled(
         &state.db,
         &database::management_actor(&state.db).await,
         fixture.client,
+        false,
     )
     .await
     .unwrap();
-    crate::service::client::toggle_status(
+    crate::service::client::set_enabled(
         &state.db,
         &database::management_actor(&state.db).await,
         fixture.client,
+        true,
     )
     .await
     .unwrap();
@@ -2649,17 +2691,19 @@ async fn access_tokens_stay_revoked_after_policy_restoration() {
 
     // Application disablement must persist its revocation after re-enabling too.
     let (enabled, enabled_code) = issue(fixture.client).await;
-    crate::service::app::toggle_status(
+    crate::service::app::set_enabled(
         &state.db,
         &database::management_actor(&state.db).await,
         fixture.app,
+        false,
     )
     .await
     .unwrap();
-    crate::service::app::toggle_status(
+    crate::service::app::set_enabled(
         &state.db,
         &database::management_actor(&state.db).await,
         fixture.app,
+        true,
     )
     .await
     .unwrap();
@@ -3121,7 +3165,6 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
         request(&app, &cookies, "/dashboard/audit", None).await.0,
         403
     );
-    sql(db,"INSERT INTO user_app_access(user_id,app_id) SELECT $1,id FROM apps WHERE code='user-center'",vec![fixture.user.into()]).await;
     sql(
         db,
         "INSERT INTO admin_roles(user_id,role) VALUES($1,'super_admin')",
@@ -3393,9 +3436,34 @@ async fn enrollment_policy_proof_and_membership_lifecycle() {
         vec![user.id.into(), app.into(), fixture.user.into()],
     )
     .await;
+    // Closing an account can only withdraw enrollments for contacts it verified.
+    sql(
+        db,
+        "UPDATE users SET phone='+15550101010' WHERE id=$1",
+        vec![user.id.into()],
+    )
+    .await;
+    let by_email = Uuid::now_v7();
+    let by_phone = Uuid::now_v7();
+    sql(
+        db,
+        "INSERT INTO enrollments(id,email,phone,token_hash,expires_at) VALUES
+             ($1,'new@example.com',NULL,'pending_email',now()+interval '1 hour'),
+             ($2,NULL,'+15550101010','pending_phone',now()+interval '1 hour')",
+        vec![by_email.into(), by_phone.into()],
+    )
+    .await;
     crate::service::account_security::close_account(state, &session, "new_user")
         .await
         .unwrap();
+    assert_eq!(
+        enrollment::progress(db, by_email).await.unwrap().status,
+        "revoked"
+    );
+    assert_eq!(
+        enrollment::progress(db, by_phone).await.unwrap().status,
+        "pending_verification"
+    );
     assert!(
         crate::service::application_request::current(db, user.id, app)
             .await
@@ -3479,15 +3547,10 @@ async fn enrollment_invitation_delivery_rotation_and_acceptance() {
     use sea_orm::FromQueryResult;
     let fixture = SecurityFixture::new().await;
     let mut state = fixture.state.clone();
-    let mut config = (*state.config).clone();
-    config.redis.url = std::env::var("PERO_TEST_REDIS_URL")
-        .unwrap()
-        .parse()
-        .unwrap();
-    config.notification.endpoint = "https://notify.example.test".into();
-    state.cache =
-        std::sync::Arc::new(pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap());
-    state.config = std::sync::Arc::new(config);
+    use_test_redis(&mut state);
+    std::sync::Arc::make_mut(&mut state.config)
+        .notification
+        .endpoint = "https://notify.example.test".into();
     let db = &state.db;
     let (raw, session_id) = state
         .session_service()
@@ -4659,9 +4722,28 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
         ],
     )
     .await;
+    let issued_invite = pero_utils::crypto::generate_token();
+    sql(
+        db,
+        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at)
+             VALUES($1,'other@tenant.example','member',$2,$3,now()+interval '1 day')",
+        vec![
+            organization.id.into(),
+            pero_utils::crypto::sha256_hex(&issued_invite).into(),
+            member.into(),
+        ],
+    )
+    .await;
     crate::service::tenant::update_member(db, owner, organization.id, member, "remove")
         .await
         .unwrap();
+    assert_eq!(
+        crate::service::tenant::invitation_progress(db, &issued_invite)
+            .await
+            .unwrap()
+            .status,
+        "revoked"
+    );
     assert!(
         accept_tenant_invitation(&fixture.state, member, &stale_invite)
             .await

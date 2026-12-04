@@ -1,5 +1,3 @@
-import { IdentityGraphic } from "./components/identity-graphic";
-import { FilingLink } from "./components/filing-link";
 import { ProviderIcon } from "./components/provider-icon";
 import {
   CheckCircleRounded,
@@ -11,11 +9,8 @@ import {
   Alert,
   Box,
   Button,
-  Chip,
   Divider,
   Stack,
-  ToggleButton,
-  ToggleButtonGroup,
   Typography,
 } from "@mui/material";
 import { useState } from "react";
@@ -25,9 +20,8 @@ import { errorText } from "./api";
 import type { ViewEnvelope, AuthView } from "./contracts";
 import { FieldsForm, type Field } from "./forms";
 import { t, useLocale } from "./i18n";
-import { LanguageSwitcher } from "./language-switcher";
-import { Brand } from "./layout";
-import { ThemeSwitcher } from "./theme-switcher";
+import { AuthLayout } from "./components/auth-layout";
+import { Segment } from "./components/segment";
 
 import { type Actions } from "./shared";
 
@@ -94,8 +88,8 @@ export function Auth({
                       : t("暂时无法访问");
   let content: React.ReactNode;
   if (view === "AppAccessDeniedView") {
-    const recover = (action: string) =>
-      runAction({ action, token: data.token }, "/oauth2/authorize/access");
+    const recover = (action: string, request_id?: string) =>
+      runAction({ action, token: data.token, request_id }, "/oauth2/authorize/access");
     const pending = data.application?.status === "pending" && !data.granted;
     content = (
       <Stack spacing={2}>
@@ -159,7 +153,7 @@ export function Auth({
                 </Button>
               )}
             {pending && (
-              <Button disabled={actionBusy} onClick={() => recover("withdraw")}>
+              <Button disabled={actionBusy} onClick={() => recover("withdraw", data.application?.id)}>
                 {t("撤回申请")}
               </Button>
             )}
@@ -270,11 +264,26 @@ export function Auth({
           {
             name: "identifier",
             label: t(loginMethods[identifierType][0]),
+            type:
+              identifierType === "email"
+                ? "email"
+                : identifierType === "phone"
+                  ? "tel"
+                  : "text",
+            placeholder: t("输入{{0}}", {
+              "0": t(loginMethods[identifierType][0]),
+            }),
             required: true,
           },
           {
             name: "password",
             label: t("密码"),
+            placeholder: t("输入密码"),
+            labelAction: (
+              <RouterLink to="/sso/forgot-password">
+                {t("忘记密码？")}
+              </RouterLink>
+            ),
             type: "password",
             required: true,
             autoComplete: "current-password",
@@ -323,96 +332,24 @@ export function Auth({
           </Alert>
         )}
         {login && (
-          <ToggleButtonGroup
-            exclusive
+          <Segment
+            underline
+            label={t("登录方式")}
             value={identifierType}
+            onChange={setIdentifierType}
             disabled={actionBusy || formBusy}
-            onChange={(_, value: IdentifierType | null) => {
-              if (value) setIdentifierType(value);
-            }}
-            aria-label={t("登录方式")}
-            sx={(theme) => {
-              const { primary } = theme.vars.palette;
-              const selected =
-                Object.keys(loginMethods).indexOf(identifierType);
-
-              return {
-                mb: 3,
-                display: "grid",
-                gridAutoFlow: "column",
-                gridAutoColumns: "minmax(0, 1fr)",
-                position: "relative",
-                borderBottom: 1,
-                borderColor: "divider",
-                borderRadius: 0,
-                "&::before": {
-                  content: '""',
-                  position: "absolute",
-                  gridArea: "1 / 1 / 2 / 2",
-                  insetInline: 0,
-                  bottom: "-1px",
-                  height: 2,
-                  px: 1,
-                  bgcolor: "primary.main",
-                  backgroundClip: "content-box",
-                  pointerEvents: "none",
-                  zIndex: 1,
-                  transform: `translateX(${selected * 100}%)`,
-                  transition: theme.transitions.create("transform", {
-                    duration: theme.transitions.duration.shorter,
-                    easing: theme.transitions.easing.easeOut,
-                  }),
-                  "@media (prefers-reduced-motion: reduce)": {
-                    transition: "none",
-                  },
-                },
-                "& .MuiToggleButton-root.MuiToggleButtonGroup-grouped": {
-                  position: "relative",
-                  minHeight: 48,
-                  m: 0,
-                  px: 0.5,
-                  py: 1,
-                  gap: { xs: 0.5, sm: 1 },
-                  border: 0,
-                  borderRadius: `${theme.shape.borderRadius}px ${theme.shape.borderRadius}px 0 0`,
-                  color: "text.secondary",
-                  fontWeight: 600,
-                  lineHeight: 1.25,
-                  "& .MuiSvgIcon-root": { fontSize: 18, flexShrink: 0 },
-                  "&.Mui-selected": {
-                    color: "primary.dark",
-                    bgcolor: "transparent",
-                  },
-                  "@media (hover: hover)": {
-                    "&:hover, &.Mui-selected:hover": {
-                      color: "primary.dark",
-                      bgcolor: theme.alpha(primary.main, 0.05),
-                    },
-                  },
-                  "&:active, &.Mui-selected:active": {
-                    bgcolor: theme.alpha(primary.main, 0.1),
-                  },
-                  "&.Mui-focusVisible": {
-                    zIndex: 2,
-                    outline: "2px solid",
-                    outlineColor: "primary.dark",
-                    outlineOffset: "-3px",
-                  },
-                  "&.Mui-disabled": { color: "text.disabled" },
-                  "@media (forced-colors: active)": {
-                    "&.Mui-selected": { textDecoration: "underline" },
-                  },
-                },
-              };
-            }}
-          >
-            {Object.entries(loginMethods).map(([value, [label, Icon]]) => (
-              <ToggleButton key={value} value={value} disableRipple>
-                <Icon />
-                {t(label)}
-              </ToggleButton>
-            ))}
-          </ToggleButtonGroup>
+            options={Object.entries(loginMethods).map(
+              ([value, [label, Icon]]) => ({
+                value: value as IdentifierType,
+                label: (
+                  <>
+                    <Icon />
+                    {t(label)}
+                  </>
+                ),
+              }),
+            )}
+          />
         )}
         {resetUnavailable && (
           <Stack spacing={2}>
@@ -451,7 +388,15 @@ export function Auth({
             }
           />
         )}
-        <Stack direction="row" sx={{ justifyContent: "space-between", mt: 3 }}>
+        <Stack
+          direction="row"
+          sx={{ justifyContent: "center", alignItems: "center", mt: 1 }}
+        >
+          {login && registrationUrl && !registrationLogin && (
+            <Typography variant="body2" color="text.secondary">
+              {t("还没有账户？")}
+            </Typography>
+          )}
           {(registrationRecovery ||
             registrationLogin ||
             !login ||
@@ -472,16 +417,6 @@ export function Auth({
                   : t("返回登录")}
             </Button>
           )}
-          {login && (
-            <Button
-              component={RouterLink}
-              to="/sso/forgot-password"
-              size="small"
-              color="inherit"
-            >
-              {t("忘记密码？")}
-            </Button>
-          )}
         </Stack>
         {providers.length > 0 && (
           <>
@@ -499,6 +434,7 @@ export function Auth({
                   variant="outlined"
                   color="inherit"
                   sx={{
+                    flex: "1 1 120px",
                     minWidth: 44,
                     minHeight: 44,
                     maxWidth: "100%",
@@ -697,177 +633,21 @@ export function Auth({
       </>
     );
   return (
-    <Box
-      sx={{
-        minHeight: "100dvh",
-        display: "grid",
-        gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" },
-        bgcolor: "background.default",
-      }}
-    >
-      <Stack
-        sx={(theme) => ({
-          display: { xs: "none", md: "flex" },
-          position: "relative",
-          overflow: "hidden",
-          p: 6,
-          background:
-            "linear-gradient(155deg,#f2f7ff 0%,#eef3ff 48%,#f8f5ff 100%)",
-          ...theme.applyStyles("dark", {
-            backgroundColor: theme.vars.palette.background.paper,
-            backgroundImage: `linear-gradient(155deg,
-              ${theme.alpha(theme.vars.palette.primary.main, 0.12)},
-              ${theme.alpha(theme.vars.palette.secondary.main, 0.08)})`,
-          }),
-          borderRight: 1,
-          borderColor: "divider",
-        })}
-      >
-        <Box
-          aria-hidden
-          sx={{
-            position: "absolute",
-            width: 520,
-            height: 520,
-            borderRadius: "50%",
-            border: "1px solid rgba(24,119,242,.10)",
-            top: -160,
-            right: -180,
-          }}
-        />
-        <Box
-          aria-hidden
-          sx={{
-            position: "absolute",
-            width: 320,
-            height: 320,
-            borderRadius: "50%",
-            border: "1px solid rgba(99,102,241,.12)",
-            bottom: -120,
-            left: -100,
-          }}
-        />
-        <Box sx={{ position: "relative" }}>
-          <Brand />
-        </Box>
-        <Stack
-          sx={{
-            position: "relative",
-            flex: 1,
-            maxWidth: 460,
-            mx: "auto",
-            justifyContent: "center",
-            width: "100%",
-          }}
-          spacing={2.5}
-        >
-          <Chip
-            label={t("Pero 身份认证")}
-            sx={{
-              alignSelf: "flex-start",
-              bgcolor: (theme) =>
-                theme.alpha(theme.vars.palette.background.paper, 0.72),
-              border: 1,
-              borderColor: "divider",
-            }}
-          />
-          <Typography variant="h2" sx={{ fontSize: { md: 40, lg: 44 } }}>
-            {t("一个账户，")}
-            <br />
-            {t("连接你的世界。")}
-          </Typography>
-          <Typography color="text.secondary" sx={{ maxWidth: 380 }}>
-            {t("从身份验证到日常管理，让每一次访问都简单、安全。")}
-          </Typography>
-          <Box sx={{ py: 2, display: "flex", justifyContent: "center" }}>
-            <IdentityGraphic variant="auth" />
-          </Box>
-        </Stack>
-        <Typography
-          variant="caption"
-          color="text.secondary"
-          sx={{ position: "relative" }}
-        >
-          OAuth 2.0 · OpenID Connect · Single Sign-On
+    <AuthLayout>
+      <Typography component="h1" variant="h3">
+        {title}
+      </Typography>
+      {(login || error) && (
+        <Typography className="auth-description" color="text.secondary">
+          {login ? t("登录你的 Pero 账户") : t("检查访问地址或联系管理员。")}
         </Typography>
-      </Stack>
-      <Box
-        sx={{
-          position: "relative",
-          display: "flex",
-          flexDirection: "column",
-          minWidth: 0,
-        }}
-      >
-        <Stack
-          direction="row"
-          sx={{
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 2,
-            px: { xs: 2.5, sm: 3, md: 4 },
-            py: { xs: 2, md: 2.5 },
-            minHeight: 64,
-          }}
-        >
-          <Box sx={{ display: { md: "none" }, minWidth: 0 }}>
-            <Brand />
-          </Box>
-          <Stack
-            direction="row"
-            sx={{ ml: "auto", flexShrink: 0, alignItems: "center" }}
-          >
-            <ThemeSwitcher />
-            <LanguageSwitcher />
-          </Stack>
-        </Stack>
-        <Box
-          sx={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            px: { xs: 2.5, sm: 3 },
-            pb: { xs: 5, md: 8 },
-          }}
-        >
-          <Box sx={{ width: "100%", maxWidth: 440, minWidth: 0 }}>
-            <Typography
-              variant="h3"
-              sx={{ mb: 1, fontSize: { xs: 26, md: 30 } }}
-            >
-              {t(title)}
-            </Typography>
-            <Typography color="text.secondary" sx={{ mb: 4 }}>
-              {error
-                ? t("检查访问地址或联系管理员。")
-                : done
-                  ? t("感谢使用 Pero。")
-                  : t("你的数字身份，从这里开始。")}
-            </Typography>
-            {actionFailure && (
-              <Alert severity="error" sx={{ mb: 2 }}>
-                {actionFailure}
-              </Alert>
-            )}
-            {content}
-            {!done && !error && view !== "AppAccessDeniedView" && (
-              <Button
-                component={RouterLink}
-                to="/"
-                size="small"
-                color="inherit"
-                sx={{ display: "flex", mx: "auto", mt: 4 }}
-              >
-                {t("返回首页")}
-              </Button>
-            )}
-            <Box component="footer" sx={{ mt: 4, textAlign: "center" }}>
-              <FilingLink />
-            </Box>
-          </Box>
-        </Box>
-      </Box>
-    </Box>
+      )}
+      {actionFailure && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {actionFailure}
+        </Alert>
+      )}
+      {content}
+    </AuthLayout>
   );
 }

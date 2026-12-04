@@ -18,10 +18,10 @@ pub fn encode_into(buf: &mut String, s: &str) {
 }
 
 pub fn append_query_param(url: &mut String, key: &str, value: &str) {
-    if !url.contains('?') {
-        url.push('?');
-    } else if !url.ends_with('?') && !url.ends_with('&') {
-        url.push('&');
+    match url.split_once('?') {
+        None => url.push('?'),
+        Some((_, query)) if !query.is_empty() && !query.ends_with('&') => url.push('&'),
+        _ => {}
     }
 
     encode_into(url, key);

@@ -8,7 +8,6 @@ use sea_orm::{
 use super::token_issuer::TokenIssuer;
 use super::{TokenEndpointError, TokenEndpointResult, TokenRequest, TokenService};
 use crate::db::entity::oauth_clients as oc;
-use crate::db::enums::CodeChallengeMethod;
 use crate::service::access::GrantAccess;
 
 use crate::db::helper::signing_key::require_active_signing_key;
@@ -131,40 +130,22 @@ impl TokenService<'_> {
             ));
         }
 
-        if let (Some(challenge), Some(verifier)) = (&auth_code.code_challenge, &form.code_verifier)
-        {
-            let method = match auth_code.code_challenge_method {
-                Some(ref m) => m,
-                None => &CodeChallengeMethod::S256,
-            };
-            let method_str = match method {
-                CodeChallengeMethod::S256 => "S256",
-                CodeChallengeMethod::Plain => "plain",
-            };
-            if !pero_utils::oauth::pkce::verify_pkce(verifier, challenge, method_str) {
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::InvalidGrant,
-                    "PKCE verification failed",
-                ));
+        let pkce_valid = match (
+            auth_code.code_challenge.as_deref(),
+            form.code_verifier.as_deref(),
+        ) {
+            (Some(challenge), Some(verifier)) => {
+                pero_utils::oauth::pkce::verify_s256(verifier, challenge)
             }
-        } else if auth_code.code_challenge.is_some() {
+            (None, None) => {
+                !client.require_pkce && client.r#type != crate::db::enums::OauthClientType::Public
+            }
+            _ => false,
+        };
+        if !pkce_valid {
             return Err(TokenEndpointError::error_desc(
                 OAuth2ErrorCode::InvalidGrant,
-                "code_verifier is required",
-            ));
-        } else if form.code_verifier.is_some() {
-            return Err(TokenEndpointError::error_desc(
-                OAuth2ErrorCode::InvalidGrant,
-                "code_verifier not expected",
-            ));
-        }
-
-        if (client.require_pkce || client.r#type == crate::db::enums::OauthClientType::Public)
-            && auth_code.code_challenge.is_none()
-        {
-            return Err(TokenEndpointError::error_desc(
-                OAuth2ErrorCode::InvalidGrant,
-                "PKCE is required for this client",
+                "PKCE verification failed",
             ));
         }
 

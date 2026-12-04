@@ -76,6 +76,10 @@ impl ContactChannel {
         }
     }
 
+    pub fn verified_value(self, user: &users::Model) -> Option<&str> {
+        self.current_value(user).filter(|_| self.is_verified(user))
+    }
+
     pub fn is_valid_format(self, value: &str) -> bool {
         match self {
             Self::Email => {
@@ -90,12 +94,11 @@ impl ContactChannel {
                         && !domain.chars().all(|c| c.is_ascii_digit() || c == '.')
                 })
             }
-            Self::Phone => {
-                let digits = value.strip_prefix('+').unwrap_or(value);
-                !digits.is_empty()
-                    && digits.chars().all(|c| c.is_ascii_digit())
-                    && digits.len() >= 7
-            }
+            Self::Phone => value.strip_prefix('+').is_some_and(|digits| {
+                (7..=15).contains(&digits.len())
+                    && !digits.starts_with('0')
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+            }),
         }
     }
 
@@ -159,6 +162,13 @@ impl<'a> ContactVerificationService<'a> {
         Ok(())
     }
 
+    fn code_hash(&self, nonce: &str, code: &str) -> String {
+        pero_utils::crypto::hmac_sha256(
+            format!("contact-verification:{nonce}:{code}").as_bytes(),
+            self.sso.cookie_signing_secret.expose_secret().as_bytes(),
+        )
+    }
+
     pub async fn check_rate_limit(
         &self,
         user_id: Uuid,
@@ -217,14 +227,15 @@ impl<'a> ContactVerificationService<'a> {
                 value.to_owned()
             }
         };
-        let verification = Self::create_request_in_transaction(
-            &txn,
-            session.user_id,
-            channel,
-            value,
-            notification_base_url,
-        )
-        .await?;
+        let verification = self
+            .create_request_in_transaction(
+                &txn,
+                session.user_id,
+                channel,
+                value,
+                notification_base_url,
+            )
+            .await?;
         txn.commit().await.map_err(|e| {
             tracing::error!("Transaction commit: {e}");
             ContactError::Internal("internal_error".into())
@@ -234,6 +245,7 @@ impl<'a> ContactVerificationService<'a> {
 
     // The caller holds the user's lock or is creating the user in this transaction.
     pub(crate) async fn create_request_in_transaction(
+        &self,
         txn: &sea_orm::DatabaseTransaction,
         user_id: Uuid,
         channel: ContactChannel,
@@ -286,7 +298,7 @@ impl<'a> ContactVerificationService<'a> {
             change_type: Set(channel.change_type()),
             new_value: Set(value.clone()),
             status: Set(ContactChangeStatus::Pending),
-            verification_code_hash: Set(verification.code_hash.clone()),
+            verification_code_hash: Set(self.code_hash(&verification.nonce, &verification.code)),
             nonce: Set(verification.nonce.clone()),
             requested_at: Set(now),
             expires_at: Set(expires_at),
@@ -391,7 +403,7 @@ impl<'a> ContactVerificationService<'a> {
         }
 
         self.check_verify_attempt_limit(user_id, nonce).await?;
-        let code_hash = pero_utils::crypto::sha256_hex(code.trim());
+        let code_hash = self.code_hash(nonce, code.trim());
         if !pero_utils::crypto::constant_time_eq(
             req.verification_code_hash.as_bytes(),
             code_hash.as_bytes(),
@@ -564,8 +576,7 @@ fn map_rate_limit_result(result: Result<(), RateLimitError>) -> Result<(), Conta
     }
 }
 
-/// Shared by self-service verification and administrator contact replacement.
-/// The caller holds the user lock and commits this with the users update.
+/// Invalidate pending verification and recovery credentials in the account-change transaction.
 pub async fn invalidate_contact_credentials<C: sea_orm::ConnectionTrait>(
     db: &C,
     user_id: Uuid,

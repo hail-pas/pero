@@ -93,17 +93,19 @@ pub async fn reset_secret(
     }
 }
 
-pub async fn toggle_status(
+pub async fn set_enabled(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: super::guard::AdminContext,
     Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<CsrfOnly>,
+    axum::Form(form): axum::Form<super::dto::SetEnabled>,
 ) -> Response {
     if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
         return response;
     }
-    util::management_response(client::toggle_status(&state.db, &admin.actor(&state), id).await)
+    util::management_response(
+        client::set_enabled(&state.db, &admin.actor(&state), id, form.enabled).await,
+    )
 }
 
 #[derive(serde::Deserialize)]

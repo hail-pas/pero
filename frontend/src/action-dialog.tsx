@@ -3,6 +3,9 @@ import {
   Box,
   Button,
   Dialog,
+  Slide,
+  type SlideProps,
+  useMediaQuery,
   DialogActions,
   DialogContent,
   DialogTitle,
@@ -12,7 +15,11 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { ContentCopyRounded } from "@mui/icons-material";
+import {
+  CloseRounded,
+  EditOutlined,
+  ContentCopyRounded,
+} from "@mui/icons-material";
 import { useState } from "react";
 import { FieldsForm, type Field } from "./forms";
 import type { Values } from "./contracts";
@@ -45,18 +52,34 @@ function isDestructive(modal: ActionModal) {
   );
 }
 
+function EditorSlide(props: SlideProps) {
+  return (
+    <Slide
+      {...props}
+      direction="left"
+      easing={{ enter: "var(--ease-out)", exit: "var(--ease-exit)" }}
+    />
+  );
+}
+
 export function ActionDialog({
   modal,
+  open,
+  onExited,
   mutate,
   onClose,
 }: {
   modal: ActionModal;
+  open: boolean;
+  onExited: () => void;
   mutate: Actions["mutate"];
   onClose: () => void;
 }) {
   useLocale();
   const [formBusy, setFormBusy] = useState(false);
   const { busy: actionBusy, error, run } = useAction();
+  const reduced = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const sheet = modal.kind === "editor";
   const busy = formBusy || actionBusy;
   const [copied, setCopied] = useState(false);
   const destructive = isDestructive(modal);
@@ -72,7 +95,14 @@ export function ActionDialog({
   }
   return (
     <Dialog
-      open
+      open={open}
+      aria-labelledby="action-title"
+      onTransitionExited={onExited}
+      className={sheet ? "editor-sheet" : undefined}
+      slots={sheet ? { transition: EditorSlide } : undefined}
+      transitionDuration={
+        reduced ? 0 : { enter: sheet ? 320 : 170, exit: sheet ? 190 : 115 }
+      }
       onClose={() => {
         // One-time credentials require the explicit saved/close action.
         if (!busy && modal.kind !== "secret") onClose();
@@ -80,7 +110,19 @@ export function ActionDialog({
       maxWidth={modal.kind === "editor" ? "md" : "sm"}
       fullWidth
     >
-      <DialogTitle>{t(modal.title)}</DialogTitle>
+      <DialogTitle id="action-title">
+        {sheet && (
+          <span className="icon-tile">
+            <EditOutlined />
+          </span>
+        )}
+        {t(modal.title)}
+        {sheet && (
+          <IconButton aria-label={t("关闭")} disabled={busy} onClick={onClose}>
+            <CloseRounded />
+          </IconButton>
+        )}
+      </DialogTitle>
       <DialogContent>
         {modal.description && (
           <Typography color="text.secondary" sx={{ mb: 3 }}>
@@ -103,7 +145,10 @@ export function ActionDialog({
                 readOnly: true,
                 sx: { fontFamily: "monospace", fontSize: 13 },
                 endAdornment: (
-                  <InputAdornment position="end" sx={{ alignSelf: "flex-start", mt: 1 }}>
+                  <InputAdornment
+                    position="end"
+                    sx={{ alignSelf: "flex-start", mt: 1 }}
+                  >
                     <Tooltip title={copied ? t("已复制") : t("复制")}>
                       <IconButton
                         aria-label={t("复制")}

@@ -1,11 +1,11 @@
-import { can, isSuper } from "./permissions";
+import { Segment } from "./components/segment";
+import { can, canReviewAppRequests, isSuper } from "./permissions";
 import {
   AddRounded,
   MoreVertRounded,
   SearchRounded,
 } from "@mui/icons-material";
 import {
-  Avatar,
   Box,
   Button,
   Card,
@@ -15,29 +15,23 @@ import {
   Menu,
   MenuItem,
   Stack,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
   TextField,
   Typography,
-  useMediaQuery,
 } from "@mui/material";
 import { useState } from "react";
 import { Link as RouterLink, useLocation, useNavigate } from "react-router-dom";
 import { date, lower } from "./api";
+import { DataList, ListIdentity } from "./components/data-list";
 import type { ViewEnvelope, ListView, DateValue } from "./contracts";
 import { t, useLocale } from "./i18n";
+import { appRequestsLink } from "./pending-approvals";
 
 import {
-  Empty,
   Heading,
   PaginationFooter,
   Status,
-  Toolbar,
   names,
+  managementTitles,
   providerKind,
 } from "./shared";
 interface ManagementRow {
@@ -53,7 +47,13 @@ interface ManagementRow {
   created_at: DateValue;
   editable: boolean;
 }
-export function ManagementList({ page }: { page: ViewEnvelope<ListView> }) {
+export function ManagementList({
+  page,
+  appRequests,
+}: {
+  page: ViewEnvelope<ListView>;
+  appRequests?: Record<string, number>;
+}) {
   const { view, data } = page;
   useLocale();
   const navigate = useNavigate(),
@@ -70,6 +70,7 @@ export function ManagementList({ page }: { page: ViewEnvelope<ListView> }) {
           name: app.name,
           description: app.description || "",
           code: app.code,
+          avatar_url: app.logo_url || undefined,
           status: app.status,
           created_at: app.created_at,
           editable: !app.system && can(data.layout, "apps.manage", app.id),
@@ -100,8 +101,8 @@ export function ManagementList({ page }: { page: ViewEnvelope<ListView> }) {
             editable: isSuper(data.layout) && lower(provider.kind) !== "local",
           }));
   const params = new URLSearchParams(location.search);
+  const pendingOnly = kind === "apps" && params.get("pending") === "true";
   const [query, setQuery] = useState(params.get("q") || "");
-  const compact = useMediaQuery((theme) => theme.breakpoints.down("sm"));
   function filter(key: string, value: string) {
     const p = new URLSearchParams(location.search);
     value ? p.set(key, value) : p.delete(key);
@@ -131,290 +132,209 @@ export function ManagementList({ page }: { page: ViewEnvelope<ListView> }) {
               color="primary"
               startIcon={<AddRounded />}
             >
-              {t("新建{{0}}", { "0": t(names[kind]) })}
+              {t(managementTitles[kind].create)}
             </Button>
           )
         }
       />
       <Card sx={{ overflow: "hidden" }}>
-        <Toolbar>
-          {kind !== "providers" && (
-            <Box
-              component="form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                filter("q", query);
-              }}
-              sx={{ flex: 1, minWidth: { sm: 220 } }}
-            >
-              <TextField
-                fullWidth
-                size="small"
-                placeholder={t("搜索{{0}}，按 Enter 查询", {
-                  "0": t(names[kind]),
-                })}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                slotProps={{
-                  input: {
-                    startAdornment: (
-                      <InputAdornment position="start">
-                        <SearchRounded sx={{ color: "text.disabled" }} />
-                      </InputAdornment>
-                    ),
-                  },
-                }}
+        {kind !== "providers" && (
+          <div className="list-controls">
+            {kind === "apps" && canReviewAppRequests(data.layout) && (
+              <Segment
+                label={t("应用管理")}
+                value={pendingOnly ? "pending" : "all"}
+                options={[
+                  { value: "all", label: t("全部应用") },
+                  { value: "pending", label: t("待办应用") },
+                ]}
+                onChange={(value) =>
+                  filter("pending", value === "pending" ? "true" : "")
+                }
               />
-            </Box>
-          )}
-          {kind !== "providers" && (
-            <TextField
-              select
-              label={t("状态")}
-              size="small"
-              sx={{ minWidth: { xs: "100%", sm: 160 } }}
-              value={params.get("status") || ""}
-              onChange={(e) => filter("status", e.target.value)}
-            >
-              {[
-                ["", t("全部状态")],
-                ["active", t("已启用")],
-                ["disabled", t("已停用")],
-                ...(kind === "users" ? [["locked", t("已锁定")]] : []),
-              ].map(([v, l]) => (
-                <MenuItem key={v} value={v}>
-                  {t(l)}
-                </MenuItem>
-              ))}
-            </TextField>
-          )}
-        </Toolbar>
-        {!compact && (
-          <TableContainer sx={{ overflowX: "auto" }}>
-          <Table sx={{ minWidth: 640 }}>
-            <TableHead>
-              <TableRow>
-                <TableCell>{t("名称")}</TableCell>
-                <TableCell>
-                  {kind === "users"
-                    ? t("联系方式")
-                    : kind === "providers"
-                      ? t("标识 / 协议")
-                      : t("应用标识")}
-                </TableCell>
-                <TableCell>{t("状态")}</TableCell>
-                <TableCell sx={{ display: { xs: "none", md: "table-cell" } }}>
-                  {t("创建时间")}
-                </TableCell>
-                <TableCell align="right">{t("操作")}</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {rows.map((row) => (
-                <TableRow key={row.id} hover>
-                  <TableCell>
-                    <Stack
-                      direction="row"
-                      spacing={1.5}
-                      sx={{ alignItems: "center", minWidth: 0 }}
-                    >
-                      <Avatar
-                        variant={kind === "users" ? "circular" : "rounded"}
-                        src={row.avatar_url}
-                        sx={{
-                          width: 36,
-                          height: 36,
-                        }}
-                      >
-                        {(row.name || "?").slice(0, 1)}
-                      </Avatar>
-                      <Box sx={{ minWidth: 0 }}>
-                        <Typography
-                          component={RouterLink}
-                          to={`/dashboard/${kind}/${row.id}`}
-                          variant="subtitle2"
-                          sx={{
-                            display: "block",
-                            overflowWrap: "anywhere",
-                            "&:hover": { color: "primary.main" },
-                          }}
-                        >
-                          {row.name}
-                        </Typography>
-                        {row.description && (
-                          <Typography
-                            variant="caption"
-                            color="text.secondary"
-                            sx={{ display: "block", overflowWrap: "anywhere" }}
+            )}
+            <div className="list-filters">
+              <Box
+                component="form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  filter("q", query);
+                }}
+                sx={{ flex: 1, minWidth: 0 }}
+              >
+                <TextField
+                  fullWidth
+                  size="small"
+                  label={t(kind === "apps" ? "搜索应用" : "搜索用户")}
+                  placeholder={t(kind === "apps" ? "名称或标识" : "用户名")}
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  slotProps={{
+                    htmlInput: {
+                      "aria-label": t(
+                        kind === "apps" ? "搜索应用名称或标识" : "搜索用户",
+                      ),
+                    },
+                    input: {
+                      startAdornment: (
+                        <InputAdornment position="start">
+                          <IconButton
+                            type="submit"
+                            aria-label={t("查询")}
+                            title={t("查询")}
+                            size="small"
+                            edge="start"
                           >
-                            {row.description.slice(0, 45)}
-                          </Typography>
-                        )}
-                      </Box>
-                    </Stack>
-                  </TableCell>
-                  <TableCell>
-                    {kind === "users" ? (
-                      <>
-                        <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
-                          {row.email || t("未绑定邮箱")}
-                        </Typography>
-                        <Typography
-                          variant="caption"
-                          color="text.secondary"
-                          sx={{ display: "block" }}
-                        >
-                          {row.phone || t("未绑定手机")}
-                        </Typography>
-                      </>
-                    ) : (
-                      <Stack
-                        direction="row"
-                        spacing={1}
-                        sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}
-                      >
-                        <Typography
-                          variant="body2"
-                          sx={{ overflowWrap: "anywhere" }}
-                        >
-                          {row.code}
-                        </Typography>
-                        {row.protocol && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={providerKind(row.protocol)}
-                          />
-                        )}
-                      </Stack>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <Status value={row.status} />
-                  </TableCell>
-                  <TableCell
-                    sx={{
-                      display: { xs: "none", md: "table-cell" },
-                      color: "text.secondary",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {date(row.created_at)}
-                  </TableCell>
-                  <TableCell align="right">
-                    <RowActions row={row} kind={kind} />
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          </TableContainer>
-        )}
-        {compact && (
-          <Box>
-          {rows.map((row) => (
-            <Box
-              key={row.id}
-              sx={{
-                px: 2.5,
-                py: 2,
-                borderTop: 1,
-                borderColor: "divider",
-                "&:first-of-type": { borderTop: 0 },
-              }}
-            >
-              <Stack direction="row" spacing={1.5} sx={{ alignItems: "flex-start" }}>
-                <Avatar
-                  variant={kind === "users" ? "circular" : "rounded"}
-                  src={row.avatar_url}
-                  sx={{
-                    width: 36,
-                    height: 36,
+                            <SearchRounded fontSize="small" />
+                          </IconButton>
+                        </InputAdornment>
+                      ),
+                    },
                   }}
-                >
-                  {(row.name || "?").slice(0, 1)}
-                </Avatar>
-                <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Stack
-                    direction="row"
-                    spacing={1}
-                    sx={{ justifyContent: "space-between", alignItems: "flex-start" }}
-                  >
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography
-                        component={RouterLink}
-                        to={`/dashboard/${kind}/${row.id}`}
-                        variant="subtitle2"
-                        sx={{ display: "block", overflowWrap: "anywhere" }}
-                      >
-                        {row.name}
-                      </Typography>
-                      {row.description && (
-                        <Typography
-                          variant="caption"
-                          color="text.secondary"
-                          sx={{ display: "block", overflowWrap: "anywhere" }}
-                        >
-                          {row.description.slice(0, 45)}
-                        </Typography>
-                      )}
-                    </Box>
-                    <RowActions row={row} kind={kind} />
-                  </Stack>
-                  <Stack
-                    direction="row"
-                    spacing={1}
-                    sx={{ alignItems: "center", flexWrap: "wrap", gap: 1, mt: 1 }}
-                  >
-                    {kind === "users" ? (
-                      <Typography variant="body2" color="text.secondary">
-                        {row.email || t("未绑定邮箱")}
-                      </Typography>
-                    ) : (
-                      <>
-                        <Typography
-                          variant="body2"
-                          color="text.secondary"
-                          sx={{ overflowWrap: "anywhere" }}
-                        >
-                          {row.code}
-                        </Typography>
-                        {row.protocol && (
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={providerKind(row.protocol)}
-                          />
-                        )}
-                      </>
-                    )}
-                    <Status value={row.status} />
-                  </Stack>
-                  <Typography
-                    variant="caption"
-                    color="text.disabled"
-                    sx={{ display: "block", mt: 0.75 }}
-                  >
-                    {date(row.created_at)}
-                  </Typography>
-                </Box>
-              </Stack>
-            </Box>
-          ))}
-          </Box>
+                />
+              </Box>
+              <TextField
+                select
+                label={t("状态")}
+                size="small"
+                sx={{ minWidth: 112, flexShrink: 0 }}
+                value={params.get("status") || "all"}
+                onChange={(e) =>
+                  filter(
+                    "status",
+                    e.target.value === "all" ? "" : e.target.value,
+                  )
+                }
+              >
+                {[
+                  ["all", t("全部状态")],
+                  ["active", t("已启用")],
+                  ["disabled", t("已停用")],
+                  ...(kind === "users" ? [["locked", t("已锁定")]] : []),
+                ].map(([v, l]) => (
+                  <MenuItem key={v} value={v}>
+                    {t(l)}
+                  </MenuItem>
+                ))}
+              </TextField>
+            </div>
+          </div>
         )}
-        {!rows.length && <Empty />}
+        <DataList
+          label={t("{{0}}管理", { "0": t(names[kind]) })}
+          className="management-table"
+          emptyText={
+            params.has("q") || params.has("status") || pendingOnly
+              ? "暂无匹配记录"
+              : "暂无记录。"
+          }
+          rows={rows}
+          rowKey={(row) => row.id}
+          columns={[
+            {
+              label: t("名称"),
+              render: (row) => (
+                <ListIdentity
+                  name={row.name}
+                  secondary={
+                    kind === "apps" ? row.code : row.description.slice(0, 45)
+                  }
+                  to={`/dashboard/${kind}/${row.id}`}
+                  avatar={{
+                    src: row.avatar_url,
+                    variant: kind === "users" ? "circular" : "rounded",
+                  }}
+                />
+              ),
+            },
+            {
+              label:
+                kind === "users"
+                  ? t("联系方式")
+                  : kind === "providers"
+                    ? t("标识 / 协议")
+                    : t("描述"),
+              render: (row) =>
+                kind === "users" ? (
+                  <>
+                    <Typography variant="body2">
+                      {row.email || t("未绑定邮箱")}
+                    </Typography>
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      sx={{ display: "block" }}
+                    >
+                      {row.phone || t("未绑定手机")}
+                    </Typography>
+                  </>
+                ) : (
+                  <Stack
+                    direction="row"
+                    sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}
+                  >
+                    <Typography variant="body2">
+                      {kind === "apps" ? row.description || "—" : row.code}
+                    </Typography>
+                    {row.protocol && (
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={providerKind(row.protocol)}
+                      />
+                    )}
+                  </Stack>
+                ),
+            },
+            {
+              label: t("状态"),
+              render: (row) => (
+                <Stack
+                  direction="row"
+                  sx={{ alignItems: "center", flexWrap: "wrap", gap: 1 }}
+                >
+                  <Status value={row.status} />
+                  {kind === "apps" && (
+                    <AppRequestsLink
+                      appId={row.id}
+                      count={appRequests?.[row.id]}
+                    />
+                  )}
+                </Stack>
+              ),
+            },
+            { label: t("创建时间"), render: (row) => date(row.created_at) },
+          ]}
+          actions={(row) => <RowActions row={row} kind={kind} />}
+        />
+        {(params.has("q") || params.has("status") || pendingOnly) && (
+          <Button sx={{ mx: 2 }} onClick={() => navigate(location.pathname)}>
+            {t("清除筛选")}
+          </Button>
+        )}
         <PaginationFooter
           page={data.page || 1}
           totalPages={data.total_pages || 1}
           count={rows.length}
-          onChange={(pageNumber) => {
-            params.set("page", String(pageNumber));
-            navigate(`${location.pathname}?${params}`);
-          }}
         />
       </Card>
     </>
+  );
+}
+
+function AppRequestsLink({ appId, count }: { appId: string; count?: number }) {
+  if (!count) return null;
+  return (
+    <Chip
+      component={RouterLink}
+      to={appRequestsLink(appId)}
+      clickable
+      color="error"
+      variant="outlined"
+      size="small"
+      label={t("待审批 {{0}} 项", { "0": count })}
+    />
   );
 }
 

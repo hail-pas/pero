@@ -104,22 +104,23 @@ test("home and all main navigation routes render without runtime errors", async 
   await mock(page);
   await page.goto("/");
   const favicon = page.locator('link[rel="icon"]');
-  await expect(favicon).toHaveAttribute("type", "image/png");
+  await expect(favicon).toHaveAttribute("type", "image/svg+xml");
   const brandLogo = page
     .getByRole("link", { name: /^pero\s*\.$/ })
     .locator("img");
-  await expect(brandLogo).toHaveJSProperty(
-    "src",
-    await favicon.evaluate((link: HTMLLinkElement) => link.href),
+  const assetUrl = (url: string) => {
+    const { origin, pathname } = new URL(url);
+    return origin + pathname;
+  };
+  expect(assetUrl(await brandLogo.evaluate((image) => image.src))).toBe(
+    assetUrl(await favicon.evaluate((link: HTMLLinkElement) => link.href)),
   );
   await expect
     .poll(() =>
       brandLogo.evaluate((image: HTMLImageElement) => image.naturalWidth),
     )
     .toBeGreaterThan(0);
-  await expect(
-    page.getByRole("heading", { name: /用户中心/ }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: /用户中心/ })).toBeVisible();
   const filing = page.getByRole("link", { name: "渝ICP备2025069387号-1" });
   await expect(filing).toBeVisible();
   await expect(filing).toHaveAttribute("href", "https://beian.miit.gov.cn");
@@ -154,7 +155,7 @@ test("appearance follows the system, persists overrides and preserves form input
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto("/account/login");
   const canvas = page.locator("body");
-  await expect(canvas).toHaveCSS("background-color", "rgb(20, 26, 33)");
+  await expect(canvas).toHaveCSS("background-color", "rgb(19, 20, 31)");
   const username = page.getByRole("textbox", { name: "用户名", exact: true });
   await username.fill("member");
 
@@ -162,7 +163,9 @@ test("appearance follows the system, persists overrides and preserves form input
   await mock(otherTab);
   await otherTab.emulateMedia({ colorScheme: "light" });
   await otherTab.goto("/");
-  await expect(otherTab.getByRole("button", { name: "切换外观" })).toBeVisible();
+  await expect(
+    otherTab.getByRole("button", { name: "切换外观" }),
+  ).toBeVisible();
 
   const appearance = page.getByRole("button", { name: "切换外观" });
   await appearance.press("Enter");
@@ -172,7 +175,7 @@ test("appearance follows the system, persists overrides and preserves form input
   await page.keyboard.press("ArrowDown");
   await expect(page.getByRole("menuitemradio", { name: "浅色" })).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(canvas).toHaveCSS("background-color", "rgb(249, 250, 251)");
+  await expect(canvas).toHaveCSS("background-color", "rgb(246, 247, 251)");
   await expect(username).toHaveValue("member");
 
   await appearance.click();
@@ -183,31 +186,31 @@ test("appearance follows the system, persists overrides and preserves form input
   );
   await otherTab.goto("/account/profile");
   const avatar = otherTab.locator("main .MuiAvatar-root");
-  await expect(avatar).toHaveCSS("background-color", "rgb(37, 49, 60)");
-  await expect(avatar).toHaveCSS("color", "rgb(115, 186, 251)");
+  await expect(avatar).toHaveCSS("background-color", "rgb(37, 38, 58)");
+  await expect(avatar).toHaveCSS("color", "rgb(190, 175, 251)");
 
   await page.emulateMedia({ colorScheme: "light" });
   await page.reload();
-  await expect(canvas).toHaveCSS("background-color", "rgb(20, 26, 33)");
+  await expect(canvas).toHaveCSS("background-color", "rgb(19, 20, 31)");
 
   await appearance.click();
   await page.getByRole("menuitemradio", { name: "跟随系统" }).click();
-  await expect(canvas).toHaveCSS("background-color", "rgb(249, 250, 251)");
+  await expect(canvas).toHaveCSS("background-color", "rgb(246, 247, 251)");
   await expect(otherTab.locator("html")).toHaveAttribute(
     "data-color-scheme",
     "light",
   );
-  await expect(avatar).toHaveCSS("background-color", "rgb(208, 236, 254)");
-  await expect(avatar).toHaveCSS("color", "rgb(4, 33, 116)");
+  await expect(avatar).toHaveCSS("background-color", "rgb(238, 235, 255)");
+  await expect(avatar).toHaveCSS("color", "rgb(48, 34, 125)");
   await page.emulateMedia({ colorScheme: "dark" });
-  await expect(canvas).toHaveCSS("background-color", "rgb(20, 26, 33)");
+  await expect(canvas).toHaveCSS("background-color", "rgb(19, 20, 31)");
 });
 test("server search resets pagination and preserves filters", async ({
   page,
 }) => {
   await mock(page);
   await page.goto("/dashboard/apps?page=2&status=active");
-  const search = page.getByPlaceholder("搜索应用，按 Enter 查询");
+  const search = page.getByRole("searchbox", { name: "搜索应用名称或标识" });
   await search.fill("workspace");
   await search.press("Enter");
   await expect(page).toHaveURL(/status=active&q=workspace/);
@@ -254,12 +257,11 @@ test("workspace switches replace the old page without fading or moving its cards
     requestAnimationFrame(sample);
   });
   for (const [workspace, title, previous] of [
-    ["管理工作空间", "应用管理", "个人资料"],
-    ["个人工作空间", "个人资料", "应用管理"],
-    ["管理工作空间", "应用管理", "个人资料"],
+    ["管理控制台", "应用管理", "个人资料"],
+    ["返回个人中心", "个人资料", "应用管理"],
+    ["管理控制台", "应用管理", "个人资料"],
   ]) {
-    await page.getByRole("button", { name: "切换工作空间" }).click();
-    await page.getByRole("menuitem", { name: workspace, exact: true }).click();
+    await page.getByRole("link", { name: workspace, exact: true }).click();
     await expect(
       page.getByRole("heading", { name: title, exact: true }),
     ).toBeVisible();
@@ -412,7 +414,9 @@ test("login can retry when the OAuth redirect leaves the document unchanged", as
       ? route.fulfill({ json: { redirect: destination } })
       : route.fallback(),
   );
-  await page.route(`**${destination}`, (route) => route.fulfill({ status: 204 }));
+  await page.route(`**${destination}`, (route) =>
+    route.fulfill({ status: 204 }),
+  );
   await page.goto("/account/login");
   await page.locator('[name="identifier"]').fill("lin");
   await page.locator('[name="password"]').fill("Test123!");
@@ -426,7 +430,9 @@ test("login can retry when the OAuth redirect leaves the document unchanged", as
   await expect
     .poll(() =>
       page.evaluate(
-        () => document.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled,
+        () =>
+          document.querySelector<HTMLButtonElement>('button[type="submit"]')
+            ?.disabled,
       ),
     )
     .toBe(false);
@@ -444,6 +450,131 @@ test("forbidden response has a clear recoverable state", async ({ page }) => {
     page.getByRole("link", { name: "返回首页" }).first(),
   ).toBeVisible();
 });
+test("desktop icon rail keeps navigation usable independently of the mobile drawer", async ({
+  page,
+}) => {
+  await mock(page);
+  await page.goto("/account/profile");
+  const navigation = page.getByRole("navigation", { name: "主导航" });
+  const collapse = page.getByRole("button", { name: "折叠侧栏" });
+  const expand = page.getByRole("button", { name: "展开侧栏" });
+  const security = navigation.getByRole("link", { name: "账户安全" });
+  const securityLabel = security.getByText("账户安全", { exact: true });
+  await expect(navigation).toBeVisible();
+  await collapse.press("Enter");
+  await expect(expand).toHaveAttribute("aria-expanded", "false");
+  await expect(security).toBeVisible();
+  await expect(securityLabel).toBeHidden();
+  await expect
+    .poll(async () => (await page.getByRole("banner").boundingBox())?.x)
+    .toBe(64);
+  await security.hover();
+  await expect(page.getByRole("tooltip", { name: "账户安全" })).toBeVisible();
+  await security.press("Enter");
+  await expect(security).toHaveAttribute("aria-current", "page");
+
+  await page.reload();
+  await expect(expand).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "打开导航" }).click();
+  await expect(securityLabel).toBeVisible();
+  await navigation.getByRole("link", { name: "个人资料" }).click();
+  await expect(navigation).toBeHidden();
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expand.press("Enter");
+  await expect(collapse).toHaveAttribute("aria-expanded", "true");
+  await expect(securityLabel).toBeVisible();
+});
+test("profile panels share row and column edges as contact details grow", async ({
+  page,
+}) => {
+  await mock(page, {
+    "/account/profile": {
+      view: "ProfileView",
+      data: {
+        layout,
+        user: {
+          ...user,
+          pending_email_nonce: "pending",
+          pending_email_value: "long-address-for-verification@example.test",
+        },
+      },
+    },
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/account/profile");
+  const cards = page
+    .locator("main section")
+    .filter({ has: page.locator("h2") });
+  await expect(cards).toHaveCount(4);
+  const edges = () =>
+    cards.evaluateAll((panels) =>
+      panels.map((panel) => panel.getBoundingClientRect().toJSON()),
+    );
+  const [basic, contact, progress, security] = await edges();
+  expect(basic.top).toBe(contact.top);
+  expect(basic.bottom).toBe(contact.bottom);
+  expect(progress.top).toBe(security.top);
+  expect(progress.right).toBe(basic.right);
+  expect(security.left).toBe(contact.left);
+  expect(progress.top - basic.bottom).toBe(contact.left - basic.right);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const stacked = await edges();
+  for (const [index, card] of stacked.entries()) {
+    expect(card.left).toBe(stacked[0].left);
+    expect(card.right).toBe(stacked[0].right);
+    if (index) expect(card.top).toBeGreaterThan(stacked[index - 1].bottom);
+  }
+});
+
+test("expanded authenticator panel follows the login and recovery column", async ({
+  page,
+}) => {
+  await mock(page, {
+    "/account/security": {
+      view: "SecurityView",
+      data: {
+        layout,
+        enabled: true,
+        required: true,
+        codes: [],
+        providers: [],
+        readiness: { recovery_codes_remaining: 8 },
+      },
+    },
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/account/security");
+  const manage = page.getByRole("button", { name: "管理验证器" });
+  await manage.click();
+  await expect(manage).toHaveAttribute("aria-expanded", "true");
+  const panels = page.locator(".panel-grid section").filter({
+    has: page.getByRole("heading", {
+      name: /^(登录与恢复|双重验证已启用)$/,
+    }),
+  });
+  await expect(panels).toHaveCount(2);
+  for (const width of [1440, 1024, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect
+      .poll(() =>
+        panels.evaluateAll(([recovery, authenticator]) => {
+          const above = recovery.getBoundingClientRect();
+          const below = authenticator.getBoundingClientRect();
+          return (
+            below.left === above.left &&
+            below.width === above.width &&
+            below.top > above.bottom
+          );
+        }),
+      )
+      .toBe(true);
+  }
+});
+
 test("mobile layout has accessible navigation without horizontal overflow", async ({
   page,
 }) => {
@@ -451,9 +582,7 @@ test("mobile layout has accessible navigation without horizontal overflow", asyn
   await mock(page);
   await page.goto("/account/profile");
   await page.getByRole("button", { name: "打开导航" }).click();
-  await page.getByRole("button", { name: "切换工作空间" }).click();
-  await expect(page.getByRole("menu")).toHaveCount(1);
-  await page.keyboard.press("Escape");
+  await expect(page.getByRole("navigation", { name: "主导航" })).toBeVisible();
   await expect(page.getByRole("link", { name: "账户安全" })).toBeVisible();
   await page.getByRole("link", { name: "账户安全" }).click();
   await expect(
@@ -462,7 +591,7 @@ test("mobile layout has accessible navigation without horizontal overflow", asyn
   await page.getByRole("button", { name: "打开导航" }).click();
   await page.getByRole("link", { name: "管理控制台", exact: true }).click();
   await expect(page).toHaveURL(/\/dashboard$/);
-  await expect(page.getByRole("button", { name: "切换工作空间" })).toBeHidden();
+  await expect(page.getByRole("navigation", { name: "主导航" })).toBeHidden();
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -584,9 +713,9 @@ test("provider key activation addresses the key identifier and asks for confirma
         csrf_token: "csrf-test",
         provider: {
           id: "provider-1",
-          code: "corp",
-          name: "企业认证",
-          kind: "oidc",
+          code: "local",
+          name: "本地账户",
+          kind: "local",
           enabled: true,
         },
         keys: [
@@ -620,6 +749,23 @@ test("provider key activation addresses the key identifier and asks for confirma
   await page.getByRole("button", { name: "确认", exact: true }).click();
   await submitted;
 });
+test("disabling an application submits the target state", async ({ page }) => {
+  await mock(page);
+  await page.goto("/dashboard/apps/app-1");
+  await page.getByRole("button", { name: "停用", exact: true }).click();
+  const submitted = page.waitForRequest(
+    (req) =>
+      req.method() === "POST" &&
+      new URL(req.url()).pathname === "/dashboard/apps/app-1/set-enabled",
+  );
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "确认", exact: true })
+    .click();
+  const form = new URLSearchParams((await submitted).postData() ?? "");
+  expect(form.get("enabled")).toBe("false");
+  expect(form.get("csrf_token")).toBe("csrf-test");
+});
 test("application list formats timestamps in the selected language", async ({
   page,
 }) => {
@@ -637,14 +783,24 @@ test("application list formats timestamps in the selected language", async ({
     },
   });
   await page.goto("/dashboard/apps");
-  const dates = await page.evaluate((value) =>
-    ["zh-CN", "en"].map((locale) => new Date(value).toLocaleString(locale, {
-      dateStyle: "medium", timeStyle: "medium",
-    })), timestamp);
-  await expect(page.getByRole("cell", { name: dates[0], exact: true })).toBeVisible();
+  const dates = await page.evaluate(
+    (value) =>
+      ["zh-CN", "en"].map((locale) =>
+        new Date(value).toLocaleString(locale, {
+          dateStyle: "medium",
+          timeStyle: "medium",
+        }),
+      ),
+    timestamp,
+  );
+  await expect(
+    page.getByRole("cell", { name: dates[0], exact: true }),
+  ).toBeVisible();
   await page.getByRole("button", { name: "切换语言" }).click();
   await page.getByRole("menuitem", { name: /English/ }).click();
-  await expect(page.getByRole("cell", { name: dates[1], exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: dates[1], exact: true }),
+  ).toBeVisible();
   await expect(page.getByRole("link", { name: app.name })).toBeVisible();
 });
 
@@ -721,7 +877,10 @@ test("English forms, modals, validation and sign-in are fully localized", async 
   );
 });
 
-test("an open profile dialog updates its field labels and errors when another tab changes language", async ({ page, context }) => {
+test("an open profile dialog updates its field labels and errors when another tab changes language", async ({
+  page,
+  context,
+}) => {
   await mock(page);
   await page.route("**/account/profile/change-email", (route) =>
     route.fulfill({ status: 400, json: { error: "same_email" } }),
@@ -731,17 +890,29 @@ test("an open profile dialog updates its field labels and errors when another ta
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("新邮箱").fill(user.email);
   await dialog.getByRole("button", { name: "保存更改" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText("新邮箱不能与当前邮箱相同");
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "新邮箱不能与当前邮箱相同",
+  );
 
   const otherTab = await context.newPage();
   await mock(otherTab);
   await otherTab.goto("/");
   await otherTab.getByRole("button", { name: "切换语言" }).click();
   await otherTab.getByRole("menuitem", { name: /English/ }).click();
-  await expect(dialog.getByRole("heading", { name: "Change Email" })).toBeVisible();
+  await expect(
+    dialog.getByRole("heading", { name: "Change Email" }),
+  ).toBeVisible();
   await expect(dialog.getByLabel("New Email")).toHaveValue(user.email);
-  await expect(dialog.getByRole("alert")).toHaveText("New email must be different from current email");
-  await expect.poll(async () => (await context.cookies()).find((cookie) => cookie.name === "pero_lang")?.value).toBe("en");
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "New email must be different from current email",
+  );
+  await expect
+    .poll(
+      async () =>
+        (await context.cookies()).find((cookie) => cookie.name === "pero_lang")
+          ?.value,
+    )
+    .toBe("en");
   await otherTab.close();
 });
 test("language is available on mobile and errors from the backend use the selected language", async ({
@@ -912,7 +1083,7 @@ test("social login shows provider names and keeps wrapped links clickable", asyn
   expect((await partnerSso.boundingBox())!.y).toBeGreaterThan(
     (await google.boundingBox())!.y,
   );
-  await page.getByRole("link", { name: "忘记密码？" }).focus();
+  await page.getByRole("link", { name: "创建账户" }).focus();
   await page.keyboard.press("Tab");
   await expect(google).toBeFocused();
   await page.route(/\/sso\/social\/partner\/login\?/, (route) =>
@@ -1233,7 +1404,8 @@ test("security pages preserve confirmations, ownership contracts and event filte
     .click();
   await page.goto("/account/identities");
   const linkedIcon = page
-    .getByRole("heading", { name: "GitHub" })
+    .getByRole("table", { name: "关联账号" })
+    .getByRole("rowheader", { name: "GitHub" })
     .locator("img");
   await expect(linkedIcon).toHaveAttribute("src", /^data:image\/svg\+xml[,;]/);
   const bindProvider = page.getByRole("button", {
@@ -1423,8 +1595,26 @@ test("notification operations filter records and confirm safe retries", async ({
           row,
           { ...row, id: "delivery-2", status: "delivered", can_retry: false },
         ],
-        logout_rows: [{ ...row, id: "logout-1", identifier: "app-client", last_error: "signing_unavailable", can_retry: false }],
-        sync_rows: [{ ...row, id: "sync-1", identifier: "app-client", user_id: "u1", kind: "account.updated", last_error: "invalid_endpoint", can_retry: false }],
+        logout_rows: [
+          {
+            ...row,
+            id: "logout-1",
+            identifier: "app-client",
+            last_error: "signing_unavailable",
+            can_retry: false,
+          },
+        ],
+        sync_rows: [
+          {
+            ...row,
+            id: "sync-1",
+            identifier: "app-client",
+            user_id: "u1",
+            kind: "account.updated",
+            last_error: "invalid_endpoint",
+            can_retry: false,
+          },
+        ],
         page: 1,
         total_pages: 2,
       },
@@ -1460,7 +1650,9 @@ test("notification operations filter records and confirm safe retries", async ({
   await expect(page.getByText("账户资料已更新")).toBeVisible();
   await page.getByRole("button", { name: "切换语言" }).click();
   await page.getByRole("menuitem", { name: /English/ }).click();
-  await expect(page.getByText("Notification signing is unavailable")).toBeVisible();
+  await expect(
+    page.getByText("Notification signing is unavailable"),
+  ).toBeVisible();
   await expect(page.getByText("Account profile updated")).toBeVisible();
   await expect(page.getByText("Invalid notification endpoint")).toBeVisible();
 });
@@ -1699,7 +1891,7 @@ test("slow navigation and refresh preserve the current page and mounted workspac
   release();
   await expect(page).toHaveURL(/\/account\/security$/);
   await expect(
-    page.getByRole("heading", { name: "设置验证器", exact: true }),
+    page.getByRole("heading", { name: "启用双重验证", exact: true }),
   ).toBeVisible();
   expect(
     await page.evaluate(
@@ -2122,6 +2314,7 @@ for (const refreshFirst of [true, false]) {
       });
     });
     await page.goto("/account/security");
+    await page.getByRole("button", { name: "管理验证器" }).click();
     await page.getByLabel("验证器验证码").fill("123456");
     const refreshStarted = page.waitForRequest(
       (r) => r.method() === "GET" && r.url().endsWith("/account/security"),
@@ -2258,8 +2451,7 @@ test("admin workspace MFA can restart an expired challenge", async ({
     });
   });
   await page.goto("/account/profile");
-  await page.getByRole("button", { name: "切换工作空间" }).click();
-  await page.getByRole("menuitem", { name: "管理工作空间" }).click();
+  await page.getByRole("link", { name: "管理控制台", exact: true }).click();
   await expect(page.getByText("完成双重验证后继续。")).toBeVisible();
   const code = page.getByLabel("验证器验证码");
   const verify = page.getByRole("button", { name: "验证并继续" });
@@ -2426,9 +2618,7 @@ test("first administrator enrollment can refresh expired proof and resume its de
   await expect(
     page.getByText("fresh-enrollment-secret", { exact: true }),
   ).toBeVisible();
-  await expect(page.getByRole("button", { name: "切换工作空间" })).toHaveCount(
-    0,
-  );
+  await expect(page.getByRole("button", { name: "账户菜单" })).toHaveCount(0);
 });
 
 test("recovery retries clear previous success before reporting a new failure", async ({

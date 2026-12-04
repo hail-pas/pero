@@ -1,7 +1,7 @@
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
 use uuid::Uuid;
 
-use crate::db::entity::users;
+use crate::db::entity::{password_reset_tokens as prt, users};
 use crate::db::enums::UserStatus;
 use crate::service::password::PasswordIdentityService;
 use crate::state::app::AppState;
@@ -10,6 +10,7 @@ pub enum PasswordResetError {
     MissingToken,
     InvalidToken,
     TokenAlreadyUsed,
+    RateLimited,
     PasswordMismatch,
     InvalidPassword(String),
     Internal,
@@ -21,6 +22,7 @@ impl PasswordResetError {
             Self::MissingToken => "missing_token",
             Self::InvalidToken => "invalid_token",
             Self::TokenAlreadyUsed => "token_already_used",
+            Self::RateLimited => "rate_limited",
             Self::PasswordMismatch => "password_mismatch",
             Self::InvalidPassword(msg) => msg.as_str(),
             Self::Internal => "internal_error",
@@ -130,11 +132,13 @@ impl<'a> AccountService<'a> {
         &self,
         token: &str,
     ) -> Result<bool, PasswordResetError> {
-        self.verify_password_reset_token(token)?;
-        self.reset_token_is_usable(token).await
+        Ok(self.usable_reset_token(token).await?.is_some())
     }
 
-    pub fn verify_password_reset_token(&self, token: &str) -> Result<Uuid, PasswordResetError> {
+    async fn usable_reset_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(Uuid, String)>, PasswordResetError> {
         if token.is_empty() {
             return Err(PasswordResetError::MissingToken);
         }
@@ -149,7 +153,26 @@ impl<'a> AccountService<'a> {
             return Err(PasswordResetError::InvalidToken);
         }
 
-        Uuid::parse_str(&claims.sub).map_err(|_| PasswordResetError::InvalidToken)
+        let user = Uuid::parse_str(&claims.sub).map_err(|_| PasswordResetError::InvalidToken)?;
+        let hash = pero_utils::crypto::sha256_hex(token);
+        let usable = prt::Entity::find()
+            .inner_join(users::Entity)
+            .filter(prt::Column::UserId.eq(user))
+            .filter(prt::Column::TokenHash.eq(&hash))
+            .filter(prt::Column::ConsumedAt.is_null())
+            .filter(prt::Column::ExpiresAt.gt(time::OffsetDateTime::now_utc()))
+            .filter(users::Column::DeletedAt.is_null())
+            .filter(users::Column::Status.eq(UserStatus::Active))
+            .select_only()
+            .column(prt::Column::Id)
+            .into_tuple::<Uuid>()
+            .one(&self.state.db)
+            .await
+            .map_err(|e| {
+                tracing::error!(%e, "Reset token lookup failed");
+                PasswordResetError::Internal
+            })?;
+        Ok(usable.map(|_| (user, hash)))
     }
 
     pub async fn reset_password(
@@ -158,7 +181,25 @@ impl<'a> AccountService<'a> {
         new_password: &str,
         confirm_password: &str,
     ) -> Result<(), PasswordResetError> {
-        let user_id = self.verify_password_reset_token(token)?;
+        use pero_cache_redis::{
+            RateLimitError, enforce_rate_limit, rate_limit_key::rl_reset_submit,
+        };
+
+        let (user_id, token_hash) = self
+            .usable_reset_token(token)
+            .await?
+            .ok_or(PasswordResetError::TokenAlreadyUsed)?;
+        let key = rl_reset_submit
+            .key(&user_id.to_string())
+            .map_err(|_| PasswordResetError::Internal)?;
+        match enforce_rate_limit(&self.state.cache, &key, 5).await {
+            Ok(()) => {}
+            Err(RateLimitError::Denied { .. }) => return Err(PasswordResetError::RateLimited),
+            Err(RateLimitError::Redis(error)) => {
+                tracing::error!(%error, "Password reset rate limit unavailable");
+                return Err(PasswordResetError::Internal);
+            }
+        }
 
         if new_password != confirm_password {
             return Err(PasswordResetError::PasswordMismatch);
@@ -167,12 +208,6 @@ impl<'a> AccountService<'a> {
         if let Err(e) = self.state.config.password.validate_password(new_password) {
             return Err(PasswordResetError::InvalidPassword(e));
         }
-
-        self.ensure_active_user(user_id).await?;
-
-        let token_hash = pero_utils::crypto::sha256_hex(token);
-
-        use crate::db::entity::password_reset_tokens as prt;
 
         let hash_result = PasswordIdentityService::hash_password(new_password)
             .await
@@ -239,10 +274,6 @@ impl<'a> AccountService<'a> {
             PasswordResetError::Internal
         })?;
 
-        crate::service::contact::invalidate_contact_credentials(&txn, user_id, None)
-            .await
-            .map_err(|_| PasswordResetError::Internal)?;
-
         if let Err(e) =
             crate::service::session::SessionService::revoke_all_login_state_for_user_in_db(
                 &txn,
@@ -264,34 +295,5 @@ impl<'a> AccountService<'a> {
         }
 
         Ok(())
-    }
-
-    async fn reset_token_is_usable(&self, token: &str) -> Result<bool, PasswordResetError> {
-        let now = time::OffsetDateTime::now_utc();
-        let token_hash = pero_utils::crypto::sha256_hex(token);
-        let token = crate::db::entity::password_reset_tokens::Entity::find()
-            .filter(crate::db::entity::password_reset_tokens::Column::TokenHash.eq(token_hash))
-            .filter(crate::db::entity::password_reset_tokens::Column::ConsumedAt.is_null())
-            .filter(crate::db::entity::password_reset_tokens::Column::ExpiresAt.gt(now))
-            .one(&self.state.db)
-            .await
-            .map_err(|e| {
-                tracing::error!("Reset token lookup error: {e}");
-                PasswordResetError::Internal
-            })?;
-        Ok(token.is_some())
-    }
-
-    async fn ensure_active_user(&self, user_id: Uuid) -> Result<(), PasswordResetError> {
-        match users::Entity::find_by_id(user_id).one(&self.state.db).await {
-            Ok(Some(user)) if user.deleted_at.is_none() && user.status == UserStatus::Active => {
-                Ok(())
-            }
-            Ok(_) => Err(PasswordResetError::InvalidToken),
-            Err(e) => {
-                tracing::error!("Reset password user lookup error: {e}");
-                Err(PasswordResetError::Internal)
-            }
-        }
     }
 }

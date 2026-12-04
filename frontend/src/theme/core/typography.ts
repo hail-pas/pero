@@ -18,11 +18,10 @@ import { themeConfig } from "../theme-config";
  */
 export type FontStyleExtend = {
   fontWeightSemiBold: CSSObject["fontWeight"];
-  fontSecondaryFamily: CSSObject["fontFamily"];
 };
 
-export type ResponsiveFontSizesInput = Partial<Record<Breakpoint, number>>;
-export type ResponsiveFontSizesResult = Record<string, { fontSize: string }>;
+type ResponsiveFontSizesInput = Partial<Record<Breakpoint, number>>;
+type ResponsiveFontSizesResult = Record<string, { fontSize: string }>;
 
 const defaultMuiTheme = getTheme();
 
@@ -46,23 +45,19 @@ function responsiveFontSizes(
 
 // ----------------------------------------------------------------------
 
-// Latin text uses the Minimal typefaces; CJK text falls back to the platform's
-// native UI fonts so mixed copy keeps consistent weight and rhythm.
+// Use platform UI fonts for CJK characters that DM Sans does not cover.
 const cjkFallback =
   '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-const primaryFont = `${setFont(themeConfig.fontFamily.primary).replace(/,\s*sans-serif$/, "")}, ${cjkFallback}`;
-const secondaryFont = `${setFont(themeConfig.fontFamily.secondary).replace(/,\s*sans-serif$/, "")}, ${cjkFallback}`;
+const fontFamily = `${setFont(themeConfig.fontFamily).replace(/,\s*sans-serif$/, "")}, ${cjkFallback}`;
 
 export const typography: TypographyVariantsOptions = {
-  fontFamily: primaryFont,
-  fontSecondaryFamily: secondaryFont,
+  fontFamily,
   fontWeightLight: "300",
   fontWeightRegular: "400",
   fontWeightMedium: "500",
   fontWeightSemiBold: "600",
   fontWeightBold: "700",
   h1: {
-    fontFamily: secondaryFont,
     fontWeight: 800,
     lineHeight: 1.08,
     letterSpacing: "-0.03em",
@@ -70,7 +65,6 @@ export const typography: TypographyVariantsOptions = {
     ...responsiveFontSizes({ sm: 52, md: 58, lg: 64 }),
   },
   h2: {
-    fontFamily: secondaryFont,
     fontWeight: 800,
     lineHeight: 1.16,
     letterSpacing: "-0.025em",
@@ -78,7 +72,6 @@ export const typography: TypographyVariantsOptions = {
     ...responsiveFontSizes({ sm: 40, md: 44, lg: 48 }),
   },
   h3: {
-    fontFamily: secondaryFont,
     fontWeight: 700,
     lineHeight: 1.25,
     letterSpacing: "-0.02em",

@@ -1,5 +1,6 @@
 //! Platform super-administrator organization listing and recovery operations.
 use crate::{
+    config::DASHBOARD_PAGE_SIZE,
     service::tenant_admin as svc,
     state::app::AppState,
     web::{
@@ -21,18 +22,27 @@ pub async fn list(
     admin: AdminContext,
     Query(filter): Query<svc::Filter>,
 ) -> Response {
-    let rows = match svc::list(&s.db, &filter).await {
+    let (rows, pending_count) = match tokio::try_join!(
+        svc::list(&s.db, &filter),
+        svc::pending_app_request_count(&s.db),
+    ) {
         Ok(v) => v,
         Err(e) => return util::management_response(Err(e)),
     };
-    let pending = match svc::pending_app_requests(&s.db).await {
+    let pending_total_pages = (pending_count as u64).div_ceil(DASHBOARD_PAGE_SIZE);
+    let pending_page = filter
+        .pending_page
+        .unwrap_or(1)
+        .clamp(1, pending_total_pages.max(1));
+    let pending = match svc::pending_app_requests(&s.db, pending_page).await {
         Ok(v) => v,
         Err(e) => return util::management_response(Err(e)),
     };
     let page = AdminPage::new(&s, jar, admin);
     util::view_response(
         "TenantAdminView",
-        serde_json::json!({"layout":page.layout,"csrf_token":page.csrf_token,"tenants":rows,"pending_requests":pending}),
+        serde_json::json!({"layout":page.layout,"csrf_token":page.csrf_token,"tenants":rows,
+            "pending_requests":pending,"pending_page":pending_page,"pending_total_pages":pending_total_pages}),
         page.jar,
     )
 }
@@ -136,6 +146,7 @@ pub async fn app_grant(
 
 #[derive(Deserialize)]
 pub struct Review {
+    request_id: Uuid,
     csrf_token: String,
     action: String,
 }
@@ -155,6 +166,6 @@ pub async fn review_application(
         _ => return pero_api_axum::json_error("invalid_request"),
     };
     util::management_response(
-        svc::review_app_request(&s.db, &admin.actor(&s), id, app, approve).await,
+        svc::review_app_request(&s.db, &admin.actor(&s), id, app, f.request_id, approve).await,
     )
 }

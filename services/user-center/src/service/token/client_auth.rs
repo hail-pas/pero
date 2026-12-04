@@ -15,7 +15,10 @@ impl TokenService<'_> {
             .lock_shared()
             .one(db)
             .await
-            .map_err(|_| TokenEndpointError::error(OAuth2ErrorCode::ServerError))?;
+            .map_err(|error| {
+                tracing::error!(%error, "Client policy check unavailable");
+                TokenEndpointError::error(OAuth2ErrorCode::TemporarilyUnavailable)
+            })?;
         if current.as_ref() != Some(authenticated) {
             return Err(TokenEndpointError::unauthorized(
                 "Client policy changed; authenticate again",
@@ -76,10 +79,8 @@ impl TokenService<'_> {
             }
         }
 
-        if matches!(
-            form.grant_type.as_str(),
-            "authorization_code" | "refresh_token"
-        ) && !client.grant_types.contains(&form.grant_type)
+        if crate::service::client::SUPPORTED_GRANT_TYPES.contains(&form.grant_type.as_str())
+            && !client.grant_types.contains(&form.grant_type)
         {
             return Err(TokenEndpointError::error(
                 OAuth2ErrorCode::UnauthorizedClient,

@@ -42,11 +42,13 @@ pub async fn lock_devices<C: ConnectionTrait>(
     app: Uuid,
     sso: Option<Uuid>,
 ) -> Result<(), DbErr> {
-    db.query_all_raw(Statement::from_sql_and_values(
+    db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT id FROM app_sessions WHERE user_id=$1 AND app_id=$2
-         AND ($3::uuid IS NULL OR sso_session_id=$3) AND revoked_at IS NULL
-         ORDER BY id FOR UPDATE",
+        "SELECT count(*) FROM (
+             SELECT id FROM app_sessions WHERE user_id=$1 AND app_id=$2
+               AND ($3::uuid IS NULL OR sso_session_id=$3) AND revoked_at IS NULL
+             ORDER BY id FOR UPDATE
+         ) locked",
         [user.into(), app.into(), sso.into()],
     ))
     .await?;
@@ -194,9 +196,11 @@ pub async fn prune<C: ConnectionTrait>(
     limit: i32,
     idle_ttl: u64,
 ) -> Result<(), DbErr> {
-    db.query_all_raw(Statement::from_sql_and_values(
+    db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT id FROM app_sessions WHERE app_id=$1 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
+        "SELECT count(*) FROM (
+             SELECT id FROM app_sessions WHERE app_id=$1 AND revoked_at IS NULL ORDER BY id FOR UPDATE
+         ) locked",
         [app.into()],
     ))
     .await?;
@@ -273,14 +277,18 @@ pub async fn revoke_device<C: ConnectionTrait>(
     user: Uuid,
     device: Uuid,
     reason: &str,
-) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "UPDATE app_sessions SET revoked_at=clock_timestamp(),revoke_reason=$3
+) -> Result<(), super::ManagementError> {
+    let changed = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE app_sessions SET revoked_at=clock_timestamp(),revoke_reason=$3
          WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL",
-        [device.into(), user.into(), reason.into()],
-    ))
-    .await?;
+            [device.into(), user.into(), reason.into()],
+        ))
+        .await?;
+    if changed.rows_affected() == 0 {
+        return Err(super::ManagementError::Invalid("not_found"));
+    }
     Ok(())
 }
 

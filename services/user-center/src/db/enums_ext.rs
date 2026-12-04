@@ -13,6 +13,16 @@ pero_db_seaorm::enum_from_str!(crate::db::enums::KeyAlgorithm { "RS256" => Rs256
 pero_db_seaorm::enum_from_str!(crate::db::enums::KeyUse { "sig" => Sig, "enc" => Enc });
 pero_db_seaorm::enum_from_str!(crate::db::enums::OauthClientType { "confidential" => Confidential, "public" => Public });
 
+impl From<bool> for crate::db::enums::CommonStatus {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Active
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 impl crate::db::enums::IdentityProviderKind {
     pub fn is_social(&self) -> bool {
         matches!(self, Self::Oauth2 | Self::Oidc | Self::Wechat)

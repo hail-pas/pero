@@ -7,7 +7,10 @@ use super::adapter::{
 };
 use super::helper::{int_field, str_field};
 
-pub struct OAuth2Adapter;
+pub enum OAuth2Adapter {
+    OAuth2,
+    Oidc,
+}
 
 #[async_trait]
 impl SocialProviderAdapter for OAuth2Adapter {
@@ -61,10 +64,7 @@ impl SocialProviderAdapter for OAuth2Adapter {
             .json()
             .map_err(|e| e.to_string())?;
 
-        let access_token = json
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .map(String::from)
+        let access_token = str_field(&json, "access_token")
             .ok_or_else(|| "no access_token in response".to_owned())?;
 
         Ok(TokenResult {
@@ -86,15 +86,19 @@ impl SocialProviderAdapter for OAuth2Adapter {
                 http::HeaderValue::from_static("Pero/1.0"),
             )
             .bearer_auth(&token_result.access_token)
+            .map_err(|e| e.to_string())?
             .send()
             .await
             .map_err(|e| e.to_string())?
             .json()
             .map_err(|e| e.to_string())?;
 
-        let sub = str_field(&json, "sub")
-            .or_else(|| int_field(&json, "id"))
-            .unwrap_or_default();
+        let subject = str_field(&json, "sub");
+        let sub = match self {
+            Self::Oidc => subject,
+            Self::OAuth2 => subject.or_else(|| int_field(&json, "id")),
+        }
+        .ok_or_else(|| "missing userinfo subject".to_owned())?;
 
         let name = str_field(&json, "name")
             .or_else(|| str_field(&json, "display_name"))

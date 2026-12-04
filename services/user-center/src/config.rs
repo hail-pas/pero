@@ -8,8 +8,11 @@ use pero_validate_core::{Validatable, ValidationResult};
 use serde::Deserialize;
 
 pub const ENCRYPT_KEY_CONFIG_KEY: &str = "app.encrypt_key";
-pub const SYSTEM_APP_CODE: &str = "user-center";
 pub const DASHBOARD_PAGE_SIZE: u64 = 20;
+
+pub(crate) fn page_number(page: Option<u64>) -> u64 {
+    page.unwrap_or(1).clamp(1, 1_000_000)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseExtras {
@@ -339,7 +342,7 @@ impl NotificationConfig {
                     && !c.from.is_empty()
             }),
             "email" | "phone" => {
-                !self.bearer_token.is_empty()
+                pero_http_client_core::is_bearer_token(self.bearer_token.expose_secret())
                     && pero_utils::redirect::validate_provider_endpoint_uri(&self.endpoint).is_ok()
             }
             _ => false,
@@ -380,6 +383,7 @@ impl SmtpConfig {
         Ok(builder.build())
     }
 }
+
 impl Validatable for NotificationConfig {
     fn validate(&self) -> ValidationResult {
         Ok(())
@@ -486,6 +490,9 @@ mod notification_tests {
         config.endpoint = "https://notifications.example.test/notify".into();
         assert!(config.available("email"));
         assert!(config.available("phone"));
+        config.bearer_token = SecretString::new("invalid token");
+        assert!(!config.available("email"));
+        assert!(!config.available("phone"));
     }
 
     #[test]

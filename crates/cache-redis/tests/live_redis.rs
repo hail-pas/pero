@@ -57,20 +57,14 @@ async fn redis_atomic_limits_take_expiry_and_recovery() {
             .collect::<Vec<_>>(),
         vec![42]
     );
-    // Server pause models temporary unavailability without restarting another process.
-    store
-        .command(
-            "CLIENT",
-            &[
-                CommandArg::str("PAUSE"),
-                CommandArg::from(3000i64),
-                CommandArg::str("ALL"),
-            ],
-        )
-        .await
-        .unwrap();
+    // A blocking read on our empty key delays only this test connection.
     let started = std::time::Instant::now();
-    assert!(store.get(key.clone()).await.is_err());
+    assert!(
+        store
+            .command("BLPOP", &[CommandArg::str(key.as_str()), 3i64.into()])
+            .await
+            .is_err()
+    );
     assert!(started.elapsed() < Duration::from_millis(2000));
     tokio::time::sleep(Duration::from_millis(2200)).await;
     store.set(key.clone(), &7).await.unwrap();

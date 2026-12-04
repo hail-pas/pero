@@ -20,7 +20,7 @@ if not issuer.startswith("https://"):
     raise ValueError("OIDC_ISSUER must use HTTPS")
 jwks = jwt.PyJWKClient(issuer.rstrip("/") + "/api/oauth2/jwks", lifespan=60)
 store = redis.Redis.from_url(os.environ["REDIS_URL"])
-prefix = "rp:" + client_id + ":"
+prefix = f"rp:{json.dumps([issuer, client_id])}:"
 events = {
     "sync.requested", "account.updated", "account.status_changed",
     "account.deleted", "membership.granted", "membership.revoked",
@@ -60,22 +60,22 @@ def synchronize():
         return "invalid event token", 400
 
     try:
-        # Serialize fetch + apply by subject, so concurrent requests cannot apply stale snapshots.
-        with store.lock(prefix + "sync-lock:" + sub, timeout=30, blocking_timeout=0):
-            seen = prefix + "sync-event:" + jti
-            if store.exists(seen):
+        account = prefix + "account:" + sub
+        seen = prefix + "sync-event:" + jti
+        with store.pipeline() as transaction:
+            # Reject a stale snapshot if another delivery commits during the fetch.
+            transaction.watch(account, seen)
+            if transaction.exists(seen):
                 return "", 200
             body = urlencode({"sub": sub, "client_id": client_id, "client_secret": client_secret}).encode()
             with http.open(Request(issuer.rstrip("/") + "/api/accounts/sync", data=body), timeout=10) as response:
                 snapshot = json.load(response)
             if snapshot["sub"] != sub or not isinstance(snapshot["active"], bool):
                 return "invalid snapshot", 503
-            # Replace this transaction with your local DB transaction. Commit the account
-            # projection and the consumed jti together; never use email to merge accounts.
-            with store.pipeline(transaction=True) as transaction:
-                transaction.set(prefix + "account:" + sub, json.dumps(snapshot))
-                transaction.set(seen, "1", ex=172800)
-                transaction.execute()
+            transaction.multi()
+            transaction.set(account, json.dumps(snapshot))
+            transaction.set(seen, "1", ex=172800)
+            transaction.execute()
     except (HTTPError, URLError, TimeoutError, ValueError, KeyError, redis.RedisError):
         return "synchronization unavailable", 503
     return "", 200

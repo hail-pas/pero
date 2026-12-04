@@ -23,12 +23,6 @@ pub struct ServerConfig {
     pub cors: CorsConfig,
 }
 
-impl ServerConfig {
-    pub fn unknown_ip_placeholder() -> &'static str {
-        "__unknown_ip__"
-    }
-}
-
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -109,7 +103,7 @@ impl Default for CorsConfig {
                 "x-request-id".to_owned(),
             ],
             allow_credentials: false,
-            expose_headers: vec!["x-request-id".to_owned(), "x-process-time".to_owned()],
+            expose_headers: vec!["x-request-id".to_owned(), "x-process-time-ms".to_owned()],
             max_age_secs: Some(3600),
         }
     }

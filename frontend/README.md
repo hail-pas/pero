@@ -1,6 +1,6 @@
 # Pero frontend
 
-React + TypeScript 7 + Vite 8 + MUI 9. Visual foundations come from [Minimal Free](https://free.minimals.cc/) and its [MIT source](https://github.com/minimal-ui-kit/material-kit-react) (package version 3.0.0, retrieved 2026-10-22). `src/theme`, `src/components/label`, `src/components/svg-color`, and navbar SVGs retain that design system; see `LICENSE.minimal.md`. Numeric border-radius casts adapt upstream code to the installed MUI types.
+React + TypeScript 7 + Vite 8 + MUI 9. Visual foundations come from [Minimal Free](https://free.minimals.cc/) and its [MIT source](https://github.com/minimal-ui-kit/material-kit-react) (package version 3.0.0, retrieved 2026-10-22). `src/theme` and `src/components/label` retain that design system under `LICENSE.minimal.md`. Numeric border-radius casts adapt upstream code to the installed MUI types.
 
 ## Development
 

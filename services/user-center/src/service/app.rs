@@ -126,16 +126,12 @@ pub async fn update(
     permissions::app(&txn, &access, id, P::AppsManage).await?;
 
     let old = editable(&txn, id).await?;
-    if (old.tenant_mode != input.tenant_mode
-        || old.organization_access != input.organization_access
-        || old.organization_auto_access != input.organization_auto_access)
-        && !access.super_admin
-    {
-        return Err(ManagementError::Invalid("forbidden"));
-    }
     let changed = old.tenant_mode != input.tenant_mode
         || old.organization_access != input.organization_access
         || old.organization_auto_access != input.organization_auto_access;
+    if changed && !access.super_admin {
+        return Err(ManagementError::Invalid("forbidden"));
+    }
     if old.tenant_mode != input.tenant_mode && input.tenant_mode == "organization" {
         super::application_request::close(&txn, None, Some(id)).await?;
     }
@@ -173,20 +169,21 @@ pub async fn update(
     Ok(())
 }
 
-pub async fn toggle_status(
+pub async fn set_enabled(
     db: &DatabaseConnection,
     actor: &Actor,
     id: uuid::Uuid,
+    enabled: bool,
 ) -> Result<(), ManagementError> {
     let txn = db.begin().await?;
     let access = permissions::authorize(&txn, actor).await?;
     permissions::app(&txn, &access, id, P::AppsManage).await?;
 
     let app = editable(&txn, id).await?;
-    let status = match app.status {
-        CommonStatus::Active => CommonStatus::Disabled,
-        CommonStatus::Disabled => CommonStatus::Active,
-    };
+    let status = CommonStatus::from(enabled);
+    if app.status == status {
+        return Ok(());
+    }
     let mut active: apps::ActiveModel = app.into();
     active.status = Set(status.clone());
     active.updated_at = Set(time::OffsetDateTime::now_utc());

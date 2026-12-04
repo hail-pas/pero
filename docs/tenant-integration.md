@@ -14,7 +14,7 @@ SSO 会话只关联用户；切换空间必须重新授权，Refresh Token 不�
 
 每个组织有独立成员上限 `max_members`（初始值 100，平台超级管理员可设置 1–100000）。包含 Owner/Admin/Member 的**有效成员**；不把已移除成员计入。组织状态为 active 且有效成员数小于上限时才能邀请；接受邀请时在组织锁下再次校验，防止并发超额。降低上限不会删除或降级已有成员；超过上限只阻止新增成员，保留已有成员操作。已发送但未接受的邀请在名额用尽后不能使用，需释放名额或增加上限。成员上限变更会触发 `tenant.membership.changed` 同步提示，下游可重新读取 `/api/tenants/sync` 获取最新 `max_members`，但不会因此使现有登录令牌失效。
 
-管理员邀请仅由 Owner 创建、替换和撤销；Admin 可以管理普通成员邀请，但不能通过重新邀请覆盖尚有效的管理员邀请。
+管理员邀请仅由 Owner 创建、替换和撤销；Admin 可以管理普通成员邀请，但不能通过重新邀请覆盖尚有效的管理员邀请。 邀请人退出、被移除或降级后，其已失去签发权限的待处理邀请同步撤销。
 
 ## 组织生命周期
 
@@ -46,7 +46,7 @@ SSO 会话只关联用户；切换空间必须重新授权，Refresh Token 不�
 | GET | `/tenants` | 列出自己的空间，返回 `{rows}` |
 | POST | `/tenants` | 提交 `{name, slug}` 创建组织，成功返回 HTTP 201 和 `{"id":"<tenant-uuid>"}` |
 | GET | `/tenants/{id}` | 获取当前组织信息 |
-| GET | `/tenants/{id}/members` | 列出成员 |
+| GET | `/tenants/{id}/members` | 分页列出有效成员。可传 `member_page`（从 1 开始）和 `member_q`（用户名或昵称），每页 20 人。返回 `rows`、`total`、`page`、`total_pages` 和 `q` |
 | GET / POST | `/tenants/{id}/invitations` | 查看最近 100 条邀请 / 邀请成员：`{email,role}` |
 | POST | `/tenants/{id}/invitations/{invitation}/revoke` | 撤销待接受邀请 |
 | POST | `/tenants/{id}/members/{user}` | 提交 `{action}` 改变角色或移除成员，值为 `owner`、`admin`、`member` 或 `remove`，仍受操作者的治理权限限制 |
@@ -102,7 +102,7 @@ UserInfo 与 Access Token introspection 返回当前 `tenant_id`、`tenant_kind`
 
 ## 组织应用申请
 
-Owner 可在 `/account/tenants/{id}` 查看组织适用的应用，对 `organization_access=restricted` 的应用申请准入或撤回待审申请。平台超级管理员在 `/dashboard/tenants/{id}` 批准或拒绝申请，批准与组织应用准入变更在同一事务内完成；仍保留原有平台直接授权入口。每个组织/应用保留一条当前申请记录，拒绝后可以再次申请。停用组织、禁用应用或已开通应用均不允许再提交新申请。
+Owner 可在 `/account/tenants/{id}` 查看组织适用的应用，对 `organization_access=restricted` 的应用申请准入或撤回待审申请。平台超级管理员在 `/dashboard/tenants/{id}` 批准或拒绝申请，批准与组织应用准入变更在同一事务内完成。平台也可直接授权。每个组织与应用组合保留一条当前申请记录，拒绝后可以再次申请。已开通的应用无需再次申请。提交申请、批准申请与直接开通均要求组织与应用处于启用状态。停用期间，Owner 仍可撤回待审申请，平台超级管理员仍可拒绝申请或撤销已有授权。
 
 当用户依据注册策略取得应用的个人准入后，原先来自组织自动准入的用户应用资格将升级为显式准入；此后可以按应用租户模式进入个人空间。被管理员明确撤销的准入不会经此流程被隐式恢复。
 

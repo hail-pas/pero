@@ -7,7 +7,7 @@ use crate::{
     state::app::AppState,
 };
 use pero_utils::oauth::jwt::{self, AccessTokenClaims};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 
 pub struct ActiveAccess {
     pub claims: AccessTokenClaims,
@@ -23,11 +23,18 @@ pub async fn active_access(
     state: &AppState,
     token: &str,
 ) -> Result<Option<ActiveAccess>, sea_orm::DbErr> {
+    active_access_in(&state.db, &state.config, token).await
+}
+
+pub(crate) async fn active_access_in<C: ConnectionTrait>(
+    db: &C,
+    config: &crate::config::AppConfig,
+    token: &str,
+) -> Result<Option<ActiveAccess>, sea_orm::DbErr> {
     let Ok(kid) = jwt::decode_jwt_kid(token) else {
         return Ok(None);
     };
-    let Some(key) =
-        crate::db::helper::signing_key::find_verification_key_by_kid(&state.db, &kid).await?
+    let Some(key) = crate::db::helper::signing_key::find_verification_key_by_kid(db, &kid).await?
     else {
         return Ok(None);
     };
@@ -37,14 +44,14 @@ pub async fn active_access(
     let Some(client) = oauth_clients::Entity::find()
         .filter(oauth_clients::Column::Identifier.eq(&unverified.aud))
         .filter(oauth_clients::Column::Status.eq(CommonStatus::Active))
-        .one(&state.db)
+        .one(db)
         .await?
     else {
         return Ok(None);
     };
     let Ok(claims) = jwt::verify_access_token(
         token,
-        &state.config.oidc.issuer,
+        &config.oidc.issuer,
         &client.identifier,
         &key.public_key_pem,
     ) else {
@@ -53,7 +60,7 @@ pub async fn active_access(
     let Ok(id) = uuid::Uuid::parse_str(&claims.sub) else {
         return Ok(None);
     };
-    let Some(user) = users::Entity::find_by_id(id).one(&state.db).await? else {
+    let Some(user) = users::Entity::find_by_id(id).one(db).await? else {
         return Ok(None);
     };
     if user.deleted_at.is_some()
@@ -62,7 +69,7 @@ pub async fn active_access(
     {
         return Ok(None);
     }
-    let Some(access) = super::access::active_app_access(&state.db, id, client.app_id).await? else {
+    let Some(access) = super::access::active_app_access(db, id, client.app_id).await? else {
         return Ok(None);
     };
     if access.token_version != claims.access_version {
@@ -72,8 +79,7 @@ pub async fn active_access(
         let Ok(tenant_id) = uuid::Uuid::parse_str(raw) else {
             return Ok(None);
         };
-        let Some(ctx) =
-            super::tenant_context::active(&state.db, id, client.app_id, tenant_id).await?
+        let Some(ctx) = super::tenant_context::active(db, id, client.app_id, tenant_id).await?
         else {
             return Ok(None);
         };
@@ -86,7 +92,7 @@ pub async fn active_access(
         Some(ctx)
     } else {
         let app = crate::db::entity::apps::Entity::find_by_id(client.app_id)
-            .one(&state.db)
+            .one(db)
             .await?;
         if !app.is_some_and(|app| app.system) {
             return Ok(None);
@@ -101,7 +107,7 @@ pub async fn active_access(
         return Ok(None);
     };
     let Some(sso_id) = super::app_session::sso_for_client(
-        &state.db,
+        db,
         sid,
         id,
         client.id,
@@ -114,12 +120,12 @@ pub async fn active_access(
     };
     let Some(session) = crate::db::helper::session::app_query(
         time::OffsetDateTime::now_utc(),
-        state.config.sso.session_idle_ttl_seconds,
+        config.sso.session_idle_ttl_seconds,
         client.app_id,
     )
     .filter(sso_sessions::Column::Id.eq(sso_id))
     .filter(sso_sessions::Column::UserId.eq(id))
-    .one(&state.db)
+    .one(db)
     .await?
     else {
         return Ok(None);

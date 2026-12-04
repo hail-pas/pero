@@ -8,12 +8,22 @@ pub async fn extract_session(
     state: &AppState,
     jar: &CookieJar,
 ) -> Result<Option<SsoSession>, StatusCode> {
+    Ok(extract_account(state, jar, true)
+        .await?
+        .map(|(session, _)| session))
+}
+
+pub(super) async fn extract_account(
+    state: &AppState,
+    jar: &CookieJar,
+    record_activity: bool,
+) -> Result<Option<(SsoSession, crate::db::entity::users::Model)>, StatusCode> {
     let Some(cookie) = jar.get(&state.config.sso.session_cookie_name) else {
         return Ok(None);
     };
     state
         .session_service()
-        .validate(cookie.value())
+        .validate_account(cookie.value(), record_activity)
         .await
         .map_err(|error| {
             tracing::error!(%error, "Session validation unavailable");
@@ -42,29 +52,15 @@ pub(crate) async fn extract_browser_account(
     )>,
     StatusCode,
 > {
-    use crate::db::{
-        entity::{sso_sessions, users},
-        enums::UserStatus,
-        helper::session::valid_query,
-    };
-    use sea_orm::{ColumnTrait, QueryFilter};
     let Some(cookie) = jar.get(&state.config.sso.session_cookie_name) else {
         return Ok(None);
     };
-    let row = valid_query(
-        time::OffsetDateTime::now_utc(),
-        state.config.sso.session_idle_ttl_seconds,
-    )
-    .filter(sso_sessions::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(cookie.value())))
-    .find_also_related(users::Entity)
-    .one(&state.db)
-    .await
-    .map_err(|e| {
-        tracing::error!(error=%e,"Browser session lookup unavailable");
-        StatusCode::SERVICE_UNAVAILABLE
-    })?;
-    Ok(row.and_then(|(s, u)| {
-        u.filter(|u| u.deleted_at.is_none() && u.status == UserStatus::Active)
-            .map(|u| (s, u))
-    }))
+    state
+        .session_service()
+        .browser_account(cookie.value())
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Browser session lookup unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })
 }

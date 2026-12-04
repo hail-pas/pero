@@ -41,6 +41,7 @@ pub struct Params {
 }
 #[derive(Deserialize)]
 pub struct Input {
+    request_id: Option<Uuid>,
     csrf_token: String,
     token: String,
     action: String,
@@ -271,7 +272,7 @@ pub async fn post(
         };
     }
     if matches!(input.action.as_str(), "join" | "withdraw") {
-        let result = application_action(&state, &session, &request, &input.action).await;
+        let result = application_action(&state, &session, &request, &input).await;
         match result {
             Ok(true) => {}
             Ok(false) => return get(State(state), jar, Query(Params { token: input.token })).await,
@@ -344,7 +345,7 @@ async fn application_action(
     state: &AppState,
     session: &SsoSession,
     request: &authorization_requests::Model,
-    action: &str,
+    input: &Input,
 ) -> Result<bool, crate::service::ManagementError> {
     use crate::service::ManagementError as Error;
     if request.diagnostic_session_id.is_some() {
@@ -358,8 +359,8 @@ async fn application_action(
             crate::service::oauth::OAuthError::Internal(error) => Error::Credential(error),
             _ => Error::Invalid("enrollment_unavailable"),
         })?;
-    if action == "withdraw" {
-        application_request::withdraw(state, session, request.app_id).await?;
+    if input.action == "withdraw" {
+        application_request::withdraw(state, session, request.app_id, input.request_id).await?;
         return Ok(false);
     }
     if let Some(tenant) = request.tenant_id

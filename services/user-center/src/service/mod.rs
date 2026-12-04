@@ -9,6 +9,7 @@ pub mod app_session;
 pub mod application_request;
 pub mod client;
 pub mod contact;
+mod delivery;
 pub mod enrollment;
 pub mod integration;
 pub mod keys;

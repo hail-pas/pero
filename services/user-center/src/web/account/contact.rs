@@ -2,11 +2,13 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 
+use crate::service::ManagementError;
 use crate::service::contact::{ContactChannel, ContactError, ContactVerificationService};
 use crate::service::security::RecentAuthPolicy;
 use crate::state::app::AppState;
 use crate::web::session::extract_session;
-use pero_api_axum::{json_ok, json_ok_with_data, json_ok_with_error};
+use crate::web::util;
+use pero_api_axum::{json_error, json_ok, json_ok_with_data};
 
 use super::mfa::{pending_session_target, pending_target, redirect_to};
 
@@ -77,7 +79,7 @@ pub async fn verify_contact(
     axum::Form(form): axum::Form<VerifyContactNonceForm>,
 ) -> Response {
     if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_ok_with_error("invalid_csrf");
+        return json_error("invalid_csrf");
     }
 
     let session = match extract_session(&state, &jar).await {
@@ -178,12 +180,12 @@ pub async fn cancel_contact(
     axum::Form(form): axum::Form<CancelContactForm>,
 ) -> Response {
     if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_ok_with_error("invalid_csrf");
+        return json_error("invalid_csrf");
     }
 
     let session = match extract_session(&state, &jar).await {
         Ok(Some(s)) => s,
-        Ok(None) => return json_ok_with_error("unauthorized"),
+        Ok(None) => return contact_error_response(&ContactError::Unauthorized),
         Err(status) => return status.into_response(),
     };
 
@@ -201,12 +203,12 @@ async fn send_current_contact_verification(
     channel: ContactChannel,
 ) -> Response {
     if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_ok_with_error("invalid_csrf");
+        return json_error("invalid_csrf");
     }
 
     let session = match extract_session(state, &jar).await {
         Ok(Some(s)) => s,
-        Ok(None) => return json_ok_with_error("unauthorized"),
+        Ok(None) => return contact_error_response(&ContactError::Unauthorized),
         Err(status) => return status.into_response(),
     };
 
@@ -220,21 +222,21 @@ async fn change_contact(
     channel: ContactChannel,
 ) -> Response {
     if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_ok_with_error("invalid_csrf");
+        return json_error("invalid_csrf");
     }
 
     let new_value = form.value.trim().to_owned();
     if new_value.is_empty() {
-        return json_ok_with_error(required_error(channel));
+        return json_error(required_error(channel));
     }
 
     if !channel.is_valid_format(&new_value) {
-        return json_ok_with_error(format_error(channel));
+        return json_error(format_error(channel));
     }
 
     let session = match extract_session(state, &jar).await {
         Ok(Some(s)) => s,
-        Ok(None) => return json_ok_with_error("unauthorized"),
+        Ok(None) => return contact_error_response(&ContactError::Unauthorized),
         Err(status) => return status.into_response(),
     };
 
@@ -289,18 +291,8 @@ fn format_error(channel: ContactChannel) -> &'static str {
 
 fn contact_error_response(e: &ContactError) -> Response {
     let code = match e {
-        ContactError::Unauthorized => {
-            return (
-                axum::http::StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({"error":"unauthorized"})),
-            )
-                .into_response();
-        }
-        ContactError::ReauthenticationRequired => {
-            return crate::web::util::management_response(Err(
-                crate::service::ManagementError::Invalid("reauth_required"),
-            ));
-        }
+        ContactError::Unauthorized => "unauthorized",
+        ContactError::ReauthenticationRequired => "reauth_required",
         ContactError::ServiceUnavailable | ContactError::SendFailed => {
             return crate::web::util::dependency_error("Contact verification unavailable");
         }
@@ -313,5 +305,5 @@ fn contact_error_response(e: &ContactError) -> Response {
         ContactError::InvalidCode => "invalid_code",
         ContactError::CodeExpired => "code_expired",
     };
-    json_ok_with_error(code)
+    util::management_response(Err(ManagementError::Invalid(code)))
 }

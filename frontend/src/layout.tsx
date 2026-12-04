@@ -1,61 +1,93 @@
-import { can, isSuper } from "./permissions";
+import { FilingLink } from "./components/filing-link";
 import {
   AdminPanelSettingsOutlined,
+  ApartmentOutlined,
+  AppsOutlined,
+  ArrowOutwardRounded,
   AssignmentOutlined,
-  GridViewOutlined,
-  NotificationsOutlined,
-  PeopleOutlined,
-  PersonAddAltOutlined,
-  VerifiedUserOutlined,
-  DevicesOutlined,
-  HistoryOutlined,
-  LinkOutlined,
-  FactCheckOutlined,
+  ChevronRightRounded,
   DashboardOutlined,
+  DevicesOutlined,
+  FactCheckOutlined,
   FingerprintOutlined,
+  GroupOutlined,
+  HistoryOutlined,
   HomeOutlined,
+  InboxOutlined,
   KeyboardArrowDownRounded,
+  LinkOutlined,
   LogoutOutlined,
+  MenuOpenRounded,
   MenuRounded,
+  NotificationsOutlined,
+  PersonAddAltOutlined,
   PersonOutlined,
   ShieldOutlined,
+  VerifiedUserOutlined,
 } from "@mui/icons-material";
 import {
   Avatar,
   Box,
   Button,
-  Divider,
   Drawer,
   IconButton,
   List,
   ListItemButton,
-  ListItemIcon,
-  ListItemText,
   Menu,
   MenuItem,
   Stack,
+  Tooltip,
   Typography,
   useMediaQuery,
 } from "@mui/material";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link as RouterLink, useLocation } from "react-router-dom";
-import logoUrl from "./assets/logo.png";
-import type { UserLayout } from "./contracts";
+import logoUrl from "./assets/logo.svg?no-inline";
+import type { ApprovalSummary, UserLayout } from "./contracts";
 import { t, useLocale } from "./i18n";
 import { LanguageSwitcher } from "./language-switcher";
+import { can, canReviewAppRequests, isSuper } from "./permissions";
 import { ThemeSwitcher } from "./theme-switcher";
 
-const sidebarWidth = 272;
-const headerHeight = 72;
+const sidebarWidth = 226;
+const collapsedSidebarWidth = 64;
+const sidebarInset = 1.875;
+const navIconSize = 18;
+const sidebarCollapsedKey = "pero.sidebarCollapsed";
+const headerHeight = 65;
+const motionMedia = "@media (prefers-reduced-motion: no-preference)";
+const reducedMotionMedia = "@media (prefers-reduced-motion: reduce)";
+const sidebarMotion = "var(--sidebar-layout-motion, 0ms)";
+const sidebarTooltipSlots = {
+  popper: {
+    sx: {
+      [reducedMotionMedia]: {
+        "&, & .MuiTooltip-tooltip": { transition: "none !important" },
+      },
+    },
+  },
+} as const;
+const sidebarLabel = {
+  [motionMedia]: { transition: "opacity 150ms var(--ease-out) 50ms" },
+  "[data-sidebar-collapsed] &": {
+    opacity: 0,
+    visibility: "hidden",
+    [motionMedia]: {
+      transition: "opacity 90ms var(--ease-out), visibility 0s 90ms",
+    },
+  },
+} as const;
 
-type NavLink = readonly [path: string, label: string, icon: React.ReactNode];
+type NavLink = readonly [path: string, label: string, icon: ReactNode];
+type NavGroup = readonly [label: string, links: readonly NavLink[]];
 
-const accountGroups: readonly (readonly [string, readonly NavLink[]])[] = [
+const accountGroups: readonly NavGroup[] = [
   [
     "账户",
     [
       ["/account/profile", "个人资料", <PersonOutlined />],
-      ["/account/tenants", "我的空间与组织", <PeopleOutlined />],
+      ["/account/tenants", "我的空间与组织", <GroupOutlined />],
+      ["/account/requests", "我的申请与邀请", <FactCheckOutlined />],
     ],
   ],
   [
@@ -76,14 +108,21 @@ const accountGroups: readonly (readonly [string, readonly NavLink[]])[] = [
   ],
 ];
 
-const adminGroups: readonly (readonly [string, readonly NavLink[]])[] = [
+const adminGroups: readonly NavGroup[] = [
+  [
+    "管理控制台",
+    [
+      ["/dashboard", "管理概览", <DashboardOutlined />],
+      ["/dashboard/apps", "应用管理", <AppsOutlined />],
+      ["/dashboard/approvals", "访问审批", <InboxOutlined />],
+    ],
+  ],
   [
     "平台",
     [
+      ["/dashboard/users", "用户管理", <GroupOutlined />],
+      ["/dashboard/tenants", "租户管理", <ApartmentOutlined />],
       ["/dashboard/admins", "管理员", <AdminPanelSettingsOutlined />],
-      ["/dashboard/apps", "应用管理", <GridViewOutlined />],
-      ["/dashboard/tenants", "租户管理", <PeopleOutlined />],
-      ["/dashboard/users", "用户管理", <PeopleOutlined />],
       ["/dashboard/providers", "身份提供方", <FingerprintOutlined />],
     ],
   ],
@@ -100,11 +139,14 @@ const adminGroups: readonly (readonly [string, readonly NavLink[]])[] = [
 
 function permitted(layout: UserLayout | undefined, path: string) {
   if (!layout?.can_access_dashboard) return false;
-  if (isSuper(layout)) return true;
-  if (path === "/dashboard/tenants") return false;
+  if (isSuper(layout) || path === "/dashboard") return true;
+  if (path === "/dashboard/approvals") return canReviewAppRequests(layout);
   if (path === "/dashboard/apps")
-    return Object.values(layout.admin_access?.app_grants || {}).some((p) =>
-      p.includes("apps.read"),
+    return (
+      layout.has_visible_apps ??
+      Object.values(layout.admin_access?.app_grants ?? {}).some((grants) =>
+        grants.includes("apps.read"),
+      )
     );
   const permissions: Record<string, string> = {
     "/dashboard/users": "users.read",
@@ -116,324 +158,378 @@ function permitted(layout: UserLayout | undefined, path: string) {
   return can(layout, permissions[path]);
 }
 
-function pageTitle(pathname: string, admin: boolean) {
-  const groups = admin ? adminGroups : accountGroups;
-  for (const [, links] of groups)
-    for (const [path, label] of links)
-      if (pathname === path || pathname.startsWith(`${path}/`)) return t(label);
-  return admin ? t("管理控制台") : t("个人中心");
+function currentPage(pathname: string, path: string) {
+  if (pathname === path) return true;
+  if (
+    path === "/account/security" &&
+    ["/account/change-password", "/account/reauth"].includes(pathname)
+  )
+    return true;
+  return path !== "/dashboard" && pathname.startsWith(path + "/");
 }
 
-export function Brand() {
+export function Brand({
+  sidebar = false,
+  iconOnly = false,
+}: {
+  sidebar?: boolean;
+  iconOnly?: boolean;
+}) {
   useLocale();
   return (
     <Stack
       component={RouterLink}
       to="/"
+      aria-label={iconOnly ? "Pero" : undefined}
       direction="row"
       spacing={1.25}
       sx={{
         alignItems: "center",
-        color: "text.primary",
-        transition: "opacity .15s ease",
-        "&:hover": { opacity: 0.78 },
+        width: "fit-content",
+        maxWidth: sidebar ? "100%" : undefined,
+        color: sidebar ? "#fff" : "text.primary",
       }}
     >
       <Box
         component="img"
         src={logoUrl}
         alt=""
-        sx={{ width: 30, height: 30 }}
+        width={sidebar ? 35 : 30}
+        height={sidebar ? 35 : 30}
       />
-      <Typography
-        variant="h5"
-        sx={{ fontFamily: "inherit", fontWeight: 700, letterSpacing: "-.02em" }}
-      >
-        pero
-        <Box component="span" sx={{ color: "primary.main" }}>
-          .
-        </Box>
-      </Typography>
+      <Box sx={sidebar ? { ...sidebarLabel, whiteSpace: "nowrap" } : undefined}>
+        <Typography
+          component="span"
+          sx={{
+            display: "block",
+            fontSize: sidebar ? 25 : 20,
+            fontWeight: 760,
+            letterSpacing: "-.05em",
+            lineHeight: 1.05,
+          }}
+        >
+          {sidebar ? (
+            "Pero"
+          ) : (
+            <>
+              pero
+              <Box component="span" sx={{ color: "primary.main" }}>
+                .
+              </Box>
+            </>
+          )}
+        </Typography>
+        {sidebar && (
+          <Typography
+            component="span"
+            variant="caption"
+            sx={{ display: "block", mt: 0.5, color: "var(--sidebar-text)" }}
+          >
+            {t("身份认证中心")}
+          </Typography>
+        )}
+      </Box>
     </Stack>
   );
 }
 
-function NavList({
-  groups,
-  pathname,
-  onNavigate,
+const navItem = {
+  minHeight: 40,
+  px: 1.5,
+  gap: 1.25,
+  borderRadius: 1,
+  color: "var(--sidebar-text)",
+  overflow: "hidden",
+  "& > .MuiSvgIcon-root": {
+    fontSize: navIconSize,
+    flexShrink: 0,
+    // Offset the changing sidebar inset to keep the icon on the rail's axis.
+    "#workspace-sidebar &": { translate: "-4px 0" },
+    "#workspace-sidebar[data-sidebar-collapsed] &": { translate: "3px 0" },
+    [motionMedia]: { transition: `translate ${sidebarMotion}` },
+  },
+  "&:hover": { bgcolor: "var(--sidebar-hover)", color: "#fff" },
+  "&.Mui-selected, &.Mui-selected:hover": {
+    bgcolor: "var(--sidebar-selected)",
+    color: "#f4f0ff",
+    "& > .MuiSvgIcon-root": { color: "#c6b9ff" },
+  },
+} as const;
+
+function SidebarLink({
+  to,
+  label,
+  icon,
+  iconOnly,
+  selected,
+  count = 0,
+  trailingIcon,
+  onClick,
 }: {
-  groups: readonly (readonly [string, readonly NavLink[]])[];
-  pathname: string;
-  onNavigate: () => void;
+  to: string;
+  label: string;
+  icon: ReactNode;
+  iconOnly: boolean;
+  selected?: boolean;
+  count?: number;
+  trailingIcon?: ReactNode;
+  onClick: () => void;
 }) {
-  useLocale();
+  const name = count
+    ? `${label} · ${t("待审批 {{0}} 项", { "0": count })}`
+    : label;
   return (
-    <List disablePadding sx={{ flex: 1, overflowY: "auto", px: 1.5 }}>
-      {groups.map(([group, links]) => (
-        <Box key={group} component="li" sx={{ listStyle: "none" }}>
+    <Tooltip
+      title={iconOnly ? name : ""}
+      placement="right"
+      slotProps={sidebarTooltipSlots}
+    >
+      <ListItemButton
+        component={RouterLink}
+        to={to}
+        onClick={onClick}
+        selected={selected}
+        aria-current={selected ? "page" : undefined}
+        aria-label={name}
+        sx={navItem}
+      >
+        {icon}
+        <Box
+          sx={(theme) => ({
+            ...sidebarLabel,
+            display: "flex",
+            alignItems: "center",
+            gap: navItem.gap,
+            flex: 1,
+            minWidth: 0,
+            "#workspace-sidebar &": {
+              // Keep the expanded wrapping width while the row clips and fades.
+              minWidth: `calc(${sidebarWidth - navIconSize}px - ${theme.spacing(2 * (sidebarInset + navItem.px) + navItem.gap)})`,
+            },
+          })}
+        >
           <Typography
-            component="div"
-            variant="overline"
-            color="text.disabled"
-            sx={{
-              px: 1.25,
-              mt: 2.5,
-              mb: 0.75,
-              fontSize: 11,
-              letterSpacing: ".08em",
-              lineHeight: 1.6,
-            }}
+            variant="body2"
+            sx={{ flex: 1, fontWeight: selected ? 700 : 550 }}
           >
-            {t(group)}
+            {label}
           </Typography>
-          <List disablePadding>
-            {links.map(([to, label, icon]) => {
-              const selected =
-                pathname === to ||
-                pathname.startsWith(`${to}/`) ||
-                (to === "/dashboard/apps" &&
-                  pathname.startsWith("/dashboard/apps"));
-              return (
-                <ListItemButton
-                  key={to}
-                  component={RouterLink}
-                  to={to}
-                  onClick={onNavigate}
-                  selected={selected}
-                  aria-current={selected ? "page" : undefined}
-                  sx={{
-                    minHeight: 40,
-                    px: 1.25,
-                    mb: 0.25,
-                    color: "text.secondary",
-                    "& .MuiListItemIcon-root": { color: "text.disabled" },
-                    "&:hover": {
-                      bgcolor: "action.hover",
-                      color: "text.primary",
-                      "& .MuiListItemIcon-root": { color: "text.secondary" },
-                    },
-                    "&.Mui-selected": {
-                      bgcolor: (theme) =>
-                        theme.alpha(theme.vars.palette.primary.main, 0.08),
-                      color: "primary.main",
-                      "& .MuiListItemIcon-root": { color: "primary.main" },
-                      "&:hover": {
-                        bgcolor: (theme) =>
-                          theme.alpha(theme.vars.palette.primary.main, 0.12),
-                      },
-                    },
-                  }}
-                >
-                  <ListItemIcon sx={{ minWidth: 32 }}>
-                    <Box
-                      component="span"
-                      sx={{
-                        display: "inline-flex",
-                        "& svg": { fontSize: 20 },
-                      }}
-                    >
-                      {icon}
-                    </Box>
-                  </ListItemIcon>
-                  <ListItemText
-                    primary={t(label)}
-                    slotProps={{
-                      primary: {
-                        sx: {
-                          fontSize: 14,
-                          fontWeight: selected ? 600 : 500,
-                          lineHeight: 1.5,
-                        },
-                      },
-                    }}
-                  />
-                </ListItemButton>
-              );
-            })}
-          </List>
+          {!!count && (
+            <Box
+              component="span"
+              sx={{
+                flexShrink: 0,
+                bgcolor: "#35314d",
+                color: "#e0d6ff",
+                borderRadius: 0.625,
+                px: 0.875,
+                fontSize: 12,
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {count}
+            </Box>
+          )}
+          {trailingIcon}
         </Box>
-      ))}
-    </List>
+        {!!count && (
+          <Box
+            component="span"
+            aria-hidden="true"
+            sx={{
+              position: "absolute",
+              top: 6,
+              right: 6,
+              width: 6,
+              height: 6,
+              borderRadius: "50%",
+              bgcolor: "#c6b9ff",
+              opacity: iconOnly ? 1 : 0,
+              [motionMedia]: { transition: "opacity 120ms var(--ease-out)" },
+            }}
+          />
+        )}
+      </ListItemButton>
+    </Tooltip>
   );
 }
 
 export function Layout({
   layout,
+  approvals,
   children,
   onLogout,
 }: {
-  layout?: UserLayout;
-  children: React.ReactNode;
+  layout: UserLayout;
+  approvals?: ApprovalSummary;
+  children: ReactNode;
   onLogout: () => void;
 }) {
   useLocale();
+  const { pathname, key } = useLocation();
+  const desktop = useMediaQuery((theme) => theme.breakpoints.up("md"));
+  const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const [open, setOpen] = useState(false);
-  const [workspaceAnchor, setWorkspaceAnchor] = useState<HTMLElement | null>(
-    null,
-  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(sidebarCollapsedKey) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const iconOnly = desktop && sidebarCollapsed;
+  const closeDrawer = () => setOpen(false);
+  const sidebarToggleLabel = t(sidebarCollapsed ? "展开侧栏" : "折叠侧栏");
+  function toggleSidebar() {
+    const collapsed = !sidebarCollapsed;
+    setSidebarCollapsed(collapsed);
+    try {
+      localStorage.setItem(sidebarCollapsedKey, String(collapsed));
+    } catch {}
+  }
   const [accountAnchor, setAccountAnchor] = useState<HTMLElement | null>(null);
-  const { pathname, key: locationKey } = useLocation();
-  const desktop = useMediaQuery((theme) => theme.breakpoints.up("lg"));
   useEffect(() => {
     setOpen(false);
-    setWorkspaceAnchor(null);
     setAccountAnchor(null);
-  }, [locationKey, desktop]);
+  }, [key, desktop]);
+
   const admin = pathname.startsWith("/dashboard");
   const groups = (admin ? adminGroups : accountGroups)
     .map(
-      ([group, links]) =>
+      ([label, links]) =>
         [
-          group,
-          links.filter(([path]) => (admin ? permitted(layout, path) : true)),
+          label,
+          links.filter(([path]) => !admin || permitted(layout, path)),
         ] as const,
     )
-    .filter(([, links]) => links.length > 0);
-  const name = layout?.user_name || t("我的账户");
-  const title = pageTitle(pathname, admin);
-  const nav = (
-    <Stack sx={{ height: "100%", width: "100%" }}>
-      <Stack
-        direction="row"
+    .filter(([, links]) => links.length);
+  const section = t(admin ? "管理控制台" : "个人中心");
+  const title = groups
+    .flatMap(([, links]) => links)
+    .find(([path]) => currentPage(pathname, path))?.[1];
+  const name = layout.user_name || layout.user_username || t("我的账户");
+  const pending =
+    Object.values(approvals?.apps ?? {}).reduce(
+      (sum, count) => sum + count,
+      0,
+    ) +
+    (approvals?.registrations ?? 0) +
+    (approvals?.tenants ?? 0);
+
+  const sidebar = (
+    <Stack
+      sx={{
+        height: "100%",
+        px: iconOnly ? 1 : sidebarInset,
+        pt: 3.125,
+        pb: 2,
+        color: "var(--sidebar-text)",
+        [motionMedia]: { transition: `padding-inline ${sidebarMotion}` },
+      }}
+    >
+      <Box
         sx={{
-          alignItems: "center",
-          height: headerHeight,
-          px: 3,
-          flexShrink: 0,
-          borderBottom: 1,
-          borderColor: "divider",
+          // Center the logo in the narrow rail without changing its flex alignment.
+          pl: iconOnly ? "6.5px" : 1,
+          pb: 3.5,
+          [motionMedia]: { transition: `padding-left ${sidebarMotion}` },
         }}
       >
-        <Brand />
-      </Stack>
-      <Box sx={{ px: 2, pt: 2, pb: 0.5 }}>
-        <Stack
-          direction="row"
-          spacing={1.5}
-          component="button"
-          type="button"
-          onClick={(e) => setWorkspaceAnchor(e.currentTarget)}
-          aria-label={t("切换工作空间")}
-          aria-haspopup="menu"
-          aria-expanded={!!workspaceAnchor}
-          sx={{
-            alignItems: "center",
-            width: 1,
-            p: 1.25,
-            background: "transparent",
-            border: 1,
-            borderColor: "divider",
-            textAlign: "left",
-            cursor: "pointer",
-            borderRadius: 1.5,
-            color: "text.primary",
-            font: "inherit",
-            transition: "background-color .15s ease, border-color .15s ease",
-            "&:hover": {
-              bgcolor: "rgba(145,158,171,.04)",
-              borderColor: "rgba(145,158,171,.28)",
-            },
-          }}
-        >
-          <Avatar
-            src={layout?.user_avatar_url}
-            sx={{
-              width: 36,
-              height: 36,
-            }}
-          >
-            {name.slice(0, 1)}
-          </Avatar>
-          <Box sx={{ minWidth: 0, flex: 1 }}>
-            <Typography variant="subtitle2" noWrap>
-              {name}
-            </Typography>
-            <Typography variant="caption" color="text.secondary" noWrap>
-              {admin ? t("管理工作空间") : t("个人工作空间")}
-            </Typography>
-          </Box>
-          <KeyboardArrowDownRounded
-            sx={{ fontSize: 18, color: "text.secondary" }}
-          />
-        </Stack>
-        <Menu
-          anchorEl={workspaceAnchor}
-          open={!!workspaceAnchor}
-          onClose={() => setWorkspaceAnchor(null)}
-          slotProps={{ paper: { sx: { minWidth: 230 } } }}
-        >
-          <MenuItem
-            component={RouterLink}
-            to="/account/profile"
-            selected={!admin}
-            onClick={() => {
-              setWorkspaceAnchor(null);
-              setOpen(false);
-            }}
-          >
-            {t("个人工作空间")}
-          </MenuItem>
-          {layout?.can_access_dashboard && (
-            <MenuItem
-              component={RouterLink}
-              to="/dashboard"
-              selected={admin}
-              onClick={() => {
-                setWorkspaceAnchor(null);
-                setOpen(false);
+        <Brand sidebar iconOnly={iconOnly} />
+      </Box>
+      <Box
+        component="nav"
+        aria-label={t("主导航")}
+        sx={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden" }}
+      >
+        {groups.map(([label, links]) => (
+          <Box key={label} sx={{ mb: 2.5 }}>
+            <Typography
+              component="div"
+              variant="caption"
+              sx={{
+                maxHeight: iconOnly ? 0 : "calc(1.5em + 6px)",
+                overflow: "hidden",
+                whiteSpace: "nowrap",
+                px: 1.5,
+                fontWeight: 650,
+                color: "var(--sidebar-muted)",
+                [motionMedia]: { transition: `max-height ${sidebarMotion}` },
               }}
             >
-              {t("管理工作空间")}
-            </MenuItem>
-          )}
-        </Menu>
+              <Box
+                component="span"
+                sx={{ ...sidebarLabel, display: "block", pb: 0.75 }}
+              >
+                {t(label)}
+              </Box>
+            </Typography>
+            <List disablePadding sx={{ display: "grid", gap: 0.375 }}>
+              {links.map(([to, label, icon]) => (
+                <SidebarLink
+                  key={to}
+                  to={to}
+                  label={t(label)}
+                  icon={icon}
+                  selected={currentPage(pathname, to)}
+                  count={to === "/dashboard/approvals" ? pending : 0}
+                  iconOnly={iconOnly}
+                  onClick={closeDrawer}
+                />
+              ))}
+            </List>
+          </Box>
+        ))}
       </Box>
-      <NavList
-        groups={groups}
-        pathname={pathname}
-        onNavigate={() => setOpen(false)}
-      />
-      <Stack sx={{ px: 2, py: 2, gap: 0.25, flexShrink: 0 }}>
-        <Divider sx={{ mb: 1 }} />
-        {layout?.can_access_dashboard && (
-          <Button
-            component={RouterLink}
+      <Stack
+        sx={{
+          pt: 1.5,
+          mt: 1,
+          borderTop: "1px solid var(--sidebar-line)",
+          flexShrink: 0,
+        }}
+      >
+        {layout.can_access_dashboard && (
+          <SidebarLink
             to={admin ? "/account/profile" : "/dashboard"}
-            startIcon={admin ? <PersonOutlined /> : <DashboardOutlined />}
-            color="inherit"
-            onClick={() => setOpen(false)}
-            sx={{ justifyContent: "flex-start", color: "text.secondary" }}
-          >
-            {admin ? t("返回个人中心") : t("管理控制台")}
-          </Button>
+            label={t(admin ? "返回个人中心" : "管理控制台")}
+            icon={admin ? <PersonOutlined /> : <DashboardOutlined />}
+            trailingIcon={
+              <ArrowOutwardRounded sx={{ fontSize: 14, flexShrink: 0 }} />
+            }
+            iconOnly={iconOnly}
+            onClick={closeDrawer}
+          />
         )}
-        <Button
-          component={RouterLink}
+        <SidebarLink
           to="/"
-          startIcon={<HomeOutlined />}
-          color="inherit"
-          onClick={() => setOpen(false)}
-          sx={{ justifyContent: "flex-start", color: "text.secondary" }}
-        >
-          {t("返回首页")}
-        </Button>
-        <Button
-          onClick={() => {
-            setOpen(false);
-            onLogout();
-          }}
-          startIcon={<LogoutOutlined />}
-          color="inherit"
-          sx={{ justifyContent: "flex-start", color: "text.secondary" }}
-        >
-          {t("退出登录")}
-        </Button>
+          label={t("返回首页")}
+          icon={<HomeOutlined />}
+          iconOnly={iconOnly}
+          onClick={closeDrawer}
+        />
       </Stack>
     </Stack>
   );
+
   return (
-    <Box sx={{ display: "flex", minHeight: "100dvh", bgcolor: "background.default" }}>
+    <Box
+      sx={(theme) => ({
+        display: "grid",
+        gridTemplateColumns: desktop
+          ? `${iconOnly ? collapsedSidebarWidth : sidebarWidth}px minmax(0, 1fr)`
+          : "minmax(0, 1fr)",
+        minHeight: "100dvh",
+        [motionMedia]: desktop
+          ? {
+              "--sidebar-layout-motion": iconOnly
+                ? `200ms ${theme.transitions.easing.easeInOut}`
+                : "280ms var(--ease-out)",
+              transition: `grid-template-columns ${sidebarMotion}`,
+            }
+          : undefined,
+      })}
+    >
       <Box
         component="a"
         href="#main-content"
@@ -446,96 +542,125 @@ export function Layout({
           py: 1,
           borderRadius: 1,
           bgcolor: "background.paper",
-          color: "text.primary",
-          boxShadow: 2,
           transform: "translateY(-200%)",
-          transition: "transform .15s ease",
-          "&:focus-visible": { transform: "translateY(0)" },
+          "&:focus-visible": { transform: "none" },
         }}
       >
         {t("跳到主要内容")}
       </Box>
-      <Box
-        component="nav"
-        aria-label={t("主导航")}
-        sx={{ width: { lg: sidebarWidth }, flexShrink: 0 }}
-      >
-        <Drawer
-          variant={desktop ? "permanent" : "temporary"}
-          open={open}
-          onClose={() => setOpen(false)}
-          ModalProps={{ keepMounted: true }}
+      {desktop ? (
+        <Box
+          component="aside"
+          id="workspace-sidebar"
+          data-sidebar-collapsed={iconOnly ? "" : undefined}
           sx={{
-            "& .MuiDrawer-paper": {
-              width: sidebarWidth,
-              borderRight: 1,
-              borderColor: "divider",
-              bgcolor: "background.paper",
-              overflowX: "hidden",
+            position: "sticky",
+            top: 0,
+            height: "100dvh",
+            bgcolor: "var(--sidebar-bg)",
+            overflow: "clip",
+          }}
+        >
+          {sidebar}
+        </Box>
+      ) : (
+        <Drawer
+          open={open}
+          onClose={closeDrawer}
+          transitionDuration={reducedMotion ? 0 : { enter: 280, exit: 175 }}
+          slotProps={{
+            paper: {
+              sx: {
+                width: sidebarWidth,
+                bgcolor: "var(--sidebar-bg)",
+                borderRadius: 0,
+                [reducedMotionMedia]: {
+                  transition: "none !important",
+                },
+              },
             },
           }}
         >
-          {nav}
+          {sidebar}
         </Drawer>
-      </Box>
-      <Box
-        sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}
-      >
+      )}
+      <Box sx={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
         <Stack
           component="header"
           direction="row"
           sx={{
-            justifyContent: "space-between",
-            alignItems: "center",
-            height: headerHeight,
-            flexShrink: 0,
-            px: { xs: 2, sm: 3, md: 4 },
-            bgcolor: (theme) =>
-              theme.alpha(theme.vars.palette.background.paper, 0.82),
-            backdropFilter: "blur(12px)",
-            borderBottom: 1,
-            borderColor: "divider",
             position: "sticky",
             top: 0,
             zIndex: (theme) => theme.zIndex.appBar,
+            minHeight: headerHeight,
+            px: { xs: 2, sm: 3, md: "clamp(24px, 3vw, 48px)" },
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 1,
+            bgcolor: "background.paper",
+            borderBottom: 1,
+            borderColor: "divider",
           }}
         >
           <Stack
             direction="row"
-            spacing={{ xs: 1, sm: 1.5 }}
-            sx={{ alignItems: "center", minWidth: 0 }}
+            sx={{
+              alignItems: "center",
+              gap: { xs: 0.75, md: 1.25 },
+              minWidth: 0,
+            }}
           >
-            <IconButton
-              aria-label={t("打开导航")}
-              onClick={() => setOpen(true)}
-              edge="start"
-              sx={{ display: { lg: "none" } }}
-            >
-              <MenuRounded />
-            </IconButton>
-            <Box sx={{ minWidth: 0 }}>
-              <Typography
-                component="div"
-                variant="caption"
-                color="text.secondary"
-                sx={{ display: { xs: "none", sm: "block" }, lineHeight: 1.4 }}
-              >
-                {admin ? t("管理工作空间") : t("个人工作空间")}
-              </Typography>
-              <Typography
-                component="div"
-                variant="subtitle2"
-                noWrap
-                sx={{ fontWeight: 600, lineHeight: 1.4 }}
-              >
-                {title}
-              </Typography>
-            </Box>
+            {desktop ? (
+              <>
+                <Tooltip
+                  title={sidebarToggleLabel}
+                  slotProps={sidebarTooltipSlots}
+                >
+                  <IconButton
+                    aria-label={sidebarToggleLabel}
+                    aria-controls="workspace-sidebar"
+                    aria-expanded={!sidebarCollapsed}
+                    onClick={toggleSidebar}
+                    edge="start"
+                  >
+                    {sidebarCollapsed ? <MenuRounded /> : <MenuOpenRounded />}
+                  </IconButton>
+                </Tooltip>
+                <Typography variant="body2" color="text.secondary" noWrap>
+                  {section}
+                </Typography>
+                {title && (
+                  <>
+                    <ChevronRightRounded
+                      sx={{ color: "text.secondary", fontSize: 15 }}
+                    />
+                    <Typography component="span" variant="subtitle2" noWrap>
+                      {t(title)}
+                    </Typography>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <IconButton
+                  aria-label={t("打开导航")}
+                  aria-expanded={open}
+                  onClick={() => setOpen(true)}
+                  edge="start"
+                >
+                  <MenuRounded />
+                </IconButton>
+                <Brand />
+              </>
+            )}
           </Stack>
           <Stack
             direction="row"
-            spacing={{ xs: 0.5, sm: 1.5 }}
-            sx={{ alignItems: "center", flexShrink: 0 }}
+            sx={{
+              alignItems: "center",
+              flexShrink: 0,
+              gap: { xs: 0, sm: 0.75 },
+            }}
           >
             <ThemeSwitcher />
             <LanguageSwitcher />
@@ -543,97 +668,79 @@ export function Layout({
               aria-label={t("账户菜单")}
               aria-haspopup="menu"
               aria-expanded={!!accountAnchor}
-              onClick={(e) => setAccountAnchor(e.currentTarget)}
+              onClick={(event) => setAccountAnchor(event.currentTarget)}
               color="inherit"
               sx={{
-                minWidth: 0,
-                p: 0.5,
-                pr: { sm: 1.25 },
+                minWidth: 40,
+                px: 0.5,
+                ml: 0.5,
+                gap: 1,
                 color: "text.primary",
               }}
             >
               <Avatar
-                sx={{
-                  width: 34,
-                  height: 34,
-                }}
-                src={layout?.user_avatar_url}
+                src={layout.user_avatar_url || undefined}
+                sx={{ width: 34, height: 34 }}
               >
-                {name.slice(0, 1)}
+                {Array.from(name)[0]}
               </Avatar>
               <Box
                 sx={{
                   display: { xs: "none", sm: "block" },
-                  ml: 1.25,
+                  maxWidth: 135,
                   textAlign: "left",
                 }}
               >
                 <Typography
-                  variant="caption"
-                  sx={{ display: "block", fontWeight: 600, lineHeight: 1.4 }}
+                  variant="subtitle2"
+                  noWrap
+                  sx={{ lineHeight: 1.25 }}
                 >
                   {name}
                 </Typography>
                 <Typography
                   variant="caption"
+                  component="span"
                   color="text.secondary"
-                  sx={{ display: "block", lineHeight: 1.4 }}
                 >
-                  {layout?.user_username}
+                  {t(admin ? "管理工作空间" : "个人工作空间")}
                 </Typography>
               </Box>
               <KeyboardArrowDownRounded
-                sx={{
-                  display: { xs: "none", sm: "block" },
-                  fontSize: 18,
-                  ml: 0.5,
-                  color: "text.secondary",
-                }}
+                sx={{ display: { xs: "none", sm: "block" }, fontSize: 16 }}
               />
             </Button>
             <Menu
               anchorEl={accountAnchor}
               open={!!accountAnchor}
               onClose={() => setAccountAnchor(null)}
-              slotProps={{ paper: { sx: { minWidth: 230 } } }}
+              anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
+              transformOrigin={{ vertical: "top", horizontal: "right" }}
             >
-              <Box sx={{ px: 2, py: 1, pb: 1.25 }}>
-                <Typography variant="subtitle2">{name}</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {layout?.user_username}
-                </Typography>
-              </Box>
-              <Divider sx={{ mb: 0.75 }} />
               <MenuItem
                 component={RouterLink}
                 to="/account/profile"
                 onClick={() => setAccountAnchor(null)}
+                sx={{ gap: 1 }}
               >
-                {t("个人资料")}
+                <PersonOutlined fontSize="small" /> {t("个人资料")}
               </MenuItem>
               <MenuItem
                 component={RouterLink}
                 to="/account/security"
                 onClick={() => setAccountAnchor(null)}
+                sx={{ gap: 1 }}
               >
-                {t("账户安全")}
-              </MenuItem>
-              <Divider sx={{ my: 0.75 }} />
-              <MenuItem
-                component={RouterLink}
-                to="/sso/select-account"
-                onClick={() => setAccountAnchor(null)}
-              >
-                {t("切换账号")}
+                <ShieldOutlined fontSize="small" /> {t("账户安全")}
               </MenuItem>
               <MenuItem
                 onClick={() => {
                   setAccountAnchor(null);
                   onLogout();
                 }}
-                sx={{ color: "error.main" }}
+                sx={{ gap: 1 }}
               >
-                {t("退出登录")}
+                <LogoutOutlined fontSize="small" /> {t("退出登录")}
               </MenuItem>
             </Menu>
           </Stack>
@@ -645,33 +752,29 @@ export function Layout({
           sx={{
             flex: 1,
             width: "100%",
-            maxWidth: 1360,
+            maxWidth: 1450,
             mx: "auto",
-            py: { xs: 3, md: 4 },
-            px: { xs: 2, sm: 3, md: 4, xl: 5 },
-            outline: "none",
+            pt: { xs: 2.75, md: 4.125 },
+            pb: 5,
+            minWidth: 0,
+            px: { xs: 2, sm: 3, md: "clamp(24px, 3vw, 48px)" },
+            "&:focus": { outline: "none" },
           }}
         >
-          {children}
+          <div className="workspace-entry">{children}</div>
         </Box>
-        <Typography
+        <Box
           component="footer"
-          variant="caption"
-          color="text.disabled"
           sx={{
-            display: "block",
-            flexShrink: 0,
-            width: "100%",
-            maxWidth: 1360,
-            mx: "auto",
-            px: { xs: 2, sm: 3, md: 4, xl: 5 },
-            py: 4,
-            borderTop: { xs: 1, sm: 0 },
+            px: { xs: 2, sm: 3, md: "clamp(24px, 3vw, 48px)" },
+            py: 2,
+            borderTop: 1,
             borderColor: "divider",
+            textAlign: "end",
           }}
         >
-          © {new Date().getFullYear()} {t("Pero · 统一身份认证平台")}
-        </Typography>
+          <FilingLink />
+        </Box>
       </Box>
     </Box>
   );

@@ -1,6 +1,6 @@
 # Pero 可运行的业务端接入模板
 
-面向服务端 Web（Confidential + BFF），演示 **OIDC 授权码 + PKCE → 登录身份校验 → 租户选择/切换 → 在线撤销判断 → RP 退出 → 账户和成员增量同步/全量对账**。所有 OAuth 凭据保存在 Redis 服务端；浏览器仅保存 HttpOnly 不透明会话 ID。
+面向服务端 Web（Confidential + BFF），演示 **OIDC 授权码 + PKCE → 登录身份校验 → 租户选择/切换 → 在线撤销判断 → RP 退出 → 账户和成员增量同步/全量对账**。所有 OAuth 凭据保存在 Redis 服务端；浏览器仅保存 HttpOnly 不透明会话 ID。模板按 OIDC issuer 和客户端 ID 隔离 Cookie 名称及 Redis 键，包括会话、登录流程和同步投影。
 
 ## 配置
 
@@ -19,7 +19,7 @@ export REDIS_URL=redis://127.0.0.1:6379/0
 python examples/tenant-app/app.py
 ```
 
-访问 `http://127.0.0.1:8092/login`。启用 HTTPS 时设置 `COOKIE_SECURE=true` 并使用 `https://...` 的回调地址。
+访问 `http://127.0.0.1:8092/login`。使用 HTTPS 回调地址时，会话和登录流程 Cookie 自动启用 `Secure`；HTTP 回调仅限本机回环地址。
 
 ## 集成契约
 

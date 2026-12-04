@@ -22,7 +22,7 @@ async fn adapters_encode_urls_and_mark_only_single_use_gets() {
     let http = Capture::default();
     for (adapter, single_use_get) in [
         (
-            &oauth2_adapter::OAuth2Adapter as &dyn SocialProviderAdapter,
+            &oauth2_adapter::OAuth2Adapter::OAuth2 as &dyn SocialProviderAdapter,
             false,
         ),
         (
@@ -69,7 +69,10 @@ async fn adapters_encode_urls_and_mark_only_single_use_gets() {
     }
 }
 
-struct Reply(http::StatusCode);
+struct Reply(http::StatusCode, &'static [u8]);
+
+const PROFILE: &[u8] =
+    br#"{"access_token":"token","openid":"openid","unionid":"unionid","sub":"user"}"#;
 
 #[async_trait::async_trait]
 impl HttpClient for Reply {
@@ -77,8 +80,7 @@ impl HttpClient for Reply {
         Ok(HttpResponse {
             status: self.0,
             headers: Default::default(),
-            body: br#"{"access_token":"token","openid":"openid","unionid":"unionid","sub":"user"}"#
-                .to_vec(),
+            body: self.1.to_vec(),
         })
     }
 }
@@ -90,9 +92,9 @@ async fn upstream_errors_cannot_supply_credentials_or_identities() {
         http::StatusCode::UNAUTHORIZED,
         http::StatusCode::INTERNAL_SERVER_ERROR,
     ] {
-        let http = Reply(status);
+        let http = Reply(status, PROFILE);
         for adapter in [
-            &oauth2_adapter::OAuth2Adapter as &dyn SocialProviderAdapter,
+            &oauth2_adapter::OAuth2Adapter::OAuth2 as &dyn SocialProviderAdapter,
             &wechat_adapter::WechatAdapter as &dyn SocialProviderAdapter,
         ] {
             assert!(
@@ -124,8 +126,39 @@ async fn upstream_errors_cannot_supply_credentials_or_identities() {
 }
 
 #[tokio::test]
+async fn provider_userinfo_requires_its_protocol_subject() {
+    use oauth2_adapter::OAuth2Adapter;
+    let endpoint = "https://provider.example/userinfo";
+    let token = TokenResult {
+        access_token: "token".into(),
+        raw: serde_json::json!({"openid":"account"}),
+    };
+    let http = Reply(http::StatusCode::OK, br#"{"id":42,"openid":"other"}"#);
+    assert_eq!(
+        OAuth2Adapter::OAuth2
+            .fetch_userinfo(&http, endpoint, &token)
+            .await
+            .unwrap()
+            .sub,
+        "42"
+    );
+    assert!(
+        OAuth2Adapter::Oidc
+            .fetch_userinfo(&http, endpoint, &token)
+            .await
+            .is_err()
+    );
+    assert!(
+        wechat_adapter::WechatAdapter
+            .fetch_userinfo(&http, endpoint, &token)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn wechat_optional_unionid_does_not_change_the_identity() {
-    let http = Reply(http::StatusCode::OK);
+    let http = Reply(http::StatusCode::OK, PROFILE);
     for unionid in [None, Some("unionid")] {
         let mut raw = serde_json::json!({"openid":"openid"});
         if let Some(unionid) = unionid {

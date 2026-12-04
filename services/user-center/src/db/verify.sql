@@ -3,8 +3,8 @@ SELECT user_id, permission FROM admin_permissions LIMIT 0;
 SELECT user_id, role, permission_revision FROM admin_roles LIMIT 0;
 SELECT id, code, name, description, homepage_url, logo_url, status, system, max_sessions, created_at, updated_at FROM apps LIMIT 0;
 SELECT details, id, actor_id, actor_username, action, target, ip, user_agent, request_id, outcome, http_status, created_at FROM audit_events LIMIT 0;
-SELECT id, code_hash, authorization_request_id, user_id, app_id, client_id, session_id, redirect_uri, scopes, nonce, code_challenge, code_challenge_method, created_at, expires_at, consumed_at, admission_session_id, admission_revoked, takeover_allowed, client_session_id FROM authorization_codes LIMIT 0;
-SELECT id, client_id, app_id, redirect_uri, scopes, client_state, nonce, code_challenge, code_challenge_method, prompt, max_age, login_hint, authorized_user_id, created_at, expires_at, completed_at, diagnostic_session_id FROM authorization_requests LIMIT 0;
+SELECT id, code_hash, authorization_request_id, user_id, app_id, client_id, session_id, redirect_uri, scopes, nonce, code_challenge, created_at, expires_at, consumed_at, admission_session_id, admission_revoked, takeover_allowed, client_session_id FROM authorization_codes LIMIT 0;
+SELECT id, client_id, app_id, redirect_uri, scopes, client_state, nonce, code_challenge, prompt, max_age, login_hint, authorized_user_id, created_at, expires_at, completed_at, diagnostic_session_id FROM authorization_requests LIMIT 0;
 SELECT id, session_id, client_id, user_id, endpoint, created_at, expires_at, next_attempt_at, attempts, lease_id, leased_until, delivered_at, expired_at, last_error FROM backchannel_logout_deliveries LIMIT 0;
 SELECT id, user_id, change_type, new_value, status, verification_code_hash, nonce, requested_at, expires_at, verified_at, cancelled_at, created_at, updated_at FROM contact_change_requests LIMIT 0;
 SELECT id, app_id, client_id, auth_request_id, email, phone, invitation, invited_by, manual_delivery, domain_exception, reason, token_hash, status, verified_at, approved_by, approved_at, provider_id, subject, completed_user_id, tenant_id, created_at, expires_at, last_sent_at FROM enrollments LIMIT 0;
@@ -48,7 +48,7 @@ BEGIN
     END LOOP;
     FOREACH object_name IN ARRAY ARRAY[
         'ux_users_email_alive', 'ux_users_phone_alive', 'ux_users_username_alive',
-        'ux_sso_sessions_token_hash', 'ux_identity_provider_keys_active_signing',
+        'ux_sso_sessions_token_hash', 'ux_identity_provider_keys_active_signing', 'ux_identity_providers_local',
         'ux_refresh_tokens_token_hash', 'ux_app_sessions_active', 'ux_client_sessions_active', 'ux_contact_change_nonce',
         'ux_contact_change_one_pending_per_type', 'ux_contact_change_value_pending',
         'ux_password_reset_tokens_hash', 'ux_enrollments_invitation', 'uq_registration_policies_app',
@@ -75,7 +75,7 @@ BEGIN
                                       'tenant_session_revocation','tenant_member_session_revocation','notification_outbox_deleted',
                                       'tenant_invitation_notification_cancelled',
                                       'user_account_sync','membership_account_sync','client_account_sync','app_account_sync',
-                                      'tg_pero_personal_tenant','tenant_membership_sync','tenant_status_sync',
+                                      'tg_pero_personal_tenant','tenant_membership_sync','tenant_status_sync','tenant_member_count_sync',
                                       'aa_tenant_app_history_access','aa_tenant_app_history_member',
                                       'aa_tenant_app_history_tenant','aa_tenant_app_history_app',
                                       'aa_tenant_app_history_grant','aa_tenant_app_history_user'] LOOP
@@ -88,9 +88,8 @@ BEGIN
     IF pgp_sym_decrypt(pgp_sym_encrypt('migration-check','migration-check'),'migration-check') <> 'migration-check' THEN
         RAISE EXCEPTION 'pgcrypto verification failed';
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM apps WHERE code='user-center' AND system)
-       OR NOT EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL) THEN
-        RAISE EXCEPTION 'Required platform seed data missing';
+    IF NOT EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL) THEN
+        RAISE EXCEPTION 'Global registration policy missing';
     END IF;
 END $$;
 
@@ -114,4 +113,4 @@ SELECT created_by FROM tenants LIMIT 0;
 SELECT user_id,enabled,max_tenants,updated_by,updated_at FROM tenant_creation_policies LIMIT 0;
 
 SELECT app_id,tenant_id,user_id FROM tenant_app_history LIMIT 0;
-SELECT tenant_id,app_id,requested_by,status,reviewed_by,reviewed_at,created_at,updated_at FROM tenant_app_requests LIMIT 0;
+SELECT request_id,tenant_id,app_id,requested_by,status,reviewed_by,reviewed_at,created_at,updated_at FROM tenant_app_requests LIMIT 0;

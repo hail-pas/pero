@@ -12,7 +12,7 @@ import {
   userFields,
 } from "./forms";
 import type { ViewEnvelope, FormView } from "./contracts";
-import { Heading, Panel, names, type Actions } from "./shared";
+import { Heading, Panel, managementTitles, type Actions } from "./shared";
 import { t, useLocale } from "./i18n";
 import { errorText, RequestError } from "./api";
 
@@ -63,16 +63,14 @@ export function ManagementForm({
   return (
     <>
       <Heading
-        title={t("{{0}}{{1}}", {
-          "0": t(data.mode === "create" ? "新建" : "编辑"),
-          "1": t(names[kind]),
-        })}
-        description={inviting ? undefined : t("完善基础信息，保存后立即生效。")}
+        title={t(managementTitles[kind][data.mode])}
         back={`/dashboard/${kind}`}
       />
       <Panel
         title={t(inviting ? "创建邀请" : "基本信息")}
-        description={inviting ? undefined : t("带 * 的字段为必填项，保存后立即生效。")}
+        description={
+          inviting ? undefined : t("带 * 的字段为必填项，保存后立即生效。")
+        }
       >
         {inviting && invitationDomains === null ? (
           <Alert severity="info">{errorText("registration_closed")}</Alert>
@@ -95,7 +93,10 @@ export function ManagementForm({
                 ? {
                     tenant_mode: "personal",
                     ...data.form,
-                    session_limit_mode: Number(data.form.max_sessions) === 0 ? "unlimited" : "limited",
+                    session_limit_mode:
+                      Number(data.form.max_sessions) === 0
+                        ? "unlimited"
+                        : "limited",
                     max_sessions: Number(data.form.max_sessions) || 1,
                   }
                 : data.form
@@ -104,15 +105,23 @@ export function ManagementForm({
             submit={async (values) => {
               if (kind === "apps") {
                 const { session_limit_mode, max_sessions, ...rest } = values;
-                const limit = session_limit_mode === "unlimited" ? 0 : Number(max_sessions);
-                if (session_limit_mode !== "unlimited" && (!Number.isInteger(limit) || limit < 1 || limit > 2147483647)) {
+                const limit =
+                  session_limit_mode === "unlimited" ? 0 : Number(max_sessions);
+                if (
+                  session_limit_mode !== "unlimited" &&
+                  (!Number.isInteger(limit) || limit < 1 || limit > 2147483647)
+                ) {
                   throw new RequestError("invalid_limited_sessions");
                 }
-                await mutate(path, { ...rest, max_sessions: limit }, () => navigate(`/dashboard/${kind}`));
+                await mutate(path, { ...rest, max_sessions: limit }, () =>
+                  navigate(`/dashboard/${kind}`),
+                );
               } else {
                 await mutate(
                   path,
-                  inviting ? invitationValues(values, invitationDomains ?? []) : values,
+                  inviting
+                    ? invitationValues(values, invitationDomains ?? [])
+                    : values,
                   () => navigate(`/dashboard/${kind}`),
                 );
               }

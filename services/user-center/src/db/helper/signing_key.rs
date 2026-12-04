@@ -24,18 +24,13 @@ pub struct SigningKeyMaterial {
     pub private_key: String,
 }
 
-pub fn apply_signing_key_filter<S>(query: S) -> S
-where
-    S: sea_orm::QueryFilter,
-{
+fn unrevoked_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
     let now = time::OffsetDateTime::now_utc();
-    query
+    ipk::Entity::find()
+        .filter(ipk::Column::ProviderId.eq(provider))
+        .filter(ipk::Column::Use.eq(KeyUse::Sig))
+        .filter(ipk::Column::Algorithm.eq(KeyAlgorithm::Rs256))
         .filter(ipk::Column::RevokedAt.is_null())
-        .filter(
-            ipk::Column::ExpiresAt
-                .is_null()
-                .or(ipk::Column::ExpiresAt.gt(now)),
-        )
         .filter(
             ipk::Column::NotBefore
                 .is_null()
@@ -43,15 +38,14 @@ where
         )
 }
 
-pub fn apply_verification_key_filter<S>(query: S) -> S
-where
-    S: sea_orm::QueryFilter,
-{
+/// JWKS publication and online token verification share the same expiry window.
+pub(crate) fn verification_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
     let now = time::OffsetDateTime::now_utc();
-    query.filter(ipk::Column::RevokedAt.is_null()).filter(
-        ipk::Column::NotBefore
+    unrevoked_keys(provider).filter(
+        ipk::Column::ExpiresAt
             .is_null()
-            .or(ipk::Column::NotBefore.lte(now)),
+            .or(ipk::Column::ExpiresAt.gt(now))
+            .or(ipk::Column::LastIssuedUntil.gt(now)),
     )
 }
 
@@ -61,20 +55,20 @@ where
 {
     let provider = find_local_provider(db).await?;
 
-    apply_signing_key_filter(
-        ipk::Entity::find()
-            .expr_as(
-                pgp_decrypt_expr(Expr::col(ipk::Column::PrivateKeyPemEnc)),
-                "private_key_pem",
-            )
-            .filter(ipk::Column::ProviderId.eq(provider.id))
-            .filter(ipk::Column::Active.eq(true))
-            .filter(ipk::Column::Use.eq(KeyUse::Sig))
-            .filter(ipk::Column::Algorithm.eq(KeyAlgorithm::Rs256)),
-    )
-    .into_model::<SigningKeyRow>()
-    .one(db)
-    .await
+    unrevoked_keys(provider.id)
+        .filter(ipk::Column::Active.eq(true))
+        .filter(
+            ipk::Column::ExpiresAt
+                .is_null()
+                .or(ipk::Column::ExpiresAt.gt(time::OffsetDateTime::now_utc())),
+        )
+        .expr_as(
+            pgp_decrypt_expr(Expr::col(ipk::Column::PrivateKeyPemEnc)),
+            "private_key_pem",
+        )
+        .into_model::<SigningKeyRow>()
+        .one(db)
+        .await
 }
 
 pub async fn require_active_signing_key<C>(db: &C) -> Result<SigningKeyMaterial, DbErr>
@@ -137,13 +131,23 @@ where
 {
     let provider = find_local_provider(db).await?;
 
-    apply_verification_key_filter(
-        ipk::Entity::find()
-            .filter(ipk::Column::ProviderId.eq(provider.id))
-            .filter(ipk::Column::Kid.eq(kid))
-            .filter(ipk::Column::Use.eq(KeyUse::Sig))
-            .filter(ipk::Column::Algorithm.eq(KeyAlgorithm::Rs256)),
-    )
-    .one(db)
-    .await
+    verification_keys(provider.id)
+        .filter(ipk::Column::Kid.eq(kid))
+        .one(db)
+        .await
+}
+
+/// Historical keys can still identify an expired logout hint until explicitly revoked.
+pub(crate) async fn logout_hint_public_key<C: ConnectionTrait>(
+    db: &C,
+    kid: &str,
+) -> Result<Option<String>, DbErr> {
+    let provider = find_local_provider(db).await?;
+    unrevoked_keys(provider.id)
+        .filter(ipk::Column::Kid.eq(kid))
+        .select_only()
+        .column(ipk::Column::PublicKeyPem)
+        .into_tuple()
+        .one(db)
+        .await
 }

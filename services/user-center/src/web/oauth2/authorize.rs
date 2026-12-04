@@ -5,8 +5,7 @@ use uuid::Uuid;
 
 use crate::cache::{PendingReqStep, PendingReqValue};
 use crate::db::entity::authorization_requests;
-use crate::db::entity::users;
-use crate::db::enums::{CodeChallengeMethod, OauthClientType, UserStatus};
+use crate::db::enums::OauthClientType;
 use crate::service::oauth::CreateAuthorizationRequestParams;
 use crate::state::app::AppState;
 use crate::web::error::OAuthError;
@@ -61,7 +60,7 @@ impl AuthorizeQuery {
     /// - response_type 缺失/不支持
     /// - scope 缺失
     /// - PKCE challenge method 不支持
-    pub fn validate_redirectable_oauth(&self) -> Result<(), OAuthError> {
+    pub fn validate_redirectable_oauth(&self) -> Result<Vec<String>, OAuthError> {
         if self.max_age.is_some_and(|age| age < 0) {
             return Err(self.redirect_err("invalid_request", Some("max_age must be nonnegative")));
         }
@@ -86,10 +85,6 @@ impl AuthorizeQuery {
             return Err(self.redirect_err("unsupported_response_type", None));
         }
 
-        if self.scope.trim().is_empty() {
-            return Err(self.redirect_err("invalid_scope", None));
-        }
-
         if let Some(method) = &self.code_challenge_method {
             if self.code_challenge.is_none() {
                 return Err(self.redirect_err(
@@ -104,7 +99,7 @@ impl AuthorizeQuery {
                 ));
             }
         } else if self.code_challenge.is_some() {
-            // RFC 7636 §4.3: code_challenge_method 在有 code_challenge 时必须提供
+            // Require an explicit S256 method whenever the client supplies a challenge.
             return Err(self.redirect_err(
                 "invalid_request",
                 Some("code_challenge_method is required when code_challenge is provided"),
@@ -117,23 +112,12 @@ impl AuthorizeQuery {
             return Err(self.redirect_err("invalid_request", Some("Invalid S256 code_challenge")));
         }
 
-        Ok(())
-    }
-
-    pub fn scopes(&self) -> Vec<String> {
-        self.scope.split_whitespace().map(String::from).collect()
+        crate::service::scope::parse(&self.scope)
+            .ok_or_else(|| self.redirect_err("invalid_scope", None))
     }
 
     pub fn redirect_err(&self, error: &str, desc: Option<&str>) -> OAuthError {
         OAuthError::redirect(&self.redirect_uri, error, desc, self.state.as_deref())
-    }
-
-    /// 将 code_challenge_method 字符串映射为枚举（只接受 S256）
-    pub fn challenge_method(&self) -> Option<CodeChallengeMethod> {
-        self.code_challenge_method.as_deref().and_then(|m| match m {
-            "S256" => Some(CodeChallengeMethod::S256),
-            _ => None,
-        })
     }
 }
 
@@ -179,14 +163,12 @@ async fn authorize_request(
             _ => OAuthError::Unavailable,
         })?;
 
-    let scopes = params.scopes();
-
     let oauth = state.oauth_service();
     let client = oauth
         .validate_client(&params.client_id, &params.redirect_uri, &[])
         .await?;
 
-    params.validate_redirectable_oauth()?;
+    let scopes = params.validate_redirectable_oauth()?;
 
     if !client
         .grant_types
@@ -257,19 +239,6 @@ async fn authorize_request(
             now,
             now,
         ) {
-            return Err(params.redirect_err("login_required", None));
-        }
-
-        // 检查用户状态
-        let user = users::Entity::find_by_id(session.user_id)
-            .one(&state.db)
-            .await
-            .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?;
-        if user
-            .as_ref()
-            .is_some_and(|u| u.status != UserStatus::Active)
-            || user.is_none()
-        {
             return Err(params.redirect_err("login_required", None));
         }
 
@@ -346,7 +315,6 @@ async fn authorize_request(
                 client_state: params.state.clone(),
                 nonce: params.nonce.clone(),
                 code_challenge: params.code_challenge.clone(),
-                code_challenge_method: params.challenge_method(),
                 prompt: params.prompt.clone(),
                 max_age: params.max_age,
                 login_hint: params.login_hint.clone(),
@@ -384,7 +352,6 @@ async fn authorize_request(
             client_state: params.state.clone(),
             nonce: params.nonce.clone(),
             code_challenge: params.code_challenge.clone(),
-            code_challenge_method: params.challenge_method(),
             prompt: params.prompt.clone(),
             max_age: params.max_age,
             login_hint: params.login_hint.clone(),
@@ -929,8 +896,11 @@ mod tests {
             ));
         }
         query.code_challenge = Some(valid);
+        for method in [None, Some("plain".into())] {
+            query.code_challenge_method = method;
+            assert!(query.validate_redirectable_oauth().is_err());
+        }
         query.code_challenge_method = None;
-        assert!(query.validate_redirectable_oauth().is_err());
         query.code_challenge = None;
         assert!(query.validate_redirectable_oauth().is_ok());
     }

@@ -103,7 +103,7 @@ async fn verify_hint(
     if unverified.aud.trim().is_empty() {
         return Err(LogoutError::InvalidHint);
     }
-    let key = crate::db::helper::signing_key::find_verification_key_by_kid(&state.db, &kid)
+    let public_key = crate::db::helper::signing_key::logout_hint_public_key(&state.db, &kid)
         .await?
         .ok_or(LogoutError::InvalidHint)?;
     let client = oauth_clients::Entity::find()
@@ -115,7 +115,7 @@ async fn verify_hint(
         token,
         &state.config.oidc.issuer,
         &client.identifier,
-        &key.public_key_pem,
+        &public_key,
     )
     .map_err(|_| LogoutError::InvalidHint)?;
     Ok((client, claims))

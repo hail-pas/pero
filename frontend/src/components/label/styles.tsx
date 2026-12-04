@@ -105,7 +105,7 @@ export const LabelRoot = styled("span", {
     fontSize: theme.typography.pxToRem(12),
     fontWeight: theme.typography.fontWeightBold,
     borderRadius: Number(theme.shape.borderRadius) * 0.75,
-    transition: theme.transitions.create(["all"], {
+    transition: theme.transitions.create(["background-color", "color"], {
       duration: theme.transitions.duration.shorter,
     }),
     ...defaultStyles,

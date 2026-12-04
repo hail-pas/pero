@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::ManagementError;
 use crate::db::{
     entity::{identity_provider_keys as keys, identity_providers},
-    enums::{KeyAlgorithm, KeyUse},
+    enums::{IdentityProviderKind, KeyAlgorithm, KeyUse},
 };
 
 pub struct KeyInput {
@@ -235,6 +235,7 @@ async fn revoke_inner(
 
 async fn lock_provider<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), ManagementError> {
     identity_providers::Entity::find_by_id(id)
+        .filter(identity_providers::Column::Kind.eq(IdentityProviderKind::Local))
         .lock_exclusive()
         .one(db)
         .await?
@@ -277,13 +278,13 @@ pub async fn health(
             "private_key_pem",
         )
         .filter(keys::Column::ProviderId.eq(provider))
+        .filter(keys::Column::Active.eq(true))
+        .filter(keys::Column::Use.eq(KeyUse::Sig))
         .into_model::<crate::db::helper::signing_key::SigningKeyRow>()
         .all(db)
         .await?;
     let healthy = rows.iter().any(|r| {
-        r.key.active
-            && r.key.algorithm == KeyAlgorithm::Rs256
-            && r.key.r#use == KeyUse::Sig
+        r.key.algorithm == KeyAlgorithm::Rs256
             && r.key.revoked_at.is_none()
             && currently_valid(r.key.not_before, r.key.expires_at)
             && r.private_key_pem.is_some()
@@ -294,10 +295,9 @@ pub async fn health(
             .is_ok()
     });
     let expiring = rows.iter().any(|r| {
-        r.key.active
-            && r.key
-                .expires_at
-                .is_some_and(|at| at <= OffsetDateTime::now_utc() + time::Duration::days(30))
+        r.key
+            .expires_at
+            .is_some_and(|at| at <= OffsetDateTime::now_utc() + time::Duration::days(30))
     });
     Ok(serde_json::json!({"healthy":healthy,"expiring":expiring}))
 }
@@ -341,28 +341,33 @@ pub async fn schedule(
     Ok(())
 }
 pub async fn maintain(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
-    let planned = keys::Entity::find()
-        .filter(keys::Column::ActivateAt.lte(OffsetDateTime::now_utc()))
+    let local_keys = keys::Entity::find()
+        .inner_join(identity_providers::Entity)
+        .filter(identity_providers::Column::Kind.eq(IdentityProviderKind::Local))
+        .filter(keys::Column::Use.eq(KeyUse::Sig))
         .filter(keys::Column::RevokedAt.is_null())
+        .select_only();
+    let planned = local_keys
+        .clone()
+        .filter(keys::Column::ActivateAt.lte(OffsetDateTime::now_utc()))
+        .columns([keys::Column::ProviderId, keys::Column::Kid])
+        .into_tuple::<(Uuid, String)>()
         .all(db)
         .await?;
-    for key in planned {
-        if let Err(error) = activate_inner(db, None, key.provider_id, &key.kid, true).await {
-            tracing::error!(kid=%key.kid,%error,"Scheduled signing-key rotation failed");
+    for (provider, kid) in planned {
+        if let Err(error) = activate_inner(db, None, provider, &kid, true).await {
+            tracing::error!(%kid,%error,"Scheduled signing-key rotation failed");
         }
     }
-    let rows = keys::Entity::find()
+    let expiring = local_keys
         .filter(keys::Column::Active.eq(true))
-        .filter(keys::Column::RevokedAt.is_null())
+        .filter(keys::Column::ExpiresAt.lte(OffsetDateTime::now_utc() + time::Duration::days(30)))
+        .columns([keys::Column::Kid, keys::Column::ExpiresAt])
+        .into_tuple::<(String, OffsetDateTime)>()
         .all(db)
         .await?;
-    for key in rows {
-        if key
-            .expires_at
-            .is_some_and(|at| at <= OffsetDateTime::now_utc() + time::Duration::days(30))
-        {
-            tracing::warn!(kid=%key.kid,expires_at=?key.expires_at,"Signing key expires soon; prepare replacement");
-        }
+    for (kid, expires_at) in expiring {
+        tracing::warn!(%kid, %expires_at, "Signing key expires soon; prepare replacement");
     }
     Ok(())
 }

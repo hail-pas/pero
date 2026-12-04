@@ -47,10 +47,8 @@ pub(crate) fn check_email_domain(
     if domains.is_empty() {
         return Ok(());
     }
-    let email = super::contact::ContactChannel::Email;
-    let address = email
-        .current_value(user)
-        .filter(|_| email.is_verified(user))
+    let address = super::contact::ContactChannel::Email
+        .verified_value(user)
         .ok_or("verified_email_required")?;
     if !super::enrollment::email_domain_allowed(domains, address) {
         return Err("email_domain_not_allowed");
@@ -79,6 +77,7 @@ pub(super) async fn close_if_managed<C: ConnectionTrait>(
 
 #[derive(FromQueryResult, serde::Serialize)]
 pub struct RequestStatus {
+    pub id: Uuid,
     pub status: String,
     pub reason: String,
 }
@@ -90,11 +89,52 @@ pub async fn current<C: ConnectionTrait>(
 ) -> Result<Option<RequestStatus>, sea_orm::DbErr> {
     RequestStatus::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT status, reason FROM application_access_requests WHERE user_id = $1 AND app_id = $2",
+        "SELECT id, status, reason FROM application_access_requests WHERE user_id = $1 AND app_id = $2",
         [user.into(), app.into()],
     ))
     .one(db)
     .await
+}
+
+#[derive(FromQueryResult, serde::Serialize)]
+pub struct ApplicantRequest {
+    pub app_id: Uuid,
+    pub app_name: String,
+    pub app_code: String,
+    pub tenant_id: Option<Uuid>,
+    pub tenant_name: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: time::OffsetDateTime,
+}
+
+pub async fn for_applicant<C: ConnectionTrait>(
+    db: &C,
+    user: Uuid,
+) -> Result<Vec<ApplicantRequest>, Error> {
+    Ok(
+        ApplicantRequest::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT a.id AS app_id, a.name AS app_name, a.code::text AS app_code,
+                r.tenant_id, r.tenant_name, r.status, r.reason, r.updated_at
+         FROM (
+             SELECT app_id, NULL::uuid AS tenant_id, NULL::text AS tenant_name,
+                    status, NULLIF(reason, '') AS reason, updated_at
+             FROM application_access_requests WHERE user_id = $1
+             UNION ALL
+             SELECT r.app_id, t.id, t.name, r.status, NULL, r.updated_at
+             FROM tenant_app_requests r
+             JOIN tenants t ON t.id = r.tenant_id AND t.status <> 'deleted'
+             JOIN tenant_members m ON m.tenant_id = t.id AND m.user_id = $1 AND m.status = 'active'
+             WHERE r.requested_by = $1
+         ) r JOIN apps a ON a.id = r.app_id
+         ORDER BY r.updated_at DESC, a.id, r.tenant_id",
+            [user.into()],
+        ))
+        .all(db)
+        .await?,
+    )
 }
 
 /// A true result means the caller may continue the normal authorization flow.
@@ -173,22 +213,37 @@ pub async fn submit(state: &AppState, session: &SsoSession, app: Uuid) -> Result
     Ok(false)
 }
 
-pub async fn withdraw(state: &AppState, session: &SsoSession, app: Uuid) -> Result<(), Error> {
+pub async fn withdraw(
+    state: &AppState,
+    session: &SsoSession,
+    app: Uuid,
+    request: Option<Uuid>,
+) -> Result<(), Error> {
+    let request = request.ok_or(Error::Invalid("invalid_request"))?;
     let txn = state.db.begin().await?;
     super::admin::read_lock_policy(&txn).await?;
     access::ordinary_app(&txn, app).await?;
     super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
-    if close(&txn, Some(session.user_id), Some(app)).await? > 0 {
-        access::audit(
-            &txn,
-            session.user_id,
-            session.user_id,
-            app,
-            "app_access_request_withdrawn",
-            serde_json::json!({}),
-        )
+    let updated = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE application_access_requests SET status='closed', updated_at=now()
+         WHERE id=$1 AND user_id=$2 AND app_id=$3 AND status='pending'",
+            [request.into(), session.user_id.into(), app.into()],
+        ))
         .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Error::Invalid("request_not_pending"));
     }
+    access::audit(
+        &txn,
+        session.user_id,
+        session.user_id,
+        app,
+        "app_access_request_withdrawn",
+        serde_json::json!({"request_id": request}),
+    )
+    .await?;
     txn.commit().await?;
     Ok(())
 }
@@ -214,21 +269,67 @@ pub struct PendingRequest {
     pub username: String,
 }
 
+// Use the same visibility rule for the approval queue and its counts.
+pub(crate) const PENDING_REQUESTS: &str = "r.status = 'pending' AND r.user_id <> $2
+    AND ($1 OR NOT EXISTS (SELECT 1 FROM admin_roles a WHERE a.user_id = r.user_id))";
+
+#[derive(FromQueryResult)]
+pub(crate) struct PendingApp {
+    pub(crate) app_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) count: i64,
+}
+
+pub(crate) async fn pending_apps<C: ConnectionTrait>(
+    db: &C,
+    access: &permissions::Access,
+    reviewer: Uuid,
+) -> Result<Vec<PendingApp>, Error> {
+    let app_ids = access.app_ids(permissions::Permission::AppsMembersManage);
+    if !access.super_admin && app_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = PendingApp::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "SELECT r.app_id, a.name, count(*) AS count FROM application_access_requests r
+             JOIN apps a ON a.id = r.app_id AND NOT a.system
+             WHERE {PENDING_REQUESTS} AND ($1 OR r.app_id = ANY($3::uuid[]))
+             GROUP BY r.app_id, a.name"
+        ),
+        [access.super_admin.into(), reviewer.into(), app_ids.into()],
+    ))
+    .all(db)
+    .await?;
+    Ok(rows)
+}
+
 pub async fn pending<C: ConnectionTrait>(
     db: &C,
     app: Uuid,
     page: u64,
     include_admins: bool,
+    reviewer: Uuid,
 ) -> Result<(Vec<PendingRequest>, bool), sea_orm::DbErr> {
     let size = crate::config::DASHBOARD_PAGE_SIZE as i64;
     let mut rows = PendingRequest::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT r.id, u.username::text FROM application_access_requests r JOIN users u ON u.id = r.user_id
-         WHERE r.app_id = $1 AND r.status = 'pending'
-           AND ($4 OR NOT EXISTS (SELECT 1 FROM admin_roles a WHERE a.user_id = r.user_id))
-         ORDER BY r.created_at, r.id LIMIT $2 OFFSET $3",
-        [app.into(), (size + 1).into(), ((page as i64 - 1) * size).into(), include_admins.into()],
-    )).all(db).await?;
+        format!(
+            "SELECT r.id, u.username::text FROM application_access_requests r
+             JOIN users u ON u.id = r.user_id
+             WHERE {PENDING_REQUESTS} AND r.app_id = $3
+             ORDER BY r.created_at, r.id LIMIT $4 OFFSET $5"
+        ),
+        [
+            include_admins.into(),
+            reviewer.into(),
+            app.into(),
+            (size + 1).into(),
+            ((page as i64 - 1) * size).into(),
+        ],
+    ))
+    .all(db)
+    .await?;
     let has_more = rows.len() > size as usize;
     rows.truncate(size as usize);
     Ok((rows, has_more))
@@ -257,7 +358,10 @@ pub async fn review(
         "SELECT user_id FROM application_access_requests WHERE id = $1 AND app_id = $2 AND status = 'pending'",
         [request.into(), app.into()],
     )).await?.ok_or(Error::Invalid("request_not_pending"))?.try_get("", "user_id")?;
-    if actor.session.user_id == user || reason.chars().count() > 500 {
+    if actor.session.user_id == user {
+        return Err(Error::Invalid("cannot_review_own_request"));
+    }
+    if reason.chars().count() > 500 {
         return Err(Error::Invalid("invalid_request"));
     }
     permissions::protect_user(&txn, &permission, user).await?;

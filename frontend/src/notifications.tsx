@@ -1,20 +1,15 @@
 import {
   Alert,
-  Box,
   Button,
   MenuItem,
   Stack,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableRow,
   TextField,
   Typography,
 } from "@mui/material";
 import { useRevalidator, useSearchParams } from "react-router-dom";
 import type { ViewDataMap } from "./contracts";
 import { date } from "./api";
+import { DataList, ListIdentity } from "./components/data-list";
 import { Label } from "./components/label";
 import { Heading, Panel, PaginationFooter, type Actions } from "./shared";
 import { t, useLocale } from "./i18n";
@@ -87,11 +82,18 @@ export function Notifications({
     "tenant.membership.changed": t("租户成员资格已变更"),
   };
   const deliveryError = (code?: string | null) =>
-    !code ? "—" : Object.hasOwn(errors, code) ? errors[code] : t("通知投递失败");
+    !code
+      ? "—"
+      : Object.hasOwn(errors, code)
+        ? errors[code]
+        : t("通知投递失败");
   const deliveryKind = (code: string) =>
     Object.hasOwn(kinds, code) ? kinds[code] : t("未知通知类型");
   const deliveryStatus = (code: string) =>
     Object.hasOwn(statuses, code) ? statuses[code] : t("未知状态");
+  const statusLabel = (status: string) => (
+    <Label color={tones[status] ?? "default"}>{deliveryStatus(status)}</Label>
+  );
   return (
     <>
       <Heading
@@ -127,7 +129,7 @@ export function Notifications({
         action={
           <Stack
             direction="row"
-            sx={{ alignItems: "center", flexWrap: "wrap", gap: 2 }}
+            sx={{ alignItems: "flex-end", flexWrap: "wrap", gap: 2 }}
           >
             <Button
               color="inherit"
@@ -161,206 +163,153 @@ export function Notifications({
           </Stack>
         }
       >
-        <Box sx={{ overflowX: "auto" }}>
-          <Table>
-            <TableHead>
-              <TableRow>
-                {[
-                  t("时间"),
-                  t("通知类型"),
-                  t("收件人"),
-                  t("投递状态"),
-                  t("尝试次数"),
-                  t("最近结果"),
-                  t("操作"),
-                ].map((label) => (
-                  <TableCell key={label}>{label}</TableCell>
-                ))}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {data.rows.map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell sx={{ whiteSpace: "nowrap" }}>
-                    {date(row.created_at)}
-                    <Box color="text.secondary">{date(row.updated_at)}</Box>
-                  </TableCell>
-                  <TableCell>
-                    {deliveryKind(row.kind)}
-                    <Box
-                      sx={{
-                        fontSize: 12,
-                        color: "text.secondary",
-                        overflowWrap: "anywhere",
-                      }}
-                    >
-                      {row.id}
-                    </Box>
-                  </TableCell>
-                  <TableCell>
-                    {row.channel === "email"
-                      ? t("邮箱")
+        <DataList
+          label={t("投递记录")}
+          rows={data.rows}
+          rowKey={(row) => row.id}
+          columns={[
+            {
+              label: t("通知类型"),
+              render: (row) => (
+                <ListIdentity
+                  name={deliveryKind(row.kind)}
+                  secondary={row.id}
+                />
+              ),
+            },
+            {
+              label: t("收件人"),
+              render: (row) => (
+                <ListIdentity
+                  name={row.recipient}
+                  secondary={t(
+                    row.channel === "email"
+                      ? "邮箱"
                       : row.channel === "phone"
-                        ? t("手机")
-                        : t("未知渠道")}{" "}
-                    {row.recipient}
-                  </TableCell>
-                  <TableCell>
-                    <Label color={tones[row.status] ?? "default"}>
-                      {deliveryStatus(row.status)}
-                    </Label>
-                  </TableCell>
-                  <TableCell>{row.attempts}</TableCell>
-                  <TableCell>
-                    {deliveryError(row.last_error)}{" "}
-                    {row.http_status ?? ""}
-                  </TableCell>
-                  <TableCell>
-                    <Button
-                      disabled={!data.enabled || !row.can_retry}
-                      onClick={() =>
-                        ask(
-                          "立即重试",
-                          `/dashboard/notifications/${row.id}/retry`,
-                          {},
-                          "立即调度原通知重试，沿用原幂等键和有效期。",
-                        )
-                      }
-                    >
-                      {t("立即重试")}
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </Box>
-        {!data.rows.length && <Alert severity="info">{t("暂无记录。")}</Alert>}
-      </Panel>
-      <Panel title={t("应用注销通知（最近 100 条）")}>
-        <Box sx={{ overflowX: "auto" }}>
-          <Table>
-            <TableHead>
-              <TableRow>
-                {[
-                  t("时间"),
-                  t("客户端"),
-                  t("投递状态"),
-                  t("尝试次数"),
-                  t("最近结果"),
-                  t("操作"),
-                ].map((label) => (
-                  <TableCell key={label}>{label}</TableCell>
-                ))}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {data.logout_rows?.map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell>{date(row.created_at)}</TableCell>
-                  <TableCell>{row.identifier}</TableCell>
-                  <TableCell>
-                    <Label color={tones[row.status] ?? "default"}>
-                      {deliveryStatus(row.status)}
-                    </Label>
-                  </TableCell>
-                  <TableCell>{row.attempts}</TableCell>
-                  <TableCell>{deliveryError(row.last_error)}</TableCell>
-                  <TableCell>
-                    <Button
-                      disabled={!row.can_retry}
-                      onClick={() =>
-                        ask(
-                          "立即重试",
-                          `/dashboard/logout-deliveries/${row.id}/retry`,
-                        )
-                      }
-                    >
-                      {t("立即重试")}
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </Box>
-        {!data.logout_rows?.length && (
-          <Typography variant="body2" color="text.secondary" sx={{ px: 3 }}>
-            {t("暂无记录。")}
-          </Typography>
-        )}
-      </Panel>
-      <Panel title={t("账户同步通知（最近 100 条）")}>
-        <Box sx={{ overflowX: "auto" }}>
-          <Table>
-            <TableHead>
-              <TableRow>
-                {[
-                  t("时间"),
-                  t("客户端"),
-                  t("用户 ID"),
-                  t("通知类型"),
-                  t("投递状态"),
-                  t("尝试次数"),
-                  t("最近结果"),
-                  t("操作"),
-                ].map((label) => (
-                  <TableCell key={label}>{label}</TableCell>
-                ))}
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {data.sync_rows?.map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell>{date(row.created_at)}</TableCell>
-                  <TableCell>{row.identifier}</TableCell>
-                  <TableCell>{row.user_id}</TableCell>
-                  <TableCell>
-                    {deliveryKind(row.kind)}
-                    <Box color="text.secondary">{row.id}</Box>
-                  </TableCell>
-                  <TableCell>
-                    <Label color={tones[row.status] ?? "default"}>
-                      {deliveryStatus(row.status)}
-                    </Label>
-                  </TableCell>
-                  <TableCell>{row.attempts}</TableCell>
-                  <TableCell>{deliveryError(row.last_error)}</TableCell>
-                  <TableCell>
-                    <Button
-                      disabled={!row.can_retry}
-                      onClick={() =>
-                        ask(
-                          "立即重试",
-                          `/dashboard/account-sync-deliveries/${row.id}/retry`,
-                        )
-                      }
-                    >
-                      {t("立即重试")}
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </Box>
-        {!data.sync_rows?.length && (
-          <Typography variant="body2" color="text.secondary" sx={{ px: 3 }}>
-            {t("暂无记录。")}
-          </Typography>
-        )}
-      </Panel>
-      {data.total_pages > 1 && (
+                        ? "手机"
+                        : "未知渠道",
+                  )}
+                />
+              ),
+            },
+            { label: t("投递状态"), render: (row) => statusLabel(row.status) },
+            { label: t("尝试次数"), render: (row) => row.attempts },
+            {
+              label: t("最近结果"),
+              render: (row) =>
+                `${deliveryError(row.last_error)}${row.http_status ? ` ${row.http_status}` : ""}`,
+            },
+            {
+              label: t("时间"),
+              render: (row) => (
+                <>
+                  {date(row.created_at)}
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ display: "block" }}
+                  >
+                    {date(row.updated_at)}
+                  </Typography>
+                </>
+              ),
+            },
+          ]}
+          actions={(row) => (
+            <Button
+              size="small"
+              disabled={!data.enabled || !row.can_retry}
+              onClick={() =>
+                ask(
+                  "立即重试",
+                  `/dashboard/notifications/${row.id}/retry`,
+                  {},
+                  "立即调度原通知重试，沿用原幂等键和有效期。",
+                )
+              }
+            >
+              {t("立即重试")}
+            </Button>
+          )}
+        />
         <PaginationFooter
           page={data.page}
+          count={data.rows.length}
           totalPages={data.total_pages}
-          onChange={(page) => {
-            const next = new URLSearchParams(params);
-            next.set("page", String(page));
-            setParams(next);
-          }}
         />
-      )}
+      </Panel>
+      <Panel title={t("应用注销通知（最近 100 条）")}>
+        <DataList
+          label={t("应用注销通知（最近 100 条）")}
+          rows={data.logout_rows ?? []}
+          rowKey={(row) => row.id}
+          columns={[
+            {
+              label: t("客户端"),
+              render: (row) => <ListIdentity name={row.identifier} />,
+            },
+            { label: t("投递状态"), render: (row) => statusLabel(row.status) },
+            { label: t("尝试次数"), render: (row) => row.attempts },
+            {
+              label: t("最近结果"),
+              render: (row) => deliveryError(row.last_error),
+            },
+            { label: t("时间"), render: (row) => date(row.created_at) },
+          ]}
+          actions={(row) => (
+            <Button
+              size="small"
+              disabled={!row.can_retry}
+              onClick={() =>
+                ask("立即重试", `/dashboard/logout-deliveries/${row.id}/retry`)
+              }
+            >
+              {t("立即重试")}
+            </Button>
+          )}
+        />
+      </Panel>
+      <Panel title={t("账户同步通知（最近 100 条）")}>
+        <DataList
+          label={t("账户同步通知（最近 100 条）")}
+          rows={data.sync_rows ?? []}
+          rowKey={(row) => row.id}
+          columns={[
+            {
+              label: t("通知类型"),
+              render: (row) => (
+                <ListIdentity
+                  name={deliveryKind(row.kind)}
+                  secondary={row.id}
+                />
+              ),
+            },
+            { label: t("客户端"), render: (row) => row.identifier },
+            { label: t("用户 ID"), render: (row) => row.user_id },
+            { label: t("投递状态"), render: (row) => statusLabel(row.status) },
+            { label: t("尝试次数"), render: (row) => row.attempts },
+            {
+              label: t("最近结果"),
+              render: (row) => deliveryError(row.last_error),
+            },
+            { label: t("时间"), render: (row) => date(row.created_at) },
+          ]}
+          actions={(row) => (
+            <Button
+              size="small"
+              disabled={!row.can_retry}
+              onClick={() =>
+                ask(
+                  "立即重试",
+                  `/dashboard/account-sync-deliveries/${row.id}/retry`,
+                )
+              }
+            >
+              {t("立即重试")}
+            </Button>
+          )}
+        />
+      </Panel>
     </>
   );
 }

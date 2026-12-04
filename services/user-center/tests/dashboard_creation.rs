@@ -71,7 +71,7 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
     ))
     .await
     .unwrap();
-    db.execute_unprepared("INSERT INTO identity_providers(code,name,kind,issuer) VALUES('local','Local','local','https://issuer.example.test'); INSERT INTO user_app_access(user_id,app_id) SELECT users.id,apps.id FROM users CROSS JOIN apps WHERE apps.code='user-center'").await.unwrap();
+    db.execute_unprepared("INSERT INTO identity_providers(code,name,kind,issuer) VALUES('local','Local','local','https://issuer.example.test')").await.unwrap();
     let (token, _) = state
         .session_service()
         .create(user_id, None, None, None, None)
@@ -124,10 +124,21 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
         ("scopes", "openid"),
         ("grant_types", "authorization_code"),
         ("require_pkce", "true"),
-        ("access_token_ttl", "7200"),
+        ("access_token_ttl", "30"),
         ("refresh_token_ttl", "86400"),
         ("id_token_ttl", "7200"),
     ];
+    for (field, value, expected) in [
+        ("grant_types", "unknown", "unsupported_grant_type"),
+        ("access_token_ttl", "0", "invalid_token_ttl"),
+    ] {
+        let mut invalid = client_fields.clone();
+        invalid.iter_mut().find(|(key, _)| *key == field).unwrap().1 = value;
+        assert_eq!(
+            post(&app, &cookies, "/dashboard/clients/new", &invalid).await["error"],
+            expected
+        );
+    }
     assert_eq!(
         post(&app, &cookies, "/dashboard/clients/new", &client_fields).await["code"],
         0
@@ -138,6 +149,7 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(client.access_token_ttl_seconds, 30);
     let settings = client_fields
         .iter()
         .copied()

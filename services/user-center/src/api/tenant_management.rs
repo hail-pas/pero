@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -106,7 +106,7 @@ pub async fn create(State(s): State<AppState>, h: HeaderMap, Json(f): Json<Creat
     .await
     {
         Ok(id) => (StatusCode::CREATED, Json(serde_json::json!({"id":id}))).into_response(),
-        Err(error) => mutation_response(Err(error)),
+        Err(error) => util::management_response(Err(error)),
     }
 }
 pub async fn detail(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid>) -> Response {
@@ -119,13 +119,18 @@ pub async fn detail(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid
         Err(e) => util::management_response(Err(e)),
     }
 }
-pub async fn members(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid>) -> Response {
+pub async fn members(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(filter): Query<svc::MemberFilter>,
+) -> Response {
     let user = match actor(&s, &h, Some(id)).await {
         Ok(v) => v.user.id,
         Err(e) => return *e,
     };
-    match svc::all_members(&s.db, user, id).await {
-        Ok(rows) => Json(serde_json::json!({"rows":rows})).into_response(),
+    match svc::members(&s.db, user, id, &filter).await {
+        Ok(page) => Json(page).into_response(),
         Err(e) => util::management_response(Err(e)),
     }
 }
@@ -143,7 +148,7 @@ pub async fn update_member(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    mutation_response(
+    util::management_response(
         svc::update_member(
             &s.db,
             svc::Actor::Delegated(&access, &s.config.sso),
@@ -183,7 +188,7 @@ pub async fn revoke_invitation(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    mutation_response(
+    util::management_response(
         svc::revoke_invite(
             &s.db,
             svc::Actor::Delegated(&access, &s.config.sso),
@@ -204,7 +209,7 @@ pub async fn invite(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    mutation_response(
+    util::management_response(
         svc::invite_from_client(
             &s,
             svc::Actor::Delegated(&access, &s.config.sso),
@@ -230,7 +235,7 @@ pub async fn rename(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    mutation_response(
+    util::management_response(
         svc::rename(
             &s.db,
             svc::Actor::Delegated(&access, &s.config.sso),
@@ -245,7 +250,9 @@ pub async fn leave(State(s): State<AppState>, h: HeaderMap, Path(id): Path<Uuid>
         Ok(v) => v,
         Err(e) => return *e,
     };
-    mutation_response(svc::leave(&s.db, svc::Actor::Delegated(&access, &s.config.sso), id).await)
+    util::management_response(
+        svc::leave(&s.db, svc::Actor::Delegated(&access, &s.config.sso), id).await,
+    )
 }
 #[derive(Deserialize)]
 pub struct StatusChange {
@@ -261,7 +268,7 @@ pub async fn set_status(
         Ok(v) => v,
         Err(e) => return *e,
     };
-    mutation_response(
+    util::management_response(
         svc::set_status(
             &s.db,
             svc::Actor::Delegated(&access, &s.config.sso),
@@ -270,13 +277,4 @@ pub async fn set_status(
         )
         .await,
     )
-}
-
-fn mutation_response(result: Result<(), crate::service::ManagementError>) -> Response {
-    match result {
-        Err(crate::service::ManagementError::Invalid("unauthorized")) => {
-            StatusCode::UNAUTHORIZED.into_response()
-        }
-        result => util::management_response(result),
-    }
 }

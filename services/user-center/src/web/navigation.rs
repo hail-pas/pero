@@ -1,6 +1,10 @@
 use sea_orm::DatabaseConnection;
 
 use crate::db::entity::users;
+use crate::service::{
+    ManagementError,
+    permissions::{self, Access, Permission},
+};
 use crate::web::util::UserInfo;
 
 /// One navigation contract for home, account pages and authorized dashboard pages.
@@ -11,7 +15,7 @@ pub struct UserLayout {
     pub user_avatar_url: String,
     pub can_access_dashboard: bool,
     pub has_visible_apps: bool,
-    pub admin_access: Option<crate::service::permissions::Access>,
+    pub admin_access: Option<Access>,
 }
 
 impl UserLayout {
@@ -19,38 +23,26 @@ impl UserLayout {
         db: &DatabaseConnection,
         user: &users::Model,
     ) -> Result<Self, sea_orm::DbErr> {
-        let allowed = crate::service::admin::can_access_dashboard(db, user.id).await?;
-        let mut layout = Self::build(user, allowed);
-        if allowed {
-            let access = crate::service::permissions::load(db, user.id)
-                .await
-                .map_err(|error| match error {
-                    crate::service::ManagementError::Dependency(error) => error,
-                    error => sea_orm::DbErr::Custom(error.to_string()),
-                })?;
-            layout.has_visible_apps = access.super_admin
-                || !access
-                    .app_ids(crate::service::permissions::Permission::AppsRead)
-                    .is_empty();
-            layout.admin_access = Some(access);
-        }
-        Ok(layout)
+        let access = match permissions::load(db, user.id).await {
+            Ok(access) => Some(access),
+            Err(ManagementError::Invalid("forbidden")) => None,
+            Err(ManagementError::Dependency(error)) => return Err(error),
+            Err(error) => return Err(sea_orm::DbErr::Custom(error.to_string())),
+        };
+        Ok(Self::build(user, access))
     }
 
-    /// Only used after the dashboard middleware has authorized the current request.
-    pub(super) fn for_dashboard(user: &users::Model) -> Self {
-        Self::build(user, true)
-    }
-
-    fn build(user: &users::Model, can_access_dashboard: bool) -> Self {
+    pub(super) fn build(user: &users::Model, access: Option<Access>) -> Self {
         let info = UserInfo::from_user(user);
         Self {
             user_username: info.username,
             user_name: info.name,
             user_avatar_url: info.avatar_url,
-            can_access_dashboard,
-            has_visible_apps: false,
-            admin_access: None,
+            can_access_dashboard: access.is_some(),
+            has_visible_apps: access
+                .as_ref()
+                .is_some_and(|access| access.has_app_permission(Permission::AppsRead)),
+            admin_access: access,
         }
     }
 }

@@ -16,7 +16,12 @@ import {
   Typography,
 } from "@mui/material";
 import { useState } from "react";
-import { Link as RouterLink } from "react-router-dom";
+import {
+  Link as RouterLink,
+  Navigate,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
 import { lower, type Values } from "./api";
 import { Label } from "./components/label";
 import { type Field } from "./forms";
@@ -26,6 +31,12 @@ export const names: Record<string, string> = {
   apps: "应用",
   users: "用户",
   providers: "身份提供方",
+};
+
+export const managementTitles = {
+  apps: { create: "新建应用", edit: "编辑应用" },
+  users: { create: "新建用户", edit: "编辑用户" },
+  providers: { create: "新建身份提供方", edit: "编辑身份提供方" },
 };
 
 /** Page title block shared by every workspace screen. */
@@ -42,7 +53,7 @@ export function Heading({
 }) {
   useLocale();
   return (
-    <Box sx={{ mb: { xs: 3, md: 4 } }}>
+    <Box component="header" sx={{ mb: { xs: 2.5, md: 3.25 } }}>
       {back && (
         <Button
           component={RouterLink}
@@ -58,13 +69,24 @@ export function Heading({
       <Stack
         direction={{ xs: "column", sm: "row" }}
         sx={{
-          alignItems: { xs: "flex-start", sm: "flex-end" },
+          alignItems: { xs: "flex-start", sm: "center" },
           justifyContent: "space-between",
           gap: 2,
         }}
       >
         <Box sx={{ minWidth: 0 }}>
-          <Typography variant="h4">{title}</Typography>
+          <Typography
+            component="h1"
+            variant="h4"
+            sx={{
+              fontSize: { xs: 28, md: 36 },
+              fontWeight: 760,
+              lineHeight: 1.22,
+              letterSpacing: "-.045em",
+            }}
+          >
+            {title}
+          </Typography>
           {description ? (
             <Typography
               variant="body2"
@@ -95,11 +117,13 @@ export function Heading({
 
 /** A card with a compact header, used for every section on a page. */
 export function Panel({
+  id,
   title,
   description,
   children,
   action,
 }: {
+  id?: string;
   title: React.ReactNode;
   description?: React.ReactNode;
   children: React.ReactNode;
@@ -107,7 +131,12 @@ export function Panel({
 }) {
   useLocale();
   return (
-    <Card sx={{ mb: 3 }}>
+    <Card
+      className="workspace-panel"
+      component="section"
+      id={id}
+      sx={{ mb: 2.25, scrollMarginTop: id ? "88px" : undefined }}
+    >
       <Stack
         direction="row"
         sx={{
@@ -115,13 +144,17 @@ export function Panel({
           alignItems: "flex-start",
           flexWrap: "wrap",
           gap: 2,
-          px: 3,
-          pt: 2.75,
+          px: { xs: 2, sm: 2.625 },
+          pt: 2.375,
           pb: 1.5,
         }}
       >
         <Box sx={{ minWidth: 0 }}>
-          <Typography variant="h6" sx={{ overflowWrap: "anywhere" }}>
+          <Typography
+            component="h2"
+            variant="h6"
+            sx={{ fontWeight: 730, overflowWrap: "anywhere" }}
+          >
             {title}
           </Typography>
           {description ? (
@@ -147,7 +180,9 @@ export function Panel({
           </Box>
         ) : null}
       </Stack>
-      <CardContent sx={{ px: 3, pt: 1, pb: 3 }}>{children}</CardContent>
+      <CardContent sx={{ px: { xs: 2, sm: 2.625 }, pt: 1, pb: 2.5 }}>
+        {children}
+      </CardContent>
     </Card>
   );
 }
@@ -165,6 +200,12 @@ const statusMap: Record<
   pending_verification: { label: "待验证", color: "warning" },
   ready: { label: "待完成", color: "info" },
   completed: { label: "已完成", color: "success" },
+  accepted: { label: "已加入", color: "success" },
+  approved: { label: "已批准", color: "success" },
+  rejected: { label: "已拒绝", color: "error" },
+  withdrawn: { label: "已撤回", color: "default" },
+  closed: { label: "申请已关闭", color: "default" },
+  blocked: { label: "组织已停用", color: "warning" },
   disabled: { label: "已停用", color: "default" },
   false: { label: "已停用", color: "default" },
   expired: { label: "已过期", color: "default" },
@@ -187,69 +228,63 @@ export function providerKind(value: string) {
   }
 }
 
-export function Status({ value }: { value: unknown }) {
+export function Status({ value, label }: { value: unknown; label?: string }) {
   useLocale();
   const key = lower(value);
   if (Object.hasOwn(statusMap, key)) {
     const status = statusMap[key];
-    return <Label color={status.color}>{t(status.label)}</Label>;
+    return (
+      <Label
+        color={status.color}
+        sx={{
+          borderRadius: 4,
+          px: 1.1,
+          "&::before": {
+            content: '""',
+            width: 6,
+            height: 6,
+            borderRadius: "50%",
+            bgcolor: "currentColor",
+          },
+        }}
+      >
+        {label ?? t(status.label)}
+      </Label>
+    );
   }
-  return <Label>{t("未知状态")}</Label>;
+  return <Label>{label ?? t("未知状态")}</Label>;
 }
 
-export function Empty({ text = "暂无数据" }: { text?: string }) {
+export function Empty({
+  text = "暂无数据",
+  hint = true,
+}: {
+  text?: string;
+  hint?: boolean;
+}) {
   useLocale();
   return (
-    <Stack sx={{ alignItems: "center", py: 6, textAlign: "center" }}>
+    <Stack sx={{ alignItems: "center", py: 5, px: 2, textAlign: "center" }}>
       <Box
         sx={{
           display: "grid",
           placeItems: "center",
-          width: 52,
-          height: 52,
-          borderRadius: "50%",
-          bgcolor: "background.neutral",
-          color: "text.disabled",
-          mb: 2,
+          width: 44,
+          height: 44,
+          borderRadius: "12px",
+          bgcolor: "var(--surface-accent-subtle)",
+          color: "primary.main",
+          mb: 1.5,
         }}
       >
         <SearchRounded sx={{ fontSize: 24 }} />
       </Box>
       <Typography variant="subtitle2">{t(text)}</Typography>
-      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>
-        {t("调整筛选条件或创建新的记录。")}
-      </Typography>
-    </Stack>
-  );
-}
-
-/** Search and filter controls aligned above a table or list. */
-export function Toolbar({
-  children,
-  actions,
-}: {
-  children: React.ReactNode;
-  actions?: React.ReactNode;
-}) {
-  return (
-    <Stack
-      direction={{ xs: "column", md: "row" }}
-      spacing={2}
-      sx={{
-        justifyContent: "space-between",
-        alignItems: { xs: "stretch", md: "center" },
-        gap: 2,
-        p: 3,
-      }}
-    >
-      <Stack
-        direction={{ xs: "column", sm: "row" }}
-        spacing={2}
-        sx={{ flex: 1, alignItems: { xs: "stretch", sm: "center" }, gap: 2 }}
-      >
-        {children}
-      </Stack>
-      {actions}
+      {hint && (
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>
+          {t("调整筛选条件或创建新的记录。")}
+        </Typography>
+      )}
     </Stack>
   );
 }
@@ -295,26 +330,41 @@ export function MetaGrid({
 
 /** Pagination row with a record summary, used under lists and tables. */
 export function PaginationFooter({
-  page,
-  totalPages,
+  page = 1,
+  totalPages = 1,
   count,
-  onChange,
+  queryKey = "page",
+  hash = "",
 }: {
   page: number;
   totalPages: number;
   count?: number;
-  onChange: (page: number) => void;
+  queryKey?: string;
+  hash?: string;
 }) {
   useLocale();
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  const lastPage = Math.max(1, totalPages);
+
+  function pageLocation(value: number) {
+    const params = new URLSearchParams(search);
+    params.set(queryKey, String(value));
+    return { pathname, search: params.toString(), hash };
+  }
+
+  if (page > lastPage) return <Navigate to={pageLocation(lastPage)} replace />;
+
   return (
     <Stack
-      direction={{ xs: "column", sm: "row" }}
+      direction="row"
       sx={{
         justifyContent: "space-between",
-        alignItems: { xs: "flex-start", sm: "center" },
-        gap: 2,
-        px: 3,
-        py: 2,
+        alignItems: "center",
+        flexWrap: "wrap",
+        gap: 1.25,
+        px: { xs: 2, sm: 2.5 },
+        py: 1.5,
         borderTop: 1,
         borderColor: "divider",
       }}
@@ -327,12 +377,16 @@ export function PaginationFooter({
               "1": page,
             })}
       </Typography>
-      <Pagination
-        size="small"
-        count={Math.max(1, totalPages)}
-        page={page}
-        onChange={(_, value) => onChange(value)}
-      />
+      {lastPage > 1 && (
+        <Pagination
+          size="small"
+          count={lastPage}
+          page={page}
+          onChange={(_, value) => {
+            if (value !== page) void navigate(pageLocation(value));
+          }}
+        />
+      )}
     </Stack>
   );
 }

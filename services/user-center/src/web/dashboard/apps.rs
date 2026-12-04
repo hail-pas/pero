@@ -8,13 +8,15 @@ use crate::service::app::{self, AppUpdate};
 use crate::state::app::AppState;
 use crate::web::dashboard::dto::{AppDetailView, AppFormData, AppFormView, AppListView};
 use crate::web::dashboard::guard::{AdminContext, AdminPage};
-use crate::web::util::{self, CsrfOnly, view_response};
+use crate::web::util::{self, view_response};
 
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     pub q: Option<String>,
     pub status: Option<String>,
     pub page: Option<u64>,
+    #[serde(default)]
+    pub pending: bool,
 }
 
 pub async fn list(
@@ -23,6 +25,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
     admin: AdminContext,
 ) -> Response {
+    let pending_for = query.pending.then_some(admin.user.id);
     let access = admin.access.clone();
     let AdminPage {
         layout,
@@ -31,17 +34,22 @@ pub async fn list(
         ..
     } = AdminPage::new(&state, jar, admin);
 
-    let page_num = query.page.unwrap_or(1).max(1);
+    let page_num = crate::config::page_number(query.page);
     let q = query.q.unwrap_or_default();
     let status_filter = query.status.unwrap_or_default();
-
-    let (apps_list, total_pages) =
-        match crate::db::helper::admin::list_apps(&state.db, page_num, &q, &status_filter, &access)
-            .await
-        {
-            Ok(data) => data,
-            Err(error) => return util::dependency_error(error),
-        };
+    let (apps_list, total_pages) = match crate::db::helper::admin::list_apps(
+        &state.db,
+        page_num,
+        &q,
+        &status_filter,
+        &access,
+        pending_for,
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(error) => return util::dependency_error(error),
+    };
 
     let tpl = AppListView {
         layout,
@@ -229,15 +237,17 @@ fn app_input(form: &AppFormData) -> AppUpdate {
     }
 }
 
-pub async fn toggle_status(
+pub async fn set_enabled(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: super::guard::AdminContext,
     Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<CsrfOnly>,
+    axum::Form(form): axum::Form<super::dto::SetEnabled>,
 ) -> Response {
     if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
         return response;
     }
-    util::management_response(app::toggle_status(&state.db, &admin.actor(&state), id).await)
+    util::management_response(
+        app::set_enabled(&state.db, &admin.actor(&state), id, form.enabled).await,
+    )
 }

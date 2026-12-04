@@ -7,6 +7,29 @@ pub fn allowed(requested: &[String], allowed: &[String]) -> bool {
     requested.iter().all(|scope| contains(allowed, scope))
 }
 
+// RFC 6749 §3.3 scope-token
+pub fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+}
+
+pub fn parse(value: &str) -> Option<Vec<String>> {
+    value
+        .split(' ')
+        .map(|token| valid_token(token).then(|| token.to_owned()))
+        .collect()
+}
+
+/// A replacement refresh token retains the original grant; only the access token is narrowed.
+pub fn refresh_scopes(requested: Option<&str>, granted: &[String]) -> Option<Vec<String>> {
+    match requested {
+        None => Some(granted.to_vec()),
+        Some(value) => parse(value).filter(|scopes| allowed(scopes, granted)),
+    }
+}
+
 pub fn user_claims(
     user: &crate::db::entity::users::Model,
     scopes: &[String],
@@ -28,6 +51,19 @@ pub fn user_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scope_syntax_is_shared_by_authorization_and_refresh() {
+        let granted = vec!["openid".to_owned(), "tenant.manage".to_owned()];
+        assert_eq!(parse("openid tenant.manage"), Some(granted.clone()));
+        assert_eq!(
+            refresh_scopes(Some("tenant.manage"), &granted),
+            Some(vec!["tenant.manage".into()])
+        );
+        for value in ["", "openid\ttenant.manage", "a\"b", "a\\b", "a日", "a  b"] {
+            assert!(parse(value).is_none());
+        }
+    }
+
     #[test]
     fn removed_and_custom_scopes_are_not_granted() {
         assert!(!allowed(&["email".into()], &["openid".into()]));
@@ -69,26 +105,4 @@ mod claim_tests {
             serde_json::json!({"phone_number":"+123456789","phone_number_verified":true})
         );
     }
-}
-
-/// A replacement refresh token retains the original grant; only the access token is narrowed.
-pub fn refresh_scopes(requested: Option<&str>, granted: &[String]) -> Option<Vec<String>> {
-    let Some(requested) = requested else {
-        return Some(granted.to_vec());
-    };
-    let scopes: Vec<String> = requested
-        .split(' ')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    if scopes.is_empty()
-        || scopes.iter().any(|s| {
-            s.bytes()
-                .any(|b| !(b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b)))
-        })
-        || !allowed(&scopes, granted)
-    {
-        return None;
-    }
-    Some(scopes)
 }

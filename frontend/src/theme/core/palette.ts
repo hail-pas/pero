@@ -1,8 +1,4 @@
-import type {
-  ColorSystemOptions,
-  PaletteColor,
-  PaletteColorChannel,
-} from "@mui/material/styles";
+import type { ColorSystemOptions, PaletteColor } from "@mui/material/styles";
 
 import { createPaletteChannel, varAlpha } from "minimal-shared/utils";
 
@@ -17,18 +13,11 @@ import type { ThemeColorScheme } from "../types";
  * @to {@link file://./../extend-theme-types.d.ts}
  */
 
-// Keys for the palette colors
-export type PaletteColorKey =
-  "primary" | "secondary" | "info" | "success" | "warning" | "error";
-
 // Palette color without additional channels
 export type PaletteColorNoChannels = Omit<
   PaletteColor,
   "lighterChannel" | "darkerChannel"
 >;
-
-// Palette color with additional channels
-export type PaletteColorWithChannels = PaletteColor & PaletteColorChannel;
 
 // Extended common colors
 export type CommonColorsExtend = {
@@ -117,9 +106,9 @@ export const background = {
     neutral: grey[200],
   }),
   dark: createPaletteChannel({
-    paper: grey[800],
+    paper: "#1D1E30",
     default: grey[900],
-    neutral: "#25313C",
+    neutral: "#25263A",
   }),
 };
 
@@ -176,11 +165,12 @@ export const palette: Partial<
     ...basePalette,
     text: text.light,
     background: background.light,
+    divider: "#E7E8F0",
     action: action.light,
   },
   dark: {
     ...basePalette,
-    primary: darkAccent(themeConfig.palette.primary, "#569DF5"),
+    primary: darkAccent(themeConfig.palette.primary, "#D5C9FF"),
     secondary: darkAccent(themeConfig.palette.secondary, "#AD73F8"),
     info: darkAccent(themeConfig.palette.info),
     success: darkAccent(themeConfig.palette.success),
@@ -188,6 +178,7 @@ export const palette: Partial<
     error: darkAccent(themeConfig.palette.error),
     text: text.dark,
     background: background.dark,
+    divider: "#34354D",
     action: action.dark,
   },
 };

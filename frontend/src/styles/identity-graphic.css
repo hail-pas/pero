@@ -1,0 +1,90 @@
+.identity-graphic {
+  width: 100%;
+  max-width: 420px;
+  aspect-ratio: 1;
+  margin-inline: auto;
+}
+
+.identity-graphic--auth {
+  max-width: 360px;
+}
+
+.identity-graphic > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.identity-graphic__ambient {
+  opacity: 0.21;
+}
+
+.identity-graphic__shadow {
+  opacity: 0.22;
+}
+
+[data-color-scheme="dark"] .identity-graphic__ambient {
+  opacity: 0.5;
+}
+
+[data-color-scheme="dark"] .identity-graphic__shadow {
+  opacity: 0.54;
+}
+
+.identity-graphic__bloom {
+  opacity: 0.19;
+}
+.identity-graphic__glint {
+  opacity: 0.1;
+}
+.identity-graphic__ripple {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .identity-graphic__bloom {
+    animation: identity-bloom 8.4s ease-in-out infinite;
+  }
+
+  .identity-graphic__glint {
+    animation: identity-glint 8.4s ease-in-out infinite;
+  }
+
+  .identity-graphic__ripple {
+    animation: identity-ripple 2s ease-in-out both;
+  }
+}
+
+@keyframes identity-bloom {
+  0%,
+  12%,
+  67%,
+  100% {
+    opacity: 0.16;
+  }
+  36% {
+    opacity: 0.49;
+  }
+}
+
+@keyframes identity-glint {
+  0%,
+  12%,
+  67%,
+  100% {
+    opacity: 0.09;
+  }
+  36% {
+    opacity: 0.37;
+  }
+}
+
+@keyframes identity-ripple {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  45% {
+    opacity: 0.2;
+  }
+}

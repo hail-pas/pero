@@ -1,4 +1,8 @@
-use crate::{state::app::AppState, web::util};
+use crate::{
+    service::permissions::{GRANTS_SQL, Grants},
+    state::app::AppState,
+    web::util,
+};
 use axum::response::IntoResponse;
 use axum::{
     Form,
@@ -14,6 +18,7 @@ struct Row {
     user_id: Uuid,
     username: String,
     role: String,
+    grants: Option<Grants>,
 }
 #[derive(Deserialize)]
 pub struct Input {
@@ -57,7 +62,7 @@ pub async fn list(
     admin: super::guard::AdminContext,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let page = query.page.unwrap_or(1).max(1);
+    let page = crate::config::page_number(query.page);
     let page_size = crate::config::DASHBOARD_PAGE_SIZE;
     let filter = "FROM admin_roles r JOIN users u ON u.id=r.user_id WHERE ($1='' OR strpos(lower(u.username::text),lower($1))>0) AND ($2='' OR r.role=$2)";
     #[derive(FromQueryResult)]
@@ -79,31 +84,29 @@ pub async fn list(
     };
     let mut values = values;
     values.extend([page_size.into(), ((page - 1) * page_size).into()]);
-    let rows=Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,format!("SELECT r.user_id,u.username::text,r.role {filter} ORDER BY u.username,r.user_id LIMIT $3 OFFSET $4"),values)).all(&state.db).await;
+    let rows = Row::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "SELECT r.user_id,u.username::text,r.role,{GRANTS_SQL} AS grants {filter}
+                 ORDER BY u.username,r.user_id LIMIT $3 OFFSET $4"
+        ),
+        values,
+    ))
+    .all(&state.db)
+    .await;
     match rows {
         Ok(rows) => {
-            let mut values = Vec::new();
-            for row in rows {
-                let grants = if row.role == "admin" {
-                    match crate::service::permissions::load(&state.db, row.user_id).await {
-                        Ok(a) => Some(a.grants),
-                        Err(e) => return util::management_response(Err(e)),
-                    }
-                } else {
-                    None
-                };
-                values.push(serde_json::json!({"user_id":row.user_id,"username":row.username,"role":row.role,"grants":grants}));
-            }
             let apps = match crate::db::helper::admin::list_all_apps_brief(&state.db, None).await {
                 Ok(a) => a,
                 Err(e) => return util::dependency_error(e),
             };
 
-            let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
+            let current_user_id = admin.user.id;
+            let page_data = super::guard::AdminPage::new(&state, jar, admin);
             util::view_response(
                 "AdminRolesView",
-                serde_json::json!({"rows":values,"current_user_id":admin.user.id,"page":page,"total_pages":total.div_ceil(page_size),"catalog":crate::service::permissions::catalog(),"apps":apps,"csrf_token":csrf_token,"layout":super::guard::AdminPage::new(&state,jar.clone(),admin).layout}),
-                jar,
+                serde_json::json!({"rows":rows,"current_user_id":current_user_id,"page":page,"total_pages":total.div_ceil(page_size),"catalog":crate::service::permissions::catalog(),"apps":apps,"csrf_token":page_data.csrf_token,"layout":page_data.layout}),
+                page_data.jar,
             )
         }
         Err(e) => util::dependency_error(e),

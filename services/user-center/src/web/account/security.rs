@@ -22,7 +22,7 @@ use crate::{
     state::{app::AppState, session::SsoSession},
     web::{
         dashboard::guard::AdminContext,
-        session::extract_session,
+        session::extract_account,
         util::{self, CsrfOnly},
     },
 };
@@ -36,31 +36,17 @@ impl FromRequestParts<AppState> for AccountContext {
     type Rejection = Response;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
         let jar = CookieJar::from_headers(&parts.headers);
-        let session = extract_session(state, &jar)
+        let (session, user) = extract_account(state, &jar, true)
             .await
             .map_err(IntoResponse::into_response)?
             .ok_or_else(|| {
-                // A mutation endpoint cannot be resumed by browser navigation after login.
-                let target = if parts.method == axum::http::Method::POST {
-                    let path = parts.uri.path();
-                    let section = path
-                        .match_indices('/')
-                        .nth(2)
-                        .map_or(path, |(i, _)| &path[..i]);
-                    crate::web::security_gate::return_to(
-                        &parts.headers,
-                        crate::web::security_gate::reauth_return_to(path).unwrap_or(section),
-                    )
-                } else {
-                    parts.uri.to_string()
-                };
+                let target = crate::web::security_gate::account_return_to(
+                    &parts.method,
+                    &parts.uri,
+                    &parts.headers,
+                );
                 super::mfa::redirect_to("/account/login", &target).into_response()
             })?;
-        let user = users::Entity::find_by_id(session.user_id)
-            .one(&state.db)
-            .await
-            .map_err(util::dependency_error)?
-            .ok_or_else(|| Redirect::to("/account/login").into_response())?;
         Ok(Self { session, user })
     }
 }
@@ -183,7 +169,7 @@ pub async fn sessions(
     account: AccountContext,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let page = query.page.unwrap_or(1).max(1);
+    let page = crate::config::page_number(query.page);
     let paginator = crate::db::helper::session::valid_query(
         time::OffsetDateTime::now_utc(),
         state.config.sso.session_idle_ttl_seconds,
@@ -276,7 +262,10 @@ pub async fn revoke_sessions(
     .await;
     match result {
         Err(error) => util::management_response(Err(error)),
-        Ok(()) if logout => {
+        Ok(0) if form.scope == "one" => {
+            util::management_response(Err(crate::service::ManagementError::Invalid("not_found")))
+        }
+        Ok(_) if logout => {
             let cookies = state.cookie_factory();
             (
                 jar.add(cookies.clear_cookie(cookies.session_cookie_name())),
@@ -284,7 +273,7 @@ pub async fn revoke_sessions(
             )
                 .into_response()
         }
-        Ok(()) => pero_api_axum::json_ok(),
+        Ok(_) => pero_api_axum::json_ok(),
     }
 }
 
@@ -324,7 +313,7 @@ async fn activity_page(
     user_id: Option<Uuid>,
     query: ListQuery,
 ) -> Response {
-    let page = query.page.unwrap_or(1).max(1);
+    let page = crate::config::page_number(query.page);
     if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
         return pero_api_axum::json_error("invalid_request");
     }
@@ -431,7 +420,7 @@ pub async fn authorizations(
     account: AccountContext,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let page = query.page.unwrap_or(1).max(1);
+    let page = crate::config::page_number(query.page);
     let paginator = user_consents::Entity::find()
         .filter(user_consents::Column::UserId.eq(account.user.id))
         .order_by_desc(user_consents::Column::GrantedAt)

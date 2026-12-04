@@ -36,24 +36,25 @@ impl<'a> SessionService<'a> {
     /// The database is authoritative for revocation. A joined read avoids a cache
     /// roundtrip followed by the same database checks on every cache hit.
     pub async fn validate(&self, token: &str) -> Result<Option<SsoSession>, AppError> {
-        let token_hash = pero_utils::crypto::sha256_hex(token);
+        Ok(self
+            .validate_account(token, true)
+            .await?
+            .map(|(session, _)| session))
+    }
+
+    pub(crate) async fn validate_account(
+        &self,
+        token: &str,
+        record_activity: bool,
+    ) -> Result<Option<(SsoSession, users::Model)>, AppError> {
         let now = OffsetDateTime::now_utc();
-        let row = session_helper::primary_query(now, self.config.session_idle_ttl_seconds)
-            .filter(sso_sessions::Column::TokenHash.eq(token_hash))
-            .find_also_related(users::Entity)
-            .one(self.db)
-            .await
-            .map_err(|e| {
-                AppError::internal("session_query_failed", "Session query failed").with_source(e)
-            })?;
-        let Some((session, Some(user))) = row else {
+        let query = session_helper::primary_query(now, self.config.session_idle_ttl_seconds);
+        let Some((session, user)) = self.load_account(query, token).await? else {
             return Ok(None);
         };
-        if user.deleted_at.is_some() || user.status != UserStatus::Active {
-            return Ok(None);
-        }
-        if now - session.last_seen_at
-            >= time::Duration::seconds(self.config.session_touch_interval_seconds as i64)
+        if record_activity
+            && now - session.last_seen_at
+                >= time::Duration::seconds(self.config.session_touch_interval_seconds as i64)
         {
             session_helper::touch_last_seen_after(
                 self.db,
@@ -65,12 +66,45 @@ impl<'a> SessionService<'a> {
                 AppError::internal("session_touch_failed", "Session update failed").with_source(e)
             })?;
         }
-        Ok(Some(SsoSession {
-            id: session.id,
-            reauthenticated_at: session.reauthenticated_at,
-            created_at: session.created_at,
-            user_id: session.user_id,
-            identity_id: session.identity_id,
+        Ok(Some((
+            SsoSession {
+                id: session.id,
+                reauthenticated_at: session.reauthenticated_at,
+                created_at: session.created_at,
+                user_id: session.user_id,
+                identity_id: session.identity_id,
+            },
+            user,
+        )))
+    }
+
+    pub(crate) async fn browser_account(
+        &self,
+        token: &str,
+    ) -> Result<Option<(sso_sessions::Model, users::Model)>, AppError> {
+        let query = session_helper::valid_query(
+            OffsetDateTime::now_utc(),
+            self.config.session_idle_ttl_seconds,
+        );
+        self.load_account(query, token).await
+    }
+
+    async fn load_account(
+        &self,
+        query: sea_orm::Select<sso_sessions::Entity>,
+        token: &str,
+    ) -> Result<Option<(sso_sessions::Model, users::Model)>, AppError> {
+        let row = query
+            .filter(sso_sessions::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(token)))
+            .find_also_related(users::Entity)
+            .one(self.db)
+            .await
+            .map_err(|e| {
+                AppError::internal("session_query_failed", "Session query failed").with_source(e)
+            })?;
+        Ok(row.and_then(|(session, user)| {
+            user.filter(|user| user.deleted_at.is_none() && user.status == UserStatus::Active)
+                .map(|user| (session, user))
         }))
     }
 

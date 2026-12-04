@@ -26,7 +26,7 @@ pub struct OpenIdConfiguration {
     pub token_endpoint_auth_methods_supported: Vec<&'static str>,
     pub claims_supported: Vec<&'static str>,
     pub code_challenge_methods_supported: Vec<&'static str>,
-    pub grant_types_supported: Vec<&'static str>,
+    pub grant_types_supported: &'static [&'static str],
 }
 
 pub async fn openid_configuration(State(state): State<AppState>) -> Response {
@@ -86,7 +86,7 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Response {
             "membership_role",
         ],
         code_challenge_methods_supported: vec!["S256"],
-        grant_types_supported: vec!["authorization_code", "refresh_token"],
+        grant_types_supported: crate::service::client::SUPPORTED_GRANT_TYPES,
     };
 
     (

@@ -3,7 +3,6 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::entity::authorization_codes;
-use crate::db::enums::CodeChallengeMethod;
 
 pub struct CreateParams {
     pub code_hash: String,
@@ -17,7 +16,6 @@ pub struct CreateParams {
     pub scopes: Vec<String>,
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<CodeChallengeMethod>,
     pub expires_at: OffsetDateTime,
     pub takeover_allowed: bool,
 }
@@ -52,7 +50,6 @@ where
         scopes: Set(params.scopes),
         nonce: Set(params.nonce),
         code_challenge: Set(params.code_challenge),
-        code_challenge_method: Set(params.code_challenge_method),
         created_at: Set(now),
         expires_at: Set(params.expires_at),
         consumed_at: Set(None),

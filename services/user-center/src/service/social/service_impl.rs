@@ -30,12 +30,11 @@ impl<'a> SocialLoginService<'a> {
         }
     }
 
-    fn adapter_for(kind: &IdentityProviderKind) -> Box<dyn adapter::SocialProviderAdapter> {
+    fn adapter_for(kind: &IdentityProviderKind) -> &'static dyn adapter::SocialProviderAdapter {
         match kind {
-            IdentityProviderKind::Oauth2 | IdentityProviderKind::Oidc => {
-                Box::new(oauth2_adapter::OAuth2Adapter)
-            }
-            IdentityProviderKind::Wechat => Box::new(wechat_adapter::WechatAdapter),
+            IdentityProviderKind::Oauth2 => &oauth2_adapter::OAuth2Adapter::OAuth2,
+            IdentityProviderKind::Oidc => &oauth2_adapter::OAuth2Adapter::Oidc,
+            IdentityProviderKind::Wechat => &wechat_adapter::WechatAdapter,
             _ => unreachable!("unsupported provider kind for social login"),
         }
     }
@@ -313,23 +312,20 @@ impl<'a> SocialLoginService<'a> {
                 "upstream subject mismatch".into(),
             ));
         }
-        if adapter_info.sub.is_empty() {
-            return Err(SocialLoginError::UserinfoFailed("missing subject".into()));
-        }
         let mut email = adapter_info.email;
         let mut email_verified = adapter_info.email_verified;
 
-        if email.is_none()
+        if (email.is_none() || !email_verified)
             && matches!(
                 provider.provider.kind,
                 IdentityProviderKind::Oauth2 | IdentityProviderKind::Oidc
             )
-            && let Some((e, v)) = self
-                .fetch_provider_emails(provider, &token_result.access_token)
+            && let Some(verified) = self
+                .fetch_verified_email(provider, &token_result.access_token)
                 .await?
         {
-            email = Some(e);
-            email_verified = v;
+            email = Some(verified);
+            email_verified = true;
         }
 
         Ok(SocialUserInfo {
@@ -343,11 +339,11 @@ impl<'a> SocialLoginService<'a> {
         })
     }
 
-    async fn fetch_provider_emails(
+    async fn fetch_verified_email(
         &self,
         provider: &ProviderWithSecret,
         access_token: &str,
-    ) -> Result<Option<(String, bool)>, SocialLoginError> {
+    ) -> Result<Option<String>, SocialLoginError> {
         let endpoint = match provider
             .provider
             .settings
@@ -367,6 +363,7 @@ impl<'a> SocialLoginService<'a> {
                 http::HeaderValue::from_static("Pero/1.0"),
             )
             .bearer_auth(access_token)
+            .map_err(|e| SocialLoginError::UserinfoFailed(e.to_string()))?
             .send()
             .await
             .map_err(|e| SocialLoginError::UserinfoFailed(format!("emails fetch: {e}")))?;
@@ -376,29 +373,19 @@ impl<'a> SocialLoginService<'a> {
         let Some(list) = emails.as_array() else {
             return Ok(None);
         };
-        for entry in list {
-            let is_primary = entry
-                .get("primary")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let is_verified = entry
-                .get("verified")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if is_primary && let Some(addr) = helper::str_field(entry, "email") {
-                return Ok(Some((addr, is_verified)));
+        let verified = list
+            .iter()
+            .filter(|entry| entry["verified"].as_bool() == Some(true));
+        let mut fallback = None;
+        for entry in verified {
+            if let Some(address) = helper::str_field(entry, "email") {
+                if entry["primary"].as_bool() == Some(true) {
+                    return Ok(Some(address));
+                }
+                fallback.get_or_insert(address);
             }
         }
-        for entry in list {
-            let is_verified = entry
-                .get("verified")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if is_verified && let Some(addr) = helper::str_field(entry, "email") {
-                return Ok(Some((addr, true)));
-            }
-        }
-        Ok(None)
+        Ok(fallback)
     }
 
     pub async fn resolve_identity(
@@ -429,9 +416,9 @@ impl<'a> SocialLoginService<'a> {
                 .one(self.db)
                 .await
                 .map_err(|e| SocialLoginError::Internal(e.to_string()))?
-                .ok_or_else(|| SocialLoginError::Internal("user not found".into()))?;
+                .ok_or(SocialLoginError::IdentityUnavailable)?;
             if user.deleted_at.is_some() || user.status != UserStatus::Active {
-                return Err(SocialLoginError::Internal("user unavailable".into()));
+                return Err(SocialLoginError::IdentityUnavailable);
             }
             let id = identity.id;
             let now = time::OffsetDateTime::now_utc();
@@ -448,7 +435,7 @@ impl<'a> SocialLoginService<'a> {
         }
 
         if info.sub.is_empty() {
-            return Err(SocialLoginError::Internal("no subject".into()));
+            return Err(SocialLoginError::IdentityUnavailable);
         }
 
         if purpose == LoginPurpose::Login
@@ -489,7 +476,7 @@ impl<'a> SocialLoginService<'a> {
 
         match user {
             Some(u) if u.status == UserStatus::Active => Ok(Some(u)),
-            Some(_) => Err(SocialLoginError::Internal("user unavailable".into())),
+            Some(_) => Err(SocialLoginError::IdentityUnavailable),
             None => Ok(None),
         }
     }

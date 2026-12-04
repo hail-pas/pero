@@ -81,9 +81,11 @@ pub(crate) fn clear_flow(jar: CookieJar) -> CookieJar {
     ]
     .into_iter()
     .fold(jar, |jar, name| {
-        jar.add(pero_api_axum::cookie::clear_cookie_with_domain(
-            name, "/sso", None,
-        ))
+        jar.add(
+            Cookie::build((name, ""))
+                .path("/sso")
+                .max_age(time::Duration::ZERO),
+        )
     })
 }
 
@@ -760,7 +762,10 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
         p.is_fresh()
             && p.invitation_hash.as_deref() == Some(pero_utils::crypto::sha256_hex(token).as_str())
     });
-    let closed = policy.emergency_stop || (existing.is_none() && policy.mode == "closed");
+    let policy_error = policy
+        .check_tenant_invitation(&invite.email, existing.is_some())
+        .err();
+    let closed = policy_error.is_some();
     let providers =
         if invite.status == "pending" && !closed && existing.is_none() && session.is_none() {
             match registration_providers(state, None, None).await {
@@ -774,6 +779,8 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
     let error = if invite.status == "blocked" {
         "tenant_disabled"
+    } else if invite.status == "pending" && error.is_empty() {
+        policy_error.unwrap_or("")
     } else {
         error
     };

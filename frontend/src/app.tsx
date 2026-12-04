@@ -2,8 +2,7 @@ import { RefreshRounded } from "@mui/icons-material";
 import {
   Alert,
   Button,
-  Card,
-  CardContent,
+  Typography,
   Box,
   LinearProgress,
   Snackbar,
@@ -32,9 +31,10 @@ import type { Field } from "./forms";
 import { ActionDialog, type ActionModal } from "./action-dialog";
 import { t, useLocale, type Message } from "./i18n";
 import { Layout } from "./layout";
-import { LanguageSwitcher } from "./language-switcher";
-import { ThemeSwitcher } from "./theme-switcher";
+import { AuthLayout } from "./components/auth-layout";
 import { PageContent } from "./page-content";
+import { usePendingApprovals } from "./pending-approvals";
+import { canReviewAppRequests } from "./permissions";
 import { isStandaloneSecurity } from "./security-center";
 
 function documentNavigation(url: URL) {
@@ -126,12 +126,15 @@ export function App() {
   }, [navigation.state, location.key, pendingNotice]);
   const [modalState, setModalState] = useState<{
     route: typeof activeRoute.current;
-    value: ActionModal | null;
+    value: ActionModal;
+    open: boolean;
   }>();
   const modal =
     modalState?.route === activeRoute.current ? modalState.value : null;
-  const setModal = (value: ActionModal | null) =>
-    setModalState({ route: activeRoute.current, value });
+  const setModal = (value: ActionModal | null) => {
+    if (value) setModalState({ route: activeRoute.current, value, open: true });
+    else setModalState((current) => current && { ...current, open: false });
+  };
   const [showProgress, setShowProgress] = useState(false);
   const busy = navigation.state !== "idle" || revalidator.state !== "idle";
   useEffect(() => {
@@ -156,6 +159,31 @@ export function App() {
   const layout =
     payload?.data && "layout" in payload.data ? payload.data.layout : undefined;
   const path = location.pathname;
+  const access = layout?.admin_access;
+  const approvalScope =
+    path.startsWith("/dashboard") &&
+    layout?.can_access_dashboard &&
+    access &&
+    canReviewAppRequests(layout)
+      ? JSON.stringify([
+          layout.user_username,
+          access.super_admin,
+          access.revision,
+        ])
+      : undefined;
+  const [approvalRevision, setApprovalRevision] = useState(0);
+  const pageApprovals =
+    payload?.view === "DashboardOverviewView" ||
+    payload?.view === "ApprovalQueueView"
+      ? payload.data
+      : undefined;
+  const approvalQueue = usePendingApprovals(
+    approvalScope,
+    location.key,
+    approvalRevision,
+    pageApprovals,
+  );
+  const approvals = approvalQueue?.approvals;
   const showingRecoveryCodes =
     payload?.view === "SecurityView" && payload.data.codes.length > 0;
   // Re-read server permissions when returning from another tab or application.
@@ -252,6 +280,7 @@ export function App() {
     } finally {
       pendingRequests.current--;
     }
+    if (approvalScope) setApprovalRevision((revision) => revision + 1);
     if (activeRoute.current !== sourceRoute) return;
     if (!result.view && result.redirect) {
       await follow(result.redirect);
@@ -269,13 +298,15 @@ export function App() {
           ? {
               label: "激活链接",
               title: "邀请激活链接",
-              description: "链接只在签发时显示。请核验受邀人身份后私下发送链接。受邀人可在个人中心管理联系方式。",
+              description:
+                "链接只在签发时显示。请核验受邀人身份后私下发送链接。受邀人可在个人中心管理联系方式。",
             }
           : purpose === "mfa_recovery"
             ? {
                 label: "临时恢复码",
                 title: "临时恢复码",
-                description: "恢复码仅显示一次，15 分钟内有效。核验身份后私下交付本人；用户须先登录，再使用恢复码重新绑定验证器。",
+                description:
+                  "恢复码仅显示一次，15 分钟内有效。核验身份后私下交付本人；用户须先登录，再使用恢复码重新绑定验证器。",
               }
             : {
                 label: "客户端密钥",
@@ -326,22 +357,15 @@ export function App() {
   let content: React.ReactNode;
   if (failure)
     content = (
-      <Card>
-        <CardContent>
-          <Box sx={{ display: "flex", justifyContent: "flex-end", mb: 2 }}>
-            <ThemeSwitcher />
-            <LanguageSwitcher />
-          </Box>
-          <Alert severity="error">{requestErrorText(failure)}</Alert>
-          <Button
-            sx={{ mt: 2 }}
-            onClick={refresh}
-            startIcon={<RefreshRounded />}
-          >
-            {t("重新加载")}
-          </Button>
-        </CardContent>
-      </Card>
+      <AuthLayout>
+        <Typography component="h1" variant="h3">
+          {t("暂时无法访问")}
+        </Typography>
+        <Alert severity="error">{requestErrorText(failure)}</Alert>
+        <Button sx={{ mt: 2 }} onClick={refresh} startIcon={<RefreshRounded />}>
+          {t("重新加载")}
+        </Button>
+      </AuthLayout>
     );
   else if (payload)
     content = (
@@ -350,6 +374,7 @@ export function App() {
         page={payload}
         actions={actions}
         follow={follow}
+        approvalQueue={approvalQueue}
       />
     );
   content = (
@@ -377,6 +402,7 @@ export function App() {
       {managed ? (
         <Layout
           layout={layout ?? undefined}
+          approvals={approvals}
           onLogout={() =>
             ask(
               "退出登录",
@@ -406,6 +432,10 @@ export function App() {
             modal.kind === "secret" ? modal.kind : modal.kind + modal.endpoint
           }
           modal={modal}
+          open={!!modalState?.open}
+          onExited={() =>
+            setModalState((current) => (current?.open ? current : undefined))
+          }
           mutate={mutate}
           onClose={() => {
             setModal(null);

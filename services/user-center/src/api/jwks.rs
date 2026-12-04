@@ -1,13 +1,11 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QuerySelect};
+use sea_orm::QuerySelect;
 
 use crate::db::entity::identity_provider_keys as ipk;
-use crate::db::enums::KeyAlgorithm;
-use crate::db::enums::KeyUse;
 use crate::db::helper::identity_provider::find_local_provider;
-use crate::db::helper::signing_key::apply_verification_key_filter;
+use crate::db::helper::signing_key::verification_keys;
 use crate::state::app::AppState;
 
 pub async fn jwks(State(state): State<AppState>) -> Response {
@@ -23,27 +21,12 @@ pub async fn jwks(State(state): State<AppState>) -> Response {
         }
     };
 
-    // Public key publication ends after the signing and verification windows.
-    // Local verification also handles expired logout hints.
-    let now = time::OffsetDateTime::now_utc();
-    let keys = match apply_verification_key_filter(
-        ipk::Entity::find()
-            .select_only()
-            .column(ipk::Column::Kid)
-            .column(ipk::Column::PublicKeyPem)
-            .filter(ipk::Column::ProviderId.eq(provider.id))
-            .filter(ipk::Column::Use.eq(KeyUse::Sig))
-            .filter(ipk::Column::Algorithm.eq(KeyAlgorithm::Rs256))
-            .filter(
-                ipk::Column::ExpiresAt
-                    .is_null()
-                    .or(ipk::Column::ExpiresAt.gt(now))
-                    .or(ipk::Column::LastIssuedUntil.gt(now)),
-            ),
-    )
-    .into_tuple::<(String, String)>()
-    .all(&state.db)
-    .await
+    let keys = match verification_keys(provider.id)
+        .select_only()
+        .columns([ipk::Column::Kid, ipk::Column::PublicKeyPem])
+        .into_tuple::<(String, String)>()
+        .all(&state.db)
+        .await
     {
         Ok(k) => k,
         Err(e) => {

@@ -1,6 +1,9 @@
 //! Normalize HTTP Basic and form credentials before the shared client authenticator.
+use crate::db::entity::oauth_clients;
+use crate::service::token::{TokenEndpointError, TokenRequest, TokenService};
 use axum::http::{HeaderMap, header};
 use base64::Engine;
+use sea_orm::{DatabaseTransaction, TransactionTrait};
 
 pub fn apply(
     headers: &HeaderMap,
@@ -52,8 +55,7 @@ pub(super) async fn authenticate(
     client_id: &mut String,
     client_secret: &mut Option<String>,
     source: &str,
-) -> Result<crate::db::entity::oauth_clients::Model, crate::service::token::TokenEndpointError> {
-    use crate::service::token::{TokenEndpointError, TokenRequest, TokenService};
+) -> Result<(DatabaseTransaction, oauth_clients::Model), TokenEndpointError> {
     apply(headers, client_id, client_secret).map_err(TokenEndpointError::unauthorized)?;
     let request = TokenRequest {
         grant_type: String::new(),
@@ -65,9 +67,18 @@ pub(super) async fn authenticate(
         client_id: client_id.clone(),
         client_secret: client_secret.clone(),
     };
-    TokenService::new(state)
+    let service = TokenService::new(state);
+    let client = service
         .authenticate_endpoint(&request, source, 6000)
-        .await
+        .await?;
+    let txn = state.db.begin().await.map_err(|error| {
+        tracing::error!(%error, "Client policy check unavailable");
+        TokenEndpointError::error(
+            pero_error::protocol::oauth::OAuth2ErrorCode::TemporarilyUnavailable,
+        )
+    })?;
+    service.revalidate_client(&txn, &client).await?;
+    Ok((txn, client))
 }
 
 #[cfg(test)]

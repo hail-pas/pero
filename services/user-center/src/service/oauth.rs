@@ -27,7 +27,6 @@ pub struct CreateAuthorizationRequestParams {
     pub client_state: Option<String>,
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<crate::db::enums::CodeChallengeMethod>,
     pub prompt: Option<String>,
     pub max_age: Option<i64>,
     pub login_hint: Option<String>,
@@ -172,7 +171,6 @@ impl<'a> OAuthService<'a> {
                 client_state: params.client_state,
                 nonce: params.nonce,
                 code_challenge: params.code_challenge,
-                code_challenge_method: params.code_challenge_method,
                 prompt: params.prompt,
                 max_age: params.max_age,
                 login_hint: params.login_hint,
@@ -388,7 +386,6 @@ impl<'a> OAuthService<'a> {
                 scopes: auth_request.scopes.clone(),
                 nonce: auth_request.nonce.clone(),
                 code_challenge: auth_request.code_challenge.clone(),
-                code_challenge_method: auth_request.code_challenge_method.clone(),
                 expires_at,
             },
         )

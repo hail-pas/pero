@@ -1,22 +1,25 @@
+import { AuthLayout } from "./components/auth-layout";
 import {
-  Avatar,
   Box,
   Button,
-  Card,
-  CardContent,
   Chip,
-  Divider,
   MenuItem,
-  Pagination,
   Stack,
   TextField,
   Typography,
 } from "@mui/material";
-import { ChevronRightRounded } from "@mui/icons-material";
 import { Link as RouterLink, useLocation, useNavigate } from "react-router-dom";
-import type { ViewEnvelope } from "./contracts";
+import type {
+  TenantAdminMembers,
+  TenantMember,
+  ViewEnvelope,
+} from "./contracts";
+import type { ReactNode } from "react";
+import { date } from "./api";
+import { DataList, ListIdentity } from "./components/data-list";
+import { Label } from "./components/label";
 import type { Actions } from "./shared";
-import { Heading, Panel } from "./shared";
+import { Heading, PaginationFooter, Panel, Status } from "./shared";
 import { labelValue, t, useLocale } from "./i18n";
 
 function tenantStatus(status: string) {
@@ -64,76 +67,184 @@ export function Tenants({
   useLocale();
   const { view, data } = page;
   const navigate = useNavigate();
-  const { pathname, search: locationSearch } = useLocation();
-  function setQuery(key: string, value: string) {
+  const { pathname, search: locationSearch, hash } = useLocation();
+  function setQuery(key: "q" | "status" | "member_q", value: string) {
     const params = new URLSearchParams(locationSearch);
-    if (value) params.set(key, value); else params.delete(key);
-    if (key !== "page" && key !== "member_page") params.delete(key.startsWith("member_") ? "member_page" : "page");
-    navigate(`${pathname}?${params.toString()}`);
+    if (value) params.set(key, value);
+    else params.delete(key);
+    params.delete(key === "member_q" ? "member_page" : "page");
+    navigate({ pathname, search: params.toString() });
   }
-
 
   if (view === "TenantAdminView") {
     return (
       <>
-        <Heading title={t("租户管理")} description={t("统一查看组织、调整成员上限与处理所有者问题")} />
-        {(data.pending_requests?.length ?? 0) > 0 && <Panel title={t("待审批的组织应用申请")}>
-          <Stack spacing={1.5}>
-            {data.pending_requests?.map(item => (
-              <Stack key={`${item.tenant_id}:${item.app_id}`} direction={{xs:"column",sm:"row"}}
-                sx={{justifyContent:"space-between",alignItems:{sm:"center"}}} spacing={1}>
-                <Typography>{item.tenant_name} · {item.app_name} · {labelValue("申请人", item.requested_by)}</Typography>
-                <Button component={RouterLink} to={`/dashboard/tenants/${item.tenant_id}`}>{t("处理申请")}</Button>
-              </Stack>
-            ))}
-          </Stack>
-        </Panel>}
-        <Stack direction={{ xs: "column", sm: "row" }} spacing={2} sx={{ mb: 2 }}>
-          <TextField
-            size="small"
-            label={t("搜索组织（回车）")}
-            defaultValue={data.tenants.q}
-            key={data.tenants.q}
-            onKeyDown={(e) => {
-              if (e.key === "Enter")
-                setQuery("q", (e.target as HTMLInputElement).value);
-            }}
-            sx={{ width: { xs: "100%", sm: 240 } }}
-          />
-          <TextField select size="small" label={t("状态")} value={data.tenants.status}
-            onChange={e => setQuery("status",e.target.value)} sx={{ minWidth: 140 }}>
-            <MenuItem value="">{t("全部")}</MenuItem>
-            {["active","disabled","deleted"].map(s => <MenuItem key={s} value={s}>{tenantStatus(s)}</MenuItem>)}
-          </TextField>
-        </Stack>
+        <Heading
+          title={t("租户管理")}
+          description={t("统一查看组织、调整成员上限与处理所有者问题")}
+        />
+        {(data.pending_total_pages > 0 || hash === "#pending-approvals") && (
+          <Panel id="pending-approvals" title={t("待审批的组织应用申请")}>
+            <DataList
+              label={t("待审批的组织应用申请")}
+              rows={data.pending_requests}
+              rowKey={(item) => `${item.tenant_id}:${item.app_id}`}
+              columns={[
+                {
+                  label: t("组织"),
+                  render: (item) => (
+                    <ListIdentity
+                      name={item.tenant_name}
+                      to={`/dashboard/tenants/${item.tenant_id}`}
+                      avatar={{ variant: "rounded" }}
+                    />
+                  ),
+                },
+                { label: t("应用"), render: (item) => item.app_name },
+                { label: t("申请人"), render: (item) => item.requested_by },
+                {
+                  label: t("状态"),
+                  render: (item) => (
+                    <Stack direction="row" sx={{ flexWrap: "wrap", gap: 0.5 }}>
+                      <Status value="pending_approval" />
+                      {item.tenant_status === "disabled" && (
+                        <Label color="warning">{t("组织已停用")}</Label>
+                      )}
+                      {item.app_status === "disabled" && (
+                        <Label color="warning">{t("应用已停用")}</Label>
+                      )}
+                    </Stack>
+                  ),
+                },
+              ]}
+              actions={(item) => (
+                <Button
+                  size="small"
+                  component={RouterLink}
+                  to={`/dashboard/tenants/${item.tenant_id}#app-${item.app_id}`}
+                >
+                  {t("处理申请")}
+                </Button>
+              )}
+            />
+            {data.pending_total_pages > 1 && (
+              <PaginationFooter
+                count={data.pending_requests.length}
+                totalPages={data.pending_total_pages}
+                page={data.pending_page}
+                queryKey="pending_page"
+                hash="#pending-approvals"
+              />
+            )}
+          </Panel>
+        )}
         <Panel title={t("组织租户")}>
-          <Stack spacing={2}>
-            {data.tenants.rows.map(row => (
-              <Stack key={row.id} direction={{ xs: "column", sm: "row" }} spacing={2}
-                sx={{ alignItems: { sm: "center" }, justifyContent: "space-between" }}>
-                <Box>
-                  <Typography sx={{ fontWeight: 600 }}>{row.name} ({row.slug || "—"})</Typography>
-                  <Typography color="text.secondary" variant="body2">
-                    {labelValue("所有者", row.owner_name || "—")} · {row.members}/{row.max_members} {t("名成员")} · {tenantStatus(row.status)}{row.platform_suspended ? ` · ${t("平台停用")}` : ""}
-                  </Typography>
-                </Box>
-                <Stack direction="row" spacing={1}>
-                  <Button component={RouterLink} to={`/dashboard/tenants/${row.id}`}>{t("详情")}</Button>
-                  {row.status !== "deleted" && <Button variant="outlined"
-                    color={row.status === "active" ? "error" : "primary"}
-                    onClick={() => ask(row.status === "active" ? "停用组织" : "恢复组织",
-                      `/dashboard/tenants/${row.id}/status`,
-                      { status: row.status === "active" ? "disabled" : "active" })}>
-                    {t(row.status === "active" ? "停用" : "恢复")}
-                  </Button>}
-                </Stack>
-              </Stack>
-            ))}
-            {data.tenants.rows.length === 0 && <Typography color="text.secondary">{t("没有匹配的组织")}</Typography>}
+          <Stack
+            direction={{ xs: "column", sm: "row" }}
+            spacing={2}
+            sx={{ mb: 2 }}
+          >
+            <TextField
+              size="small"
+              label={t("搜索组织（回车）")}
+              defaultValue={data.tenants.q}
+              key={data.tenants.q}
+              onKeyDown={(e) => {
+                if (e.key === "Enter")
+                  setQuery("q", (e.target as HTMLInputElement).value);
+              }}
+              sx={{ width: { xs: "100%", sm: 240 } }}
+            />
+            <TextField
+              select
+              size="small"
+              label={t("状态")}
+              value={data.tenants.status}
+              onChange={(e) => setQuery("status", e.target.value)}
+              sx={{ minWidth: 140 }}
+            >
+              <MenuItem value="">{t("全部")}</MenuItem>
+              {["active", "disabled", "deleted"].map((s) => (
+                <MenuItem key={s} value={s}>
+                  {tenantStatus(s)}
+                </MenuItem>
+              ))}
+            </TextField>
           </Stack>
+          <DataList
+            label={t("组织租户")}
+            rows={data.tenants.rows}
+            rowKey={(row) => row.id}
+            emptyText="没有匹配的组织"
+            columns={[
+              {
+                label: t("组织"),
+                render: (row) => (
+                  <ListIdentity
+                    name={row.name}
+                    secondary={row.slug}
+                    to={`/dashboard/tenants/${row.id}`}
+                    avatar={{ variant: "rounded" }}
+                  />
+                ),
+              },
+              { label: t("所有者"), render: (row) => row.owner_name || "—" },
+              {
+                label: t("成员 / 上限"),
+                render: (row) => `${row.members} / ${row.max_members}`,
+              },
+              {
+                label: t("状态"),
+                render: (row) => (
+                  <Stack direction="row" sx={{ flexWrap: "wrap", gap: 0.5 }}>
+                    <Status
+                      value={row.status}
+                      label={tenantStatus(row.status)}
+                    />
+                    {row.platform_suspended && (
+                      <Label color="warning">{t("平台停用")}</Label>
+                    )}
+                  </Stack>
+                ),
+              },
+              { label: t("创建时间"), render: (row) => date(row.created_at) },
+            ]}
+            actions={(row) => (
+              <>
+                <Button
+                  size="small"
+                  component={RouterLink}
+                  to={`/dashboard/tenants/${row.id}`}
+                >
+                  {t("详情")}
+                </Button>
+                {row.status !== "deleted" && (
+                  <Button
+                    size="small"
+                    color={row.status === "active" ? "error" : "primary"}
+                    onClick={() =>
+                      ask(
+                        row.status === "active" ? "停用组织" : "恢复组织",
+                        `/dashboard/tenants/${row.id}/status`,
+                        {
+                          status:
+                            row.status === "active" ? "disabled" : "active",
+                        },
+                      )
+                    }
+                  >
+                    {t(row.status === "active" ? "停用" : "恢复")}
+                  </Button>
+                )}
+              </>
+            )}
+          />
+          <PaginationFooter
+            totalPages={data.tenants.total_pages}
+            page={data.tenants.page}
+            count={data.tenants.rows.length}
+          />
         </Panel>
-        <Pagination count={Math.max(1, data.tenants.total_pages)} page={data.tenants.page}
-          onChange={(_e, p) => setQuery("page", String(p))} sx={{ mt: 2 }} />
       </>
     );
   }
@@ -142,8 +253,11 @@ export function Tenants({
     const { tenant, members, apps } = data;
     return (
       <>
-        <Heading title={tenant.name} back="/dashboard/tenants"
-          description={`${tenant.slug || "—"} · ${tenantStatus(tenant.status)}${tenant.platform_suspended ? ` · ${t("平台停用")}` : ""} · ${labelValue("所有者", tenant.owner_name || "—")}`} />
+        <Heading
+          title={tenant.name}
+          back="/dashboard/tenants"
+          description={`${tenant.slug || "—"} · ${tenantStatus(tenant.status)}${tenant.platform_suspended ? ` · ${t("平台停用")}` : ""} · ${labelValue("所有者", tenant.owner_name || "—")}`}
+        />
         <Panel title={t("组织设置")}>
           <Stack direction={{ xs: "column", sm: "row" }} sx={{ alignItems: { sm: "center" } }} spacing={2}>
             <Typography>{labelValue("成员", `${tenant.members}/${tenant.max_members}`)}</Typography>
@@ -166,58 +280,138 @@ export function Tenants({
             {t("降低成员上限不会移除现有成员，达到上限后不再接受新成员。")}
           </Typography>
         </Panel>
-        <Panel title={t("应用准入")}>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            {t("仅控制组织是否允许进入应用，业务权限与业务数据由应用自身管理。")}
-          </Typography>
-          <Stack spacing={1.5}>
-            {apps.map(app => (
-              <Stack key={app.id} direction={{ xs:"column",sm:"row" }} sx={{ alignItems: { sm:"center" }, justifyContent:"space-between" }} spacing={1}>
-                <Box><Typography>{app.name} ({app.code})</Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    {app.organization_access === "open" ? t("允许所有组织") :
-                      app.granted ? t("已开通") : t("未开通")} ·{" "}
-                    {app.status === "active" ? t("已启用") : t("已停用")}
-                    {app.request_status === "pending" ? ` · ${t("待审批")}` : ""}
-                  </Typography></Box>
-                {app.request_status === "pending" && !app.granted && tenant.status === "active" && <Stack direction="row" spacing={1}>
-                    <Button onClick={() => ask("批准应用申请",`/dashboard/tenants/${tenant.id}/applications/${app.id}`,{action:"approve"})}>{t("批准")}</Button>
-                    <Button color="error" onClick={() => ask("拒绝应用申请",`/dashboard/tenants/${tenant.id}/applications/${app.id}`,{action:"reject"})}>{t("拒绝")}</Button>
-                  </Stack>}
-                {tenant.status !== "deleted" && app.organization_access === "restricted" &&
-                  <Button variant="outlined" color={app.granted ? "error" : "primary"}
-                    onClick={() => ask(app.granted ? "撤销应用准入" : "开通应用",
-                      `/dashboard/tenants/${tenant.id}/apps/${app.id}`,
-                      {action:app.granted ? "revoke" : "grant"})}>
-                    {t(app.granted ? "撤销" : "开通")}
-                  </Button>}
-              </Stack>
-            ))}
-            {apps.length === 0 && <Typography color="text.secondary">{t("当前没有组织型应用")}</Typography>}
-          </Stack>
+        <Panel
+          title={t("应用准入")}
+          description={t(
+            "仅控制组织是否允许进入应用，业务权限与业务数据由应用自身管理。",
+          )}
+        >
+          <DataList
+            label={t("应用准入")}
+            rows={apps}
+            rowKey={(app) => app.id}
+            rowId={(app) => `app-${app.id}`}
+            emptyText="当前没有组织型应用"
+            columns={[
+              {
+                label: t("应用"),
+                render: (app) => (
+                  <ListIdentity
+                    name={app.name}
+                    secondary={app.code}
+                    avatar={{ variant: "rounded" }}
+                  />
+                ),
+              },
+              {
+                label: t("状态"),
+                render: (app) => <Status value={app.status} />,
+              },
+              {
+                label: t("准入"),
+                render: (app) => (
+                  <Stack direction="row" sx={{ flexWrap: "wrap", gap: 0.5 }}>
+                    <Label
+                      color={
+                        app.organization_access === "open" || app.granted
+                          ? "success"
+                          : "default"
+                      }
+                    >
+                      {t(
+                        app.organization_access === "open"
+                          ? "允许所有组织"
+                          : app.granted
+                            ? "已开通"
+                            : "未开通",
+                      )}
+                    </Label>
+                    {app.request_status === "pending" && (
+                      <Status value="pending_approval" />
+                    )}
+                  </Stack>
+                ),
+              },
+            ]}
+            actions={(app) => (
+              <>
+                {app.request_status === "pending" && app.request_id &&
+                  !app.granted &&
+                  tenant.status !== "deleted" && (
+                    <>
+                      {app.status === "active" && tenant.status === "active" && (
+                        <Button
+                          size="small"
+                          onClick={() =>
+                            ask(
+                              "批准应用申请",
+                              `/dashboard/tenants/${tenant.id}/applications/${app.id}`,
+                              { action: "approve", request_id: app.request_id },
+                            )
+                          }
+                        >
+                          {t("批准")}
+                        </Button>
+                      )}
+                      <Button
+                        size="small"
+                        color="error"
+                        onClick={() =>
+                          ask(
+                            "拒绝应用申请",
+                            `/dashboard/tenants/${tenant.id}/applications/${app.id}`,
+                            { action: "reject", request_id: app.request_id },
+                          )
+                        }
+                      >
+                        {t("拒绝")}
+                      </Button>
+                    </>
+                  )}
+                {tenant.status !== "deleted" &&
+                  app.organization_access === "restricted" &&
+                  (app.granted || (app.status === "active" && tenant.status === "active")) && (
+                    <Button
+                      size="small"
+                      color={app.granted ? "error" : "primary"}
+                      onClick={() =>
+                        ask(
+                          app.granted ? "撤销应用准入" : "开通应用",
+                          `/dashboard/tenants/${tenant.id}/apps/${app.id}`,
+                          { action: app.granted ? "revoke" : "grant" },
+                        )
+                      }
+                    >
+                      {t(app.granted ? "撤销" : "开通")}
+                    </Button>
+                  )}
+              </>
+            )}
+          />
         </Panel>
         <Panel title={t("组织成员")}>
-          <TextField size="small" label={t("搜索成员（回车）")} defaultValue={members.q}
-            key={members.q} onKeyDown={e => {
-              if (e.key === "Enter") setQuery("member_q",(e.target as HTMLInputElement).value);
-            }} sx={{ mb: 2 }} />
-          <Stack spacing={2}>
-            {members.rows.map(m => (
-              <Stack key={m.user_id} direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
-                <Box><Typography>{m.name} ({m.username})</Typography>
-                  <Typography color="text.secondary" variant="caption">{tenantRole(m.role)}</Typography></Box>
-                {tenant.status !== "deleted" && m.role !== "owner" && (
-                  <Button onClick={() => ask("设为组织所有者",
-                    `/dashboard/tenants/${tenant.id}/owner/${m.user_id}`)}>
-                    {t("设为所有者")}
-                  </Button>
-                )}
-              </Stack>
-            ))}
-            {members.rows.length === 0 && <Typography color="text.secondary">{t("没有匹配的成员")}</Typography>}
-          </Stack>
-          <Pagination count={Math.max(1,members.total_pages)} page={members.page}
-            onChange={(_e,p) => setQuery("member_page",String(p))} sx={{ mt: 2 }}/>
+          <TenantMembers
+            members={members}
+            setQuery={setQuery}
+            actions={
+              tenant.status !== "deleted"
+                ? (member) =>
+                    member.role !== "owner" && (
+                      <Button
+                        size="small"
+                        onClick={() =>
+                          ask(
+                            "设为组织所有者",
+                            `/dashboard/tenants/${tenant.id}/owner/${member.user_id}`,
+                          )
+                        }
+                      >
+                        {t("设为所有者")}
+                      </Button>
+                    )
+                : undefined
+            }
+          />
         </Panel>
       </>
     );
@@ -225,9 +419,7 @@ export function Tenants({
 
   if (view === "TenantChoiceView") {
     return (
-      <Box sx={{ maxWidth: 520, mx: "auto", mt: 10, p: 2 }}>
-        <Card>
-          <CardContent>
+      <AuthLayout>
             <Heading
               title={t("选择工作空间")}
               description={t("本次授权将限定在选择的个人或组织空间内。")}
@@ -262,9 +454,7 @@ export function Tenants({
                 {t("管理我的组织")}
               </Button>
             )}
-          </CardContent>
-        </Card>
-      </Box>
+      </AuthLayout>
     );
   }
 
@@ -277,7 +467,11 @@ export function Tenants({
           action={
             <Button
               variant="contained"
-              disabled={!data.creation_policy.enabled || data.creation_policy.tenant_count >= data.creation_policy.max_tenants}
+              disabled={
+                !data.creation_policy.enabled ||
+                data.creation_policy.tenant_count >=
+                  data.creation_policy.max_tenants
+              }
               onClick={() =>
                 editor("创建组织", "/account/tenants", [
                   { name: "name", label: "组织名称", required: true },
@@ -291,56 +485,72 @@ export function Tenants({
         />
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           {data.creation_policy.enabled
-            ? labelValue("组织创建额度", `${data.creation_policy.tenant_count} / ${data.creation_policy.max_tenants}`)
+            ? labelValue(
+                "组织创建额度",
+                `${data.creation_policy.tenant_count} / ${data.creation_policy.max_tenants}`,
+              )
             : t("当前未获组织创建权限；已建立的组织仍可管理。")}
         </Typography>
         <Panel title={t("已加入的工作空间")}>
-          <Stack spacing={1.5}>
-            {data.tenants.map((space) => (
-              <Stack
-                key={space.id}
+          <DataList
+            label={t("已加入的工作空间")}
+            rows={data.tenants}
+            rowKey={(space) => space.id}
+            columns={[
+              {
+                label: t("工作空间"),
+                render: (space) => (
+                  <ListIdentity
+                    name={space.name}
+                    secondary={space.slug}
+                    to={`/account/tenants/${space.id}`}
+                    avatar={{ variant: "rounded" }}
+                  />
+                ),
+              },
+              {
+                label: t("类型"),
+                render: (space) =>
+                  t(space.kind === "personal" ? "个人" : "组织"),
+              },
+              {
+                label: t("角色"),
+                render: (space) => <Label>{tenantRole(space.role)}</Label>,
+              },
+              {
+                label: t("状态"),
+                render: (space) => (
+                  <Status
+                    value={space.status}
+                    label={tenantStatus(space.status)}
+                  />
+                ),
+              },
+            ]}
+            actions={(space) => (
+              <Button
+                size="small"
                 component={RouterLink}
                 to={`/account/tenants/${space.id}`}
-                direction="row"
-                spacing={2}
-                sx={{
-                  alignItems: "center",
-                  p: 2,
-                  border: 1,
-                  borderColor: "divider",
-                  borderRadius: 2,
-                  color: "text.primary",
-                  transition: "background-color .15s ease, border-color .15s ease",
-                  "&:hover": {
-                    bgcolor: "background.neutral",
-                    borderColor: "rgba(145,158,171,.28)",
-                  },
-                }}
               >
-                <Avatar variant="rounded">
-                  {space.name.slice(0, 1)}
-                </Avatar>
-                <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Typography variant="subtitle2" sx={{ overflowWrap: "anywhere" }}>
-                    {space.name}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    {space.kind === "personal" ? t("个人") : t("组织")}
-                  </Typography>
-                </Box>
-                <Chip size="small" label={tenantRole(space.role)} />
-                <ChevronRightRounded
-                  sx={{ color: "text.disabled", fontSize: 20, flexShrink: 0 }}
-                />
-              </Stack>
-            ))}
-          </Stack>
+                {t("详情")}
+              </Button>
+            )}
+          />
         </Panel>
       </>
     );
   }
 
-  const { tenant, members, member_count, invitations, current_user_id, can_invite, apps } = data;
+  const {
+    tenant,
+    members,
+    member_count,
+    invitations,
+    current_user_id,
+    can_invite,
+    apps,
+  } = data;
   const isOrganization = tenant.kind === "organization";
   const isOwner = tenant.role === "owner";
   const canManage = isOwner || tenant.role === "admin";
@@ -418,28 +628,90 @@ export function Tenants({
       </Panel>
 
       {isOrganization && isOwner && (
-        <Panel title={t("组织应用")}>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            {t("申请组织使用应用的资格；具体成员访问与业务角色仍由应用自身控制。")}
-          </Typography>
-          <Stack spacing={1.5}>
-            {apps.map(app => (
-              <Stack key={app.id} direction={{xs:"column",sm:"row"}} spacing={1} sx={{alignItems:{sm:"center"},justifyContent:"space-between"}}>
-                <Box><Typography>{app.name}</Typography><Typography variant="caption" color="text.secondary">
-                  {app.organization_access === "open" ? t("所有组织可用") : app.granted ? t("已开通") : app.request_status === "pending" ? t("申请待审批") : t("需要申请")}
-                </Typography></Box>
-                {app.organization_access === "restricted" && !app.granted && tenant.status === "active" && (
-                  <Button variant="outlined" color={app.request_status === "pending" ? "warning" : "primary"}
-                    onClick={() => ask(app.request_status === "pending" ? "撤回申请" : "申请开通",
+        <Panel
+          title={t("组织应用")}
+          description={t(
+            "申请组织使用应用的资格；具体成员访问与业务角色仍由应用自身控制。",
+          )}
+        >
+          <DataList
+            label={t("组织应用")}
+            rows={apps}
+            rowKey={(app) => app.id}
+            emptyText="暂无组织应用"
+            columns={[
+              {
+                label: t("应用"),
+                render: (app) => (
+                  <ListIdentity
+                    name={app.name}
+                    secondary={app.code}
+                    avatar={{ variant: "rounded" }}
+                  />
+                ),
+              },
+              {
+                label: t("准入"),
+                render: (app) =>
+                  app.status === "disabled" ? (
+                    <Status value="disabled" label={t("应用已停用")} />
+                  ) : app.organization_access === "open" ? (
+                    <Label color="success">{t("所有组织可用")}</Label>
+                  ) : app.granted ? (
+                    <Label color="success">{t("已开通")}</Label>
+                  ) : (
+                    <Label>{t("未开通")}</Label>
+                  ),
+              },
+              {
+                label: t("申请状态"),
+                render: (app) =>
+                  app.request_status ? (
+                    <Status
+                      value={
+                        app.request_status === "pending"
+                          ? "pending_approval"
+                          : app.request_status
+                      }
+                    />
+                  ) : (
+                    "—"
+                  ),
+              },
+            ]}
+            actions={(app) => {
+              const pending = app.request_status === "pending";
+              if (
+                app.organization_access !== "restricted" ||
+                app.granted ||
+                (!pending && (app.status !== "active" || tenant.status !== "active"))
+              ) {
+                return null;
+              }
+              const label = pending
+                ? "撤回申请"
+                : app.request_status
+                  ? "重新申请"
+                  : "申请开通";
+              return (
+                <Button
+                  size="small"
+                  color={pending ? "warning" : "primary"}
+                  onClick={() =>
+                    ask(
+                      label,
                       `/account/tenants/${tenant.id}/applications/${app.id}`,
-                      {action:app.request_status === "pending" ? "withdraw" : "request"})}>
-                    {t(app.request_status === "pending" ? "撤回申请" : "申请开通")}
-                  </Button>
-                )}
-              </Stack>
-            ))}
-            {apps.length === 0 && <Typography color="text.secondary">{t("暂无组织应用")}</Typography>}
-          </Stack>
+                      pending
+                        ? { action: "withdraw", request_id: app.request_id }
+                        : { action: "request" },
+                    )
+                  }
+                >
+                  {t(label)}
+                </Button>
+              );
+            }}
+          />
         </Panel>
       )}
 
@@ -456,7 +728,12 @@ export function Tenants({
                     "邀请成员",
                     `/account/tenants/${tenant.id}/invitations`,
                     [
-                      { name: "email", label: "成员邮箱", type: "email", required: true },
+                      {
+                        name: "email",
+                        label: "成员邮箱",
+                        type: "email",
+                        required: true,
+                      },
                       {
                         name: "role",
                         label: "治理角色",
@@ -483,99 +760,76 @@ export function Tenants({
               {t("组织已停用或达到成员上限，无法继续邀请成员。")}
             </Typography>
           )}
-          <TextField size="small" label={t("搜索成员（回车）")} defaultValue={members.q}
-            key={members.q} onKeyDown={e => {
-              if (e.key === "Enter") setQuery("member_q",(e.target as HTMLInputElement).value);
-            }} sx={{ mb: 2 }} />
-          <Stack spacing={1.5}>
-            {members.rows.map((member) => (
-              <Box key={member.user_id}>
-                <Stack
-                  direction={{ xs: "column", sm: "row" }}
-                  sx={{
-                    alignItems: { sm: "center" },
-                    justifyContent: "space-between",
-                  }}
-                  spacing={1}
-                >
-                  <Box>
-                    <Typography sx={{ fontWeight: 600 }}>
-                      {member.name} ({member.username})
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {tenantRole(member.role)}
-                    </Typography>
-                  </Box>
-                  {(isOwner ||
-                    (tenant.role === "admin" && member.role === "member")) && (
-                    <Stack direction="row" spacing={1}>
-                      {isOwner && member.role !== "owner" && (
-                        <Button
-                          size="small"
-                          onClick={() =>
-                            ask(
-                              "设为所有者",
-                              `/account/tenants/${tenant.id}/members/${member.user_id}`,
-                              { action: "owner" },
-                            )
-                          }
-                        >
-                          {t("设为所有者")}
-                        </Button>
-                      )}
-                      {isOwner && member.role !== "member" && (
-                        <Button
-                          size="small"
-                          onClick={() =>
-                            ask(
-                              "设为成员",
-                              `/account/tenants/${tenant.id}/members/${member.user_id}`,
-                              { action: "member" },
-                            )
-                          }
-                        >
-                          {t("设为成员")}
-                        </Button>
-                      )}
-                      {isOwner && member.role === "member" && (
-                        <Button
-                          size="small"
-                          onClick={() =>
-                            ask(
-                              "设为管理员",
-                              `/account/tenants/${tenant.id}/members/${member.user_id}`,
-                              { action: "admin" },
-                            )
-                          }
-                        >
-                          {t("设为管理员")}
-                        </Button>
-                      )}
-                      {member.user_id !== current_user_id && (
-                        <Button
-                          color="error"
-                          size="small"
-                          onClick={() =>
-                            ask(
-                              "移除成员",
-                              `/account/tenants/${tenant.id}/members/${member.user_id}`,
-                              { action: "remove" },
-                            )
-                          }
-                        >
-                          {t("移除")}
-                        </Button>
-                      )}
-                    </Stack>
-                  )}
-                </Stack>
-                <Divider sx={{ mt: 1 }} />
-              </Box>
-            ))}
-            {members.rows.length === 0 && <Typography color="text.secondary">{t("没有匹配的成员")}</Typography>}
-          </Stack>
-          <Pagination count={Math.max(1,members.total_pages)} page={members.page}
-            onChange={(_e,p) => setQuery("member_page",String(p))} sx={{ mt: 2 }}/>
+          <TenantMembers
+            members={members}
+            setQuery={setQuery}
+            actions={
+              canManage
+                ? (member) =>
+                    (isOwner || member.role === "member") && (
+                      <>
+                        {isOwner && member.role !== "owner" && (
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              ask(
+                                "设为所有者",
+                                `/account/tenants/${tenant.id}/members/${member.user_id}`,
+                                { action: "owner" },
+                              )
+                            }
+                          >
+                            {t("设为所有者")}
+                          </Button>
+                        )}
+                        {isOwner && member.role !== "member" && (
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              ask(
+                                "设为成员",
+                                `/account/tenants/${tenant.id}/members/${member.user_id}`,
+                                { action: "member" },
+                              )
+                            }
+                          >
+                            {t("设为成员")}
+                          </Button>
+                        )}
+                        {isOwner && member.role === "member" && (
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              ask(
+                                "设为管理员",
+                                `/account/tenants/${tenant.id}/members/${member.user_id}`,
+                                { action: "admin" },
+                              )
+                            }
+                          >
+                            {t("设为管理员")}
+                          </Button>
+                        )}
+                        {member.user_id !== current_user_id && (
+                          <Button
+                            color="error"
+                            size="small"
+                            onClick={() =>
+                              ask(
+                                "移除成员",
+                                `/account/tenants/${tenant.id}/members/${member.user_id}`,
+                                { action: "remove" },
+                              )
+                            }
+                          >
+                            {t("移除")}
+                          </Button>
+                        )}
+                      </>
+                    )
+                : undefined
+            }
+          />
         </Panel>
       )}
 
@@ -597,35 +851,111 @@ export function Tenants({
 
       {canManage && isOrganization && (
         <Panel title={t("邀请记录")}>
-          <Stack spacing={1}>
-            {invitations.map((inv) => (
-              <Stack
-                key={inv.id}
-                direction="row"
-                sx={{ alignItems: "center", justifyContent: "space-between" }}
-              >
-                <Typography>
-                  {inv.email} · {tenantRole(inv.role)} · {invitationStatus(inv.status)}
-                </Typography>
-                {["pending", "blocked"].includes(inv.status) && (isOwner || inv.role === "member") && (
-                  <Button
-                    size="small"
-                    color="error"
-                    onClick={() =>
-                      ask(
-                        "撤销邀请",
-                        `/account/tenants/${tenant.id}/invitations/${inv.id}`,
-                      )
-                    }
-                  >
-                    {t("撤销")}
-                  </Button>
-                )}
-              </Stack>
-            ))}
-          </Stack>
+          <DataList
+            label={t("邀请记录")}
+            rows={invitations}
+            rowKey={(inv) => inv.id}
+            columns={[
+              {
+                label: t("邮箱"),
+                render: (inv) => <ListIdentity name={inv.email} />,
+              },
+              {
+                label: t("角色"),
+                render: (inv) => <Label>{tenantRole(inv.role)}</Label>,
+              },
+              {
+                label: t("状态"),
+                render: (inv) => (
+                  <Status
+                    value={inv.status}
+                    label={invitationStatus(inv.status)}
+                  />
+                ),
+              },
+              { label: t("到期时间"), render: (inv) => date(inv.expires_at) },
+            ]}
+            actions={(inv) =>
+              ["pending", "blocked"].includes(inv.status) &&
+              (isOwner || inv.role === "member") && (
+                <Button
+                  size="small"
+                  color="error"
+                  onClick={() =>
+                    ask(
+                      "撤销邀请",
+                      `/account/tenants/${tenant.id}/invitations/${inv.id}`,
+                    )
+                  }
+                >
+                  {t("撤销")}
+                </Button>
+              )
+            }
+          />
         </Panel>
       )}
+    </>
+  );
+}
+
+function TenantMembers({
+  members,
+  setQuery,
+  actions,
+}: {
+  members: TenantAdminMembers;
+  setQuery: (key: "member_q", value: string) => void;
+  actions?: (member: TenantMember) => ReactNode;
+}) {
+  return (
+    <>
+      <TextField
+        size="small"
+        label={t("搜索成员（回车）")}
+        defaultValue={members.q}
+        key={members.q}
+        onKeyDown={(event) => {
+          if (event.key === "Enter")
+            setQuery("member_q", (event.target as HTMLInputElement).value);
+        }}
+        sx={{ mb: 2, width: { xs: "100%", sm: 240 } }}
+      />
+      <DataList
+        label={t("组织成员")}
+        rows={members.rows}
+        rowKey={(member) => member.user_id}
+        emptyText="没有匹配的成员"
+        columns={[
+          {
+            label: t("成员"),
+            render: (member) => (
+              <ListIdentity
+                name={member.name || member.username}
+                secondary={
+                  member.name !== member.username ? member.username : undefined
+                }
+                avatar={{}}
+              />
+            ),
+          },
+          {
+            label: t("角色"),
+            render: (member) => <Label>{tenantRole(member.role)}</Label>,
+          },
+          {
+            label: t("状态"),
+            render: (member) => <Status value={member.status} />,
+          },
+        ]}
+        actions={actions}
+      />
+      <PaginationFooter
+        totalPages={members.total_pages}
+        page={members.page}
+        count={members.rows.length}
+        queryKey="member_page"
+      />
     </>
   );
 }

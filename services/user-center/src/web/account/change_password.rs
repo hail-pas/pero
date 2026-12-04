@@ -1,13 +1,13 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
-use pero_api_axum::{json_ok, json_ok_with_error};
 
 use super::security::AccountContext;
+use crate::service::account::AccountService;
 use crate::service::password::PasswordIdentityService;
-use crate::service::{ManagementError, account::AccountService};
 use crate::state::app::AppState;
 use crate::web::account::dto::{ChangePasswordForm, ChangePasswordView};
+use crate::web::util;
 
 /// EP-22: GET /account/change-password
 pub async fn get(
@@ -41,25 +41,17 @@ pub async fn post(
     account: AccountContext,
     axum::Form(form): axum::Form<ChangePasswordForm>,
 ) -> Response {
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_ok_with_error("invalid_csrf");
+    if let Some(error) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
+        return error;
     }
-
-    match AccountService::new(&state)
-        .change_password(
-            &account.session,
-            form.old_password.as_deref(),
-            &form.new_password,
-            &form.confirm_password,
-        )
-        .await
-    {
-        Ok(()) => json_ok(),
-        Err(error @ ManagementError::Invalid("reauth_required")) => {
-            crate::web::util::management_response(Err(error))
-        }
-        Err(ManagementError::Invalid(code)) => json_ok_with_error(code),
-        Err(ManagementError::Validation(message)) => json_ok_with_error(&message),
-        Err(error) => crate::web::util::dependency_error(error),
-    }
+    util::management_response(
+        AccountService::new(&state)
+            .change_password(
+                &account.session,
+                form.old_password.as_deref(),
+                &form.new_password,
+                &form.confirm_password,
+            )
+            .await,
+    )
 }

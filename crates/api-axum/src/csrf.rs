@@ -106,7 +106,6 @@ fn build_csrf_cookie(config: &CsrfConfig<'_>, token: &str) -> Cookie<'static> {
         &config.cookie,
         config.csrf_cookie_name,
         token,
-        false,
         config.token_ttl,
     )
 }

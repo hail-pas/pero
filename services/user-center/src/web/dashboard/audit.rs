@@ -170,7 +170,7 @@ pub async fn list(
         csrf_token,
         jar,
     } = AdminPage::new(&state, jar, admin);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = crate::config::page_number(query.page);
     if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
         return pero_api_axum::json_error("invalid_request");
     }

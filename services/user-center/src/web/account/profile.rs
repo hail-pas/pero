@@ -1,37 +1,22 @@
 use axum::extract::State;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 
-use crate::db::{entity::users, enums::UserStatus};
+use super::security::AccountContext;
+use crate::db::entity::users;
+use crate::service::password::PasswordIdentityService;
 use crate::state::app::AppState;
 use crate::web::account::dto::{ProfileForm, ProfileUser, ProfileView};
-use crate::web::session::extract_session;
+use crate::web::util;
 
 /// EP-20: GET /account/profile
-pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
-    let session = match extract_session(&state, &jar).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return Redirect::to("/account/login").into_response(),
-        Err(status) => return status.into_response(),
-    };
-
-    let user = match crate::db::entity::users::Entity::find_by_id(session.user_id)
-        .one(&state.db)
-        .await
-    {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            let cookies = state.cookie_factory();
-            let jar = jar.add(cookies.clear_cookie(cookies.session_cookie_name()));
-            return (jar, Redirect::to("/account/login")).into_response();
-        }
-        Err(e) => {
-            tracing::error!("Profile user lookup: {e}");
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    };
-
+pub async fn get(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    account: AccountContext,
+) -> Response {
+    let user = account.user;
     let layout = match super::dto::AccountLayout::from_user(&state.db, &user).await {
         Ok(layout) => layout,
         Err(error) => return crate::web::util::dependency_error(error),
@@ -68,18 +53,9 @@ pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
         .map(|r| (r.nonce.clone(), r.new_value.clone()))
         .unwrap_or_default();
 
-    let has_password = match crate::db::entity::identities::Entity::find()
-        .filter(crate::db::entity::identities::Column::UserId.eq(user.id))
-        .filter(
-            crate::db::entity::identities::Column::Kind
-                .eq(crate::db::enums::IdentityKind::Password),
-        )
-        .filter(crate::db::entity::identities::Column::UnboundAt.is_null())
-        .one(&state.db)
-        .await
-    {
+    let has_password = match PasswordIdentityService::find(&state.db, user.id).await {
         Ok(identity) => identity.is_some(),
-        Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error) => return util::dependency_error(error),
     };
 
     let profile_user = ProfileUser {
@@ -110,88 +86,50 @@ pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
 pub async fn post(
     State(state): State<AppState>,
     jar: CookieJar,
+    account: AccountContext,
     axum::Form(form): axum::Form<ProfileForm>,
 ) -> Response {
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return (
-            axum::http::StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({"error": "invalid_csrf"})),
-        )
-            .into_response();
+    if let Some(error) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
+        return (axum::http::StatusCode::FORBIDDEN, error).into_response();
     }
 
-    let session = match extract_session(&state, &jar).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return axum::Json(serde_json::json!({"error": "unauthorized"})).into_response();
-        }
-        Err(status) => return status.into_response(),
-    };
-
-    let mut active = users::ActiveModel {
-        updated_at: Set(time::OffsetDateTime::now_utc()),
-        ..Default::default()
-    };
-
-    if let Some(nickname) = &form.nickname {
-        active.nickname = Set(if nickname.is_empty() {
-            None
-        } else {
-            Some(nickname.clone())
-        });
-    }
-    if let Some(avatar_url) = &form.avatar_url {
-        let avatar_url = avatar_url.trim();
-        if !avatar_url.is_empty() {
-            match pero_utils::redirect::validate_public_http_url(avatar_url) {
-                Err(pero_utils::redirect::PublicHttpUrlError::InvalidScheme) => {
-                    return (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(serde_json::json!({"error": "avatar_url_bad_scheme"})),
-                    )
-                        .into_response();
-                }
-                Err(_) => {
-                    return (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(serde_json::json!({"error": "avatar_url_invalid"})),
-                    )
-                        .into_response();
-                }
-                _ => {}
-            }
-        }
-        active.avatar_url = Set(if avatar_url.is_empty() {
-            None
-        } else {
-            Some(avatar_url.to_owned())
-        });
-    }
-
-    // Check account state in the write itself so a concurrent closure cannot restore PII.
-    match users::Entity::update_many()
-        .set(active)
-        .filter(users::Column::Id.eq(session.user_id))
-        .filter(users::Column::DeletedAt.is_null())
-        .filter(users::Column::Status.eq(UserStatus::Active))
-        .exec(&state.db)
-        .await
+    let avatar = form.avatar_url.as_deref().map(util::empty_or_opt);
+    if let Some(Some(url)) = avatar.as_ref()
+        && let Err(error) = pero_utils::redirect::validate_public_http_url(url)
     {
-        Ok(result) if result.rows_affected == 1 => {
-            axum::Json(serde_json::json!({"code": 0, "message": "ok"})).into_response()
-        }
-        Ok(_) => (
-            axum::http::StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({"error": "unauthorized"})),
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::error!("Profile update: {e}");
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({"error": "update_failed"})),
-            )
-                .into_response()
-        }
+        let code = match error {
+            pero_utils::redirect::PublicHttpUrlError::InvalidScheme => "avatar_url_bad_scheme",
+            _ => "avatar_url_invalid",
+        };
+        return util::management_response(Err(crate::service::ManagementError::Invalid(code)));
     }
+
+    let result = async {
+        let txn = state.db.begin().await?;
+        let user = crate::service::account_security::lock_account_session(
+            &txn,
+            &account.session,
+            &state.config.sso,
+        )
+        .await?;
+        let mut active: users::ActiveModel = user.into();
+        if let Some(nickname) = form.nickname.map(|name| (!name.is_empty()).then_some(name))
+            && active.nickname.as_ref() != &nickname
+        {
+            active.nickname = Set(nickname);
+        }
+        if let Some(avatar) = avatar
+            && active.avatar_url.as_ref() != &avatar
+        {
+            active.avatar_url = Set(avatar);
+        }
+        if active.is_changed() {
+            active.updated_at = Set(time::OffsetDateTime::now_utc());
+            active.update(&txn).await?;
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+    .await;
+    util::management_response(result)
 }

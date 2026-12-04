@@ -33,10 +33,9 @@ impl<'a> SsoCookieFactory<'a> {
     }
 
     pub fn build_session_cookie(&self, token: &str) -> Cookie<'static> {
-        self.build_cookie(
+        self.build_short_lived_cookie(
             &self.sso.session_cookie_name,
             token,
-            true,
             self.sso.session_ttl_seconds,
         )
     }
@@ -47,7 +46,12 @@ impl<'a> SsoCookieFactory<'a> {
         value: &str,
         max_age_seconds: u64,
     ) -> Cookie<'static> {
-        self.build_cookie(name, value, true, max_age_seconds)
+        pero_api_axum::cookie::build_app_cookie(
+            &self.app_cookie_config(),
+            name,
+            value,
+            time::Duration::seconds(max_age_seconds as i64),
+        )
     }
 
     pub fn clear_cookie(&self, name: &str) -> Cookie<'static> {
@@ -66,23 +70,6 @@ impl<'a> SsoCookieFactory<'a> {
         AuthReqCookieValue::decode(
             raw,
             self.sso.cookie_signing_secret.expose_secret().as_bytes(),
-        )
-    }
-
-    fn build_cookie(
-        &self,
-        name: &str,
-        value: &str,
-        http_only: bool,
-        max_age_seconds: u64,
-    ) -> Cookie<'static> {
-        let config = self.app_cookie_config();
-        pero_api_axum::cookie::build_app_cookie(
-            &config,
-            name,
-            value,
-            http_only,
-            time::Duration::seconds(max_age_seconds as i64),
         )
     }
 

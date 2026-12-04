@@ -7,11 +7,10 @@ use axum_extra::extract::cookie::CookieJar;
 use sea_orm::EntityTrait;
 
 use crate::db::entity::users;
-use crate::db::enums::UserStatus;
 use crate::state::app::AppState;
 use crate::state::session::SsoSession;
 use crate::web::dashboard::dto::DashboardLayout;
-use crate::web::session::extract_session;
+use crate::web::session::extract_account;
 
 #[derive(Clone)]
 pub struct AdminContext {
@@ -51,13 +50,7 @@ pub struct AdminPage {
 
 impl AdminPage {
     pub fn new(state: &AppState, jar: CookieJar, admin: AdminContext) -> Self {
-        let mut layout = DashboardLayout::for_dashboard(&admin.user);
-        layout.has_visible_apps = admin.access.super_admin
-            || !admin
-                .access
-                .app_ids(crate::service::permissions::Permission::AppsRead)
-                .is_empty();
-        layout.admin_access = Some(admin.access);
+        let layout = DashboardLayout::build(&admin.user, Some(admin.access));
         let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
         Self {
             layout,
@@ -84,26 +77,21 @@ pub async fn require_admin_middleware(
         };
         crate::web::account::mfa::redirect_to(path, &target).into_response()
     };
-    let session = match extract_session(&state, &jar).await {
+    // The approval summary is polled in the background and must not extend idle sessions.
+    let record_activity = req.uri().path() != super::approvals::SUMMARY_PATH;
+    let (session, user) = match extract_account(&state, &jar, record_activity).await {
         Ok(Some(s)) => s,
         Ok(None) => return challenge("/account/login", &req),
         Err(status) => return status.into_response(),
     };
 
-    let user = match find_active_user(&state.db, session.user_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return challenge("/account/login", &req),
-        Err(error) => {
-            tracing::error!(%error, "Admin user lookup failed");
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let access = match crate::service::permissions::load(&state.db, user.id).await {
+        Ok(a) => a,
+        Err(crate::service::ManagementError::Invalid("forbidden")) => {
+            return render_forbidden("forbidden");
         }
+        Err(e) => return crate::web::util::management_response(Err(e)),
     };
-
-    match crate::service::admin::can_access_dashboard(&state.db, user.id).await {
-        Ok(true) => {}
-        Ok(_) => return render_forbidden("forbidden"),
-        Err(e) => return crate::web::util::dependency_error(e),
-    }
     match crate::service::security::mfa_enabled(&state.db, user.id).await {
         Ok(true) => {}
         Ok(false) => return challenge("/account/security", &req),
@@ -122,26 +110,12 @@ pub async fn require_admin_middleware(
         Ok(_) => return challenge("/sso/mfa", &req),
         Err(e) => return crate::web::util::dependency_error(e),
     }
-    let access = match crate::service::permissions::load(&state.db, user.id).await {
-        Ok(a) => a,
-        Err(e) => return crate::web::util::management_response(Err(e)),
-    };
     req.extensions_mut().insert(AdminContext {
         access,
         session,
         user: user.clone(),
     });
     super::audit::run(&state, req, &user, next).await
-}
-
-async fn find_active_user(
-    db: &sea_orm::DatabaseConnection,
-    user_id: uuid::Uuid,
-) -> Result<Option<users::Model>, sea_orm::DbErr> {
-    Ok(users::Entity::find_by_id(user_id)
-        .one(db)
-        .await?
-        .filter(|u| u.status == UserStatus::Active && u.deleted_at.is_none()))
 }
 
 fn render_forbidden(code: &str) -> Response {
@@ -170,7 +144,10 @@ enum Policy {
 fn policy(path: &str, read: bool) -> Option<Policy> {
     use crate::service::permissions::Permission as P;
     Some(match (path, read) {
-        ("/dashboard", true) | ("/dashboard/apps", true) => Policy::Dashboard,
+        ("/dashboard", true)
+        | ("/dashboard/apps", true)
+        | ("/dashboard/approvals", true)
+        | (super::approvals::SUMMARY_PATH, true) => Policy::Dashboard,
         ("/dashboard/users", true) | ("/dashboard/users/{id}", true) => {
             Policy::Global(P::UsersRead)
         }
@@ -183,13 +160,13 @@ fn policy(path: &str, read: bool) -> Option<Policy> {
         | ("/dashboard/users/{id}/revoke-app", false)
         | ("/dashboard/clients/new", false) => Policy::SubmittedApp,
         ("/dashboard/apps/{id}", true) => Policy::App(P::AppsRead),
-        ("/dashboard/apps/{id}/edit", _) | ("/dashboard/apps/{id}/toggle", false) => {
+        ("/dashboard/apps/{id}/edit", _) | ("/dashboard/apps/{id}/set-enabled", false) => {
             Policy::App(P::AppsManage)
         }
         ("/dashboard/apps/{id}/members", true) => Policy::App(P::AppsMembersRead),
         ("/dashboard/apps/{id}/members", false) => Policy::App(P::AppsMembersManage),
         ("/dashboard/clients/{id}/edit", false)
-        | ("/dashboard/clients/{id}/toggle", false)
+        | ("/dashboard/clients/{id}/set-enabled", false)
         | ("/dashboard/clients/{id}/backchannel-logout", false) => Policy::Client(P::ClientsManage),
         ("/dashboard/clients/{id}/reset-secret", false)
         | ("/dashboard/clients/{id}/rotate-secret", false)
@@ -227,7 +204,7 @@ fn policy(path: &str, read: bool) -> Option<Policy> {
         | ("/dashboard/logout-deliveries/{id}/retry", false)
         | ("/dashboard/providers/new", _)
         | ("/dashboard/providers/{id}/edit", _)
-        | ("/dashboard/providers/{id}/toggle", false)
+        | ("/dashboard/providers/{id}/set-enabled", false)
         | ("/dashboard/providers/{id}/keys/new", false)
         | ("/dashboard/providers/{id}/keys/{kid}/activate", false)
         | ("/dashboard/providers/{id}/keys/{kid}/schedule", false)
@@ -321,38 +298,6 @@ pub async fn require_permission(
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
-}
-
-pub async fn index(
-    admin: AdminContext,
-    axum::extract::State(state): axum::extract::State<AppState>,
-    jar: CookieJar,
-) -> Response {
-    use crate::service::permissions::Permission as P;
-    let a = &admin.access;
-    let path = if a.super_admin || !a.app_ids(P::AppsRead).is_empty() {
-        Some("/dashboard/apps")
-    } else {
-        [
-            (P::UsersRead, "/dashboard/users"),
-            (P::ProvidersRead, "/dashboard/providers"),
-            (P::EventsRead, "/dashboard/events"),
-            (P::NotificationsRead, "/dashboard/notifications"),
-            (P::AuditRead, "/dashboard/audit"),
-        ]
-        .into_iter()
-        .find(|(p, _)| a.can_global(*p))
-        .map(|(_, p)| p)
-    };
-    if let Some(path) = path {
-        return Redirect::to(path).into_response();
-    }
-    let p = AdminPage::new(&state, jar, admin);
-    crate::web::util::view_response(
-        "DashboardEmptyView",
-        serde_json::json!({"layout":p.layout,"csrf_token":p.csrf_token}),
-        p.jar,
-    )
 }
 
 #[cfg(test)]

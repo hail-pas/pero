@@ -1,9 +1,6 @@
 use crate::{
     db::{entity::oauth_clients, enums::OauthClientType},
-    service::{
-        account_sync, scope,
-        token::{TokenEndpointError, TokenService},
-    },
+    service::{account_sync, scope, token::TokenEndpointError},
     state::app::AppState,
     web::util,
 };
@@ -13,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use sea_orm::{DatabaseTransaction, EntityTrait, TransactionTrait};
+use sea_orm::{DatabaseTransaction, EntityTrait};
 
 #[derive(serde::Deserialize)]
 pub struct Input {
@@ -49,18 +46,13 @@ pub(super) async fn authenticate(
 ) -> Result<(DatabaseTransaction, oauth_clients::Model), AuthError> {
     use crate::db::entity::apps;
 
-    let client = super::client_auth::authenticate(state, headers, client_id, client_secret, source)
-        .await
-        .map_err(AuthError::Client)?;
+    let (db, client) =
+        super::client_auth::authenticate(state, headers, client_id, client_secret, source)
+            .await
+            .map_err(AuthError::Client)?;
     if client.r#type != OauthClientType::Confidential || !client.account_sync_enabled {
         return Err(AuthError::Forbidden);
     }
-    let db = state.db.begin().await.map_err(AuthError::Database)?;
-    // Bind the projection to the client policy and credentials authenticated above.
-    TokenService::new(state)
-        .revalidate_client(&db, &client)
-        .await
-        .map_err(AuthError::Client)?;
     let app = apps::Entity::find_by_id(client.app_id)
         .one(&db)
         .await

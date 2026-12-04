@@ -109,6 +109,6 @@ flask --app examples/account-sync/app run --port 8091
 
 ## 租户成员通知与全量对账
 
-`tenant.membership.changed` 在 JWT 中额外携带 `tenant_id`。收到事件后，调用 `POST /api/tenants/membership/sync` 读取 `sub` 与 `tenant_id` 对应的当前成员快照，按需调用 `POST /api/tenants/sync` 更新租户目录。
+`tenant.membership.changed` 在 JWT 中额外携带 `tenant_id`。收到事件后，调用 `POST /api/tenants/membership/sync` 读取 `sub` 与 `tenant_id` 对应的当前成员快照。维护租户目录的接收方还应调用 `POST /api/tenants/sync`。组织总人数变化时，即使变动成员在应用可见范围之外，应用也会收到刷新提示，此时 `sub` 指向该应用已有历史关系的成员。
 
 首次接入或超过事件投递期限时，分别用账户、租户目录和租户成员的列表接口全量对账。已配置回调的应用在全量对账期间继续处理增量事件。使用当前投影中的 `active` 控制访问，并保留业务历史。接口与游标格式见 [租户同步与全量对账](tenant-integration.md#同步与全量对账)。

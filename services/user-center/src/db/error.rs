@@ -8,6 +8,8 @@ pub fn to_app_error(e: DbErr) -> AppError {
 
 /// 判断是否为 unique constraint 冲突（PostgreSQL error code 23505）
 pub fn is_unique_violation(err: &DbErr) -> bool {
-    let msg = err.to_string().to_lowercase();
-    msg.contains("23505") || msg.contains("unique") || msg.contains("duplicate")
+    matches!(
+        err.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    )
 }
