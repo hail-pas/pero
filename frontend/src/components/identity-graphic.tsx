@@ -176,7 +176,7 @@ export function IdentityGraphic({
                 style={style}
                 fill="black"
                 stroke="black"
-                strokeWidth="5.5"
+                strokeWidth="8"
                 strokeLinejoin="round"
               />
             ))}

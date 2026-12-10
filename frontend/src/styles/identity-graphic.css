@@ -34,7 +34,7 @@
 .identity-graphic__person {
   --orbit-start: translate(240px, 240px) rotate(var(--orbit-angle))
     translateX(var(--orbit-radius)) rotate(calc(-1 * var(--orbit-angle)))
-    scale(var(--orbit-scale));
+    scale(var(--orbit-scale)) translate(0, -7.5px);
   transform-origin: 0 0;
   transform: var(--orbit-start);
 }
@@ -62,7 +62,7 @@
     /* Counter-rotate after the radial translation to keep the avatar upright. */
     transform: translate(240px, 240px) rotate(calc(var(--orbit-angle) + 1turn))
       translateX(var(--orbit-radius)) rotate(calc(-1turn - var(--orbit-angle)))
-      scale(var(--orbit-scale));
+      scale(var(--orbit-scale)) translate(0, -7.5px);
   }
 }
 
