@@ -12,9 +12,25 @@ fi
 command -v docker >/dev/null || { echo 'Docker not found. Install/start Docker Desktop or another local Docker engine first.' >&2; exit 1; }
 docker info >/dev/null || { echo 'Docker engine is unavailable. Start the local Docker engine first.' >&2; exit 1; }
 docker buildx version >/dev/null
-docker buildx build --platform linux/amd64 --load --pull \
-    --build-arg "CARGO_BUILD_JOBS=${PERO_BUILD_JOBS:-2}" \
-    -f "$ROOT/deploy/pero/Dockerfile" -t "$IMAGE" "$ROOT"
+BUILD_ARGS=(
+    docker buildx build
+    --platform linux/amd64
+    --load
+    --pull
+    --build-arg "CARGO_BUILD_JOBS=${PERO_BUILD_JOBS:-2}"
+)
+if [[ -n "${PERO_BUILDX_CACHE_FROM:-}" ]]; then
+    BUILD_ARGS+=(--cache-from "${PERO_BUILDX_CACHE_FROM}")
+fi
+if [[ -n "${PERO_BUILDX_CACHE_TO:-}" ]]; then
+    BUILD_ARGS+=(--cache-to "${PERO_BUILDX_CACHE_TO}")
+fi
+BUILD_ARGS+=(
+    -f "$ROOT/deploy/pero/Dockerfile"
+    -t "$IMAGE"
+    "$ROOT"
+)
+"${BUILD_ARGS[@]}"
 PLATFORM="$(docker image inspect "$IMAGE" --format '{{.Os}}/{{.Architecture}}')"
 [[ "$PLATFORM" == linux/amd64 ]] || { echo "Wrong image platform: $PLATFORM" >&2; exit 1; }
 mkdir -p "$ROOT/deploy"
