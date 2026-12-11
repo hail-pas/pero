@@ -108,6 +108,22 @@ jobs:
       PERO_TEST_DATABASE_URL: postgres://pero_test:test-only-password@127.0.0.1:5432/pero_security_test
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm --dir frontend install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+      - run: pnpm --dir frontend exec playwright install --with-deps chromium
       - run: rustup toolchain install $RUST_TOOLCHAIN --profile minimal
       - run: rustup default $RUST_TOOLCHAIN
       - uses: actions/cache@v4
