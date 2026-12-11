@@ -15,7 +15,7 @@ env:
   PNPM_VERSION: 11.25.0
 
 jobs:
-  frontend:
+  frontend-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +28,25 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: bash scripts/build-frontend.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+  frontend:
+    needs: frontend-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm --dir frontend install --frozen-lockfile
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
@@ -64,6 +83,7 @@ jobs:
       - run: cargo test --workspace --locked
 
   integration:
+    needs: frontend-build
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -105,6 +125,10 @@ jobs:
           key: ${{ runner.os }}-cargo-integration-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-integration-${{ env.RUST_TOOLCHAIN }}-
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
       - run: bash scripts/migrate.sh
       - run: cargo test -p user-center --locked -- --ignored --test-threads=1
       - run: cargo test -p pero-cache-redis --locked --test live_redis -- --ignored
