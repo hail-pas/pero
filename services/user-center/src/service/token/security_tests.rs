@@ -637,6 +637,14 @@ async fn authorization_code_claims_and_scope() {
         .unwrap()
         .unwrap();
     let service = TokenService::new(&state);
+    let deadline = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .unwrap()
+        + time::Duration::minutes(2);
+    sql(&db,
+        "UPDATE user_app_access SET direct_expires_at=$3,explicit_until=$3 WHERE user_id=$1 AND app_id=$2",
+        vec![user.into(), app.into(), deadline.into()],
+    ).await;
     // A successful code exchange preserves the time of actual authentication in the ID token.
     let (_, authenticated_session) = state
         .session_service()
@@ -691,6 +699,18 @@ async fn authorization_code_claims_and_scope() {
         include_str!("../../../../../tests/fixtures/rsa-public.pem"),
     )
     .unwrap();
+    assert_eq!(claims.exp, deadline.unix_timestamp());
+    let access =
+        pero_utils::oauth::jwt::decode_access_token_claims_unverified(&tokens.access_token)
+            .unwrap();
+    assert_eq!(access.exp, deadline.unix_timestamp());
+    assert_eq!(tokens.expires_in, access.exp - access.iat);
+    let refresh = refresh_tokens::Entity::find()
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refresh.expires_at, deadline);
     assert_eq!(claims.auth_time, Some(authenticated_at));
 
     let mut headers = http::HeaderMap::new();
@@ -1389,7 +1409,7 @@ async fn notification_retries_and_leases() {
     for expired in [false, true] {
         crate::service::notify::enqueue(
             &db,
-            user,
+            crate::service::notify::Owner::User(user),
             &crate::service::notify::Notification {
                 channel: "email",
                 kind: "verify_contact",
@@ -1518,6 +1538,7 @@ async fn policy_revocation_locks() {
             revoke_admin,
             axum::extract::Path(user),
             axum::Form(crate::web::dashboard::dto::RevokeAppForm {
+                access_revision: 0,
                 csrf_token,
                 app_id: app.to_string(),
             }),
@@ -1550,10 +1571,20 @@ async fn policy_revocation_locks() {
     );
     // Concurrent restores can only transition the disabled grant once.
     let management_actor = database::management_actor(&db).await;
-    let (first, second) = tokio::join!(
-        crate::service::access::restore_app(&db, &management_actor, user, app),
-        crate::service::access::restore_app(&db, &management_actor, user, app)
-    );
+    let restore = || {
+        crate::service::access::manage_grant(
+            &db,
+            &management_actor,
+            user,
+            app,
+            "restore",
+            crate::service::access::Change {
+                revision: Some(1),
+                ..Default::default()
+            },
+        )
+    };
+    let (first, second) = tokio::join!(restore(), restore());
     assert_ne!(first.is_ok(), second.is_ok());
     assert!(
         crate::service::access::active_app_access(&db, user, app)
@@ -2583,22 +2614,22 @@ async fn access_tokens_stay_revoked_after_policy_restoration() {
     .await;
     replay(&original_code).await;
     assert_eq!(status(&original.access_token).await, http::StatusCode::OK);
-    crate::service::access::revoke_app(
-        &state.db,
-        &database::management_actor(&state.db).await,
-        fixture.user,
-        fixture.app,
-    )
-    .await
-    .unwrap();
-    crate::service::access::restore_app(
-        &state.db,
-        &database::management_actor(&state.db).await,
-        fixture.user,
-        fixture.app,
-    )
-    .await
-    .unwrap();
+    let actor = database::management_actor(&state.db).await;
+    for (action, revision) in [("revoke", 0), ("restore", 1)] {
+        crate::service::access::manage_grant(
+            &state.db,
+            &actor,
+            fixture.user,
+            fixture.app,
+            action,
+            crate::service::access::Change {
+                revision: Some(revision),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(
         status(&original.access_token).await,
         http::StatusCode::UNAUTHORIZED
@@ -3066,14 +3097,10 @@ async fn account_security_pages_enforce_ownership_and_revoke_grants() {
         .record_issuance(db, i64::from(client.access_token_ttl_seconds))
         .await
         .unwrap();
-    let old_token = super::token_issuer::TokenIssuer::new(&state, &client, &signing)
-        .issue_access_token(
-            fixture.user,
-            "openid",
-            Some(client_session),
-            0,
-            Some(&tenant),
-        )
+    let old_token = super::token_issuer::TokenIssuer::new(&state, &client, &signing, Some(&tenant))
+        .ok()
+        .unwrap()
+        .issue_access_token(fixture.user, "openid", Some(client_session), 0)
         .unwrap();
     let userinfo = |token: String| {
         let state = state.clone();
@@ -3570,7 +3597,7 @@ async fn enrollment_invitation_delivery_rotation_and_acceptance() {
     enrollment::invite(
         &state,
         &address,
-        Some(fixture.app),
+        enrollment::InvitationTarget::App(fixture.app),
         &actor,
         false,
         "Team invitation",
@@ -3716,7 +3743,6 @@ async fn enrollment_social_completion_requires_browser_proof() {
         proved_at: time::OffsetDateTime::now_utc().unix_timestamp(),
         authenticated_at: None,
         app: None,
-        invitation_hash: None,
         enrollment_id: Some(request),
     };
     assert!(
@@ -3756,7 +3782,7 @@ async fn enrollment_social_completion_requires_browser_proof() {
             .is_none()
     );
     proof.proved_at = time::OffsetDateTime::now_utc().unix_timestamp();
-    proof.invitation_hash = Some("another-flow".into());
+    proof.enrollment_id = Some(Uuid::now_v7());
     assert!(
         enrollment::finalize(
             state,
@@ -3771,7 +3797,7 @@ async fn enrollment_social_completion_requires_browser_proof() {
         .await
         .is_err()
     );
-    proof.invitation_hash = None;
+    proof.enrollment_id = Some(request);
     sql(
         db,
         "UPDATE identity_providers SET enabled=false WHERE id=$1",
@@ -4483,7 +4509,7 @@ async fn accept_tenant_invitation(
         .create(user, None, None, None, None)
         .await?;
     let session = state.session_service().validate(&raw).await?.unwrap();
-    crate::service::tenant::finalize_invitation(state, token, "", "", Some(&session), None)
+    crate::service::tenant::finalize_invitation(state, token, &session)
         .await
         .map(|_| ())
 }
@@ -4540,11 +4566,12 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
     let invitation = pero_utils::crypto::generate_token();
     sql(
         db,
-        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at) VALUES($1,'member@tenant.example','member',$2,$3,now()+interval '1 day')",
+        "INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,invited_by,expires_at) VALUES($1,$4,'member',$2,$3,now()+interval '1 day')",
         vec![
             organization.id.into(),
             pero_utils::crypto::sha256_hex(&invitation).into(),
             fixture.user.into(),
+            member.into(),
         ],
     )
     .await;
@@ -4705,23 +4732,25 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
     let stale_invite = pero_utils::crypto::generate_token();
     sql(
         db,
-        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at) VALUES($1,'member@tenant.example','member',$2,$3,now()+interval '1 day')",
+        "INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,invited_by,expires_at) VALUES($1,$4,'member',$2,$3,now()+interval '1 day')",
         vec![
             organization.id.into(),
             pero_utils::crypto::sha256_hex(&stale_invite).into(),
             fixture.user.into(),
+            member.into(),
         ],
     )
     .await;
     let issued_invite = pero_utils::crypto::generate_token();
     sql(
         db,
-        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at)
-             VALUES($1,'other@tenant.example','member',$2,$3,now()+interval '1 day')",
+        "INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,invited_by,expires_at)
+             VALUES($1,$4,'member',$2,$3,now()+interval '1 day')",
         vec![
             organization.id.into(),
             pero_utils::crypto::sha256_hex(&issued_invite).into(),
             member.into(),
+            fixture.user.into(),
         ],
     )
     .await;
@@ -4804,8 +4833,8 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
     let invitation = pero_utils::crypto::generate_token();
     sql(
         db,
-        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at) VALUES($1,'quota-member@tenant.example','member',$2,$3,now()+interval '1 day')",
-        vec![kept.id.into(),pero_utils::crypto::sha256_hex(&invitation).into(),fixture.user.into()],
+        "INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,invited_by,expires_at) VALUES($1,$4,'member',$2,$3,now()+interval '1 day')",
+        vec![kept.id.into(),pero_utils::crypto::sha256_hex(&invitation).into(),fixture.user.into(),member.into()],
     )
     .await;
     accept_tenant_invitation(&fixture.state, member, &invitation)
@@ -4849,8 +4878,8 @@ async fn tenant_quota_reduction_preserves_organizations_and_membership() {
     sql(db,"INSERT INTO users(id,username,email,email_verified_at) VALUES($1,$2,'quota-another@tenant.example',now())",
         vec![another.into(),another.to_string().into()]).await;
     let pending = pero_utils::crypto::generate_token();
-    sql(db,"INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at) VALUES($1,'quota-another@tenant.example','member',$2,$3,now()+interval '1 day')",
-        vec![kept.id.into(),pero_utils::crypto::sha256_hex(&pending).into(),fixture.user.into()]).await;
+    sql(db,"INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,invited_by,expires_at) VALUES($1,$4,'member',$2,$3,now()+interval '1 day')",
+        vec![kept.id.into(),pero_utils::crypto::sha256_hex(&pending).into(),fixture.user.into(),another.into()]).await;
     accept_tenant_invitation(&fixture.state, another, &pending)
         .await
         .unwrap();

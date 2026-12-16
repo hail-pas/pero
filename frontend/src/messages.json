@@ -127,6 +127,7 @@
   "enrollment_unavailable": "注册申请或邀请已失效，请重新发起。",
   "enrollment_flow_changed": "当前注册流程已变化，请刷新页面或重新打开办理链接。",
   "enrollment_existing_app_invitee": "此账号已存在，请联系应用管理员直接授予访问资格。",
+  "enrollment_existing_group_invitee": "此账号已存在，请联系管理员将账号直接添加到用户组。",
   "enrollment_client_unavailable": "应用暂未配置可用的注册返回地址，请从应用登录或联系管理员。",
   "enrollment_request_expired": "应用注册授权已过期，请返回原应用重新发起。",
   "enrollment_completed_login_required": "办理已完成，请登录后继续。",
@@ -164,7 +165,9 @@
   "invalid_permission_dependencies": "权限依赖不完整或作用域不正确。",
   "tenant_slug_exists": "组织标识已被使用",
   "last_tenant_owner": "请先指定另一位所有者，再移除当前所有者",
-  "invalid_invitation": "邀请已失效或与当前已验证邮箱不匹配",
+  "invalid_invitation": "邀请已失效或与当前账户不匹配。",
+  "tenant_invitee_unavailable": "所选账户已不可用，请重新搜索并选择用户。",
+  "tenant_already_member": "该用户已是组织成员。",
   "tenant_verified_contact_required": "请先验证邮箱或手机号，再创建组织。",
   "tenant_creation_disabled": "未获得创建组织的权限，请联系平台管理员。",
   "tenant_creation_limit": "组织创建数量已达到或超过允许的上限。",
@@ -198,5 +201,12 @@
   "invalid_token_ttl": "令牌有效期必须为正整数秒。",
   "unsupported_grant_type": "此授权流程不受支持。",
   "invalid_limited_sessions": "最大登录设备数必须为有效正整数",
-  "cannot_review_own_request": "请由其他管理员审批你的申请。"
+  "cannot_review_own_request": "请由其他管理员审批你的申请。",
+  "invalid_expiry": "请选择有效的未来时间，并检查申请期限。",
+  "invalid_group_code": "用户组标识必须是 1 到 64 个字母、数字、点、短横线或下划线。",
+  "group_revision_conflict": "用户组已变更，请刷新后重新操作。",
+  "access_revision_conflict": "访问资格已变更，请刷新并检查当前期限。",
+  "access_preview_changed": "变更范围已经变化，请重新预览。",
+  "group_too_large": "该组成员与应用的组合超过 1000 对，请拆分用户组。",
+  "group_relation_conflict": "关系已存在、已到期或不允许修改，请刷新后检查。"
 }

@@ -29,6 +29,10 @@ pub fn routes() -> Router<AppState> {
             post(tenant::application),
         )
         .route(
+            "/account/tenants/{id}/invitees",
+            post(tenant::search_invitees),
+        )
+        .route(
             "/account/tenants/{id}/invitations",
             get(tenant::invitations).post(tenant::invite),
         )
@@ -37,6 +41,7 @@ pub fn routes() -> Router<AppState> {
             post(tenant::revoke_invite),
         )
         .route("/account/requests", get(admission::requests))
+        .route("/account/invitations/{id}/accept", post(tenant::accept))
         .route("/account/applications", get(admission::get))
         .route(
             "/account/enrollments/{id}",

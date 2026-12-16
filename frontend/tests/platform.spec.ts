@@ -729,7 +729,7 @@ test("all remaining auth and recovery views render with their server context", a
     [
       "/sso/register",
       "EnrollmentView",
-      "注册与应用准入",
+      "账户注册",
       { mode: "self_service", status: "", app: null, sent: false },
     ],
     ["/sso/error?flow=ended", "EndSessionView", "你已安全退出", {}],
@@ -1770,6 +1770,7 @@ test("admission pages preserve application policy and explicit account closure c
       data: {
         layout,
         csrf_token: "csrf-test",
+        app_name: "内部应用",
         policy: {
           id: "app-1",
           app_id: "app-1",
@@ -1795,6 +1796,12 @@ test("admission pages preserve application policy and explicit account closure c
     },
   });
   await page.goto("/dashboard/registration?app=app-1");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+    "应用注册与邀请（内部应用）",
+  );
+  await expect(
+    page.getByRole("link", { name: "返回应用详情" }),
+  ).toHaveAttribute("href", "/dashboard/apps/app-1");
   await expect(page.getByLabel("允许的邮箱域名")).toHaveValue("example.com");
   await expect(
     page.getByRole("checkbox", { name: "自助访问需要审批" }),

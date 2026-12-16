@@ -240,13 +240,12 @@ impl TokenService<'_> {
             Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
         };
 
-        let issuer = TokenIssuer::new(self.state, client, &signing);
+        let issuer = TokenIssuer::new(self.state, client, &signing, tenant.as_ref())?;
         let access_token = match issuer.issue_access_token(
             user.id,
             &scopes_str,
             Some(client_session_id),
             access.token_version,
-            tenant.as_ref(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -265,7 +264,6 @@ impl TokenService<'_> {
         }
         let rt_raw_new = pero_utils::crypto::generate_token();
         let rt_hash_new = pero_utils::crypto::sha256_hex(&rt_raw_new);
-        let rt_expires = now + time::Duration::seconds(client.refresh_token_ttl_seconds as i64);
         let new_rt = rt::ActiveModel {
             id: Set(uuid::Uuid::now_v7()),
             token_hash: Set(rt_hash_new),
@@ -279,7 +277,7 @@ impl TokenService<'_> {
             client_session_id: Set(Some(client_session_id)),
             scopes: Set(existing.scopes.clone()),
             created_at: Set(now),
-            expires_at: Set(rt_expires),
+            expires_at: Set(issuer.refresh_expires_at()),
             revoked_at: Set(None),
             revoke_reason: Set(None),
         };
@@ -314,7 +312,7 @@ impl TokenService<'_> {
         Ok(TokenSuccessBody {
             access_token,
             token_type: "Bearer".to_owned(),
-            expires_in: client.access_token_ttl_seconds as i64,
+            expires_in: issuer.ttl(client.access_token_ttl_seconds),
             refresh_token: Some(rt_raw_new),
             id_token: None,
             scope: scopes_str,

@@ -32,6 +32,7 @@ export function UserSecurity({
         title={t("会话与登录锁定")}
         description={data.user.username}
         back={`/dashboard/users/${data.user.id}`}
+        backLabel={t("返回用户详情")}
       />
       <Panel title={t("密码登录临时锁定")}>
         <Stack spacing={2}>

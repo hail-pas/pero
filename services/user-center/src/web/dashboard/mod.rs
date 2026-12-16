@@ -5,6 +5,7 @@ pub mod audit;
 pub mod clients;
 pub mod dto;
 pub mod enrollment;
+mod groups;
 pub mod guard;
 pub mod integration;
 pub mod keys;
@@ -26,6 +27,12 @@ use guard::require_admin_middleware;
 
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
+        .route("/dashboard/groups", get(groups::list).post(groups::save))
+        .route(
+            "/dashboard/groups/{id}",
+            get(groups::detail).post(groups::save),
+        )
+        .route("/dashboard/groups/{id}/candidates", get(groups::candidates))
         .route(
             "/dashboard/logout-deliveries/{id}/retry",
             post(notifications::retry_logout),

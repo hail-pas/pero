@@ -161,7 +161,7 @@ pub async fn update_member(
 }
 #[derive(Deserialize)]
 pub struct Invite {
-    email: String,
+    user_id: Uuid,
     role: String,
 }
 pub async fn invitations(
@@ -205,18 +205,17 @@ pub async fn invite(
     Path(id): Path<Uuid>,
     Json(f): Json<Invite>,
 ) -> Response {
-    let access = match actor(&s, &h, None).await {
+    let access = match actor(&s, &h, Some(id)).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
     util::management_response(
-        svc::invite_from_client(
+        svc::invite(
             &s,
             svc::Actor::Delegated(&access, &s.config.sso),
             id,
-            &f.email,
+            f.user_id,
             &f.role,
-            Some(access.client.id),
         )
         .await,
     )

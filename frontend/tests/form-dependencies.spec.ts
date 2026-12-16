@@ -176,6 +176,7 @@ test("inherited registration policy reveals configuration only when detached", a
       view: "EnrollmentAdminView",
       data: {
         ...base,
+        app_name: "内部应用",
         policy: {
           app_id: "app-1",
           mode: "self_service",
@@ -193,7 +194,7 @@ test("inherited registration policy reveals configuration only when detached", a
       },
     },
   });
-  await page.goto("/dashboard/registration");
+  await page.goto("/dashboard/registration?app=app-1");
   const inherit = page.getByRole("checkbox", {
     name: "继承平台默认策略",
     exact: true,

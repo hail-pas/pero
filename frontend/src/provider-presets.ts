@@ -87,8 +87,8 @@ export const providerPresets: FormPreset[] = [
     parameter: {
       label: "目录（租户）ID",
       hint: "填写应用注册概述中的租户 ID（GUID），自动填充租户专属端点，填充后仍可修改。",
-      pattern:
-        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+      pattern: /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/,
+      invalid: "请输入有效的目录（租户）ID，格式为 GUID。",
       values: (tenant) => {
         const authority = `https://login.microsoftonline.com/${tenant.toLowerCase()}`;
         return {

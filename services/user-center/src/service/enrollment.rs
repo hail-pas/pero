@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     db::{
-        entity::{apps, identities, user_app_access, users},
+        entity::{identities, user_app_access, users},
         enums::{CommonStatus, UserStatus},
     },
     state::{app::AppState, session::SsoSession},
@@ -52,21 +52,6 @@ impl Policy {
     pub(crate) fn invitations_open(&self) -> bool {
         !self.emergency_stop && self.mode != "closed"
     }
-
-    pub(crate) fn check_tenant_invitation(
-        &self,
-        address: &str,
-        existing_account: bool,
-    ) -> Result<(), &'static str> {
-        if existing_account {
-            return if self.emergency_stop {
-                Err("registration_closed")
-            } else {
-                Ok(())
-            };
-        }
-        eligible(self, Some(address), true, false)
-    }
 }
 
 /// A fresh provider callback, authenticated by the browser's signed HttpOnly cookie.
@@ -79,8 +64,6 @@ pub struct SocialProof {
     pub authenticated_at: Option<OffsetDateTime>,
     pub app: Option<Uuid>,
     #[serde(default)]
-    pub invitation_hash: Option<String>,
-    #[serde(default)]
     pub enrollment_id: Option<Uuid>,
 }
 impl SocialProof {
@@ -90,7 +73,6 @@ impl SocialProof {
     }
     pub(crate) fn matches(&self, row: &Enrollment) -> bool {
         self.is_fresh()
-            && self.invitation_hash.is_none()
             && self.enrollment_id == Some(row.id)
             && self.app == row.app_id
             && row.provider_id == Some(self.provider)
@@ -102,6 +84,7 @@ impl SocialProof {
 pub struct Enrollment {
     pub id: Uuid,
     pub app_id: Option<Uuid>,
+    pub group_id: Option<Uuid>,
     pub client_id: Option<Uuid>,
     pub auth_request_id: Option<Uuid>,
     pub email: Option<String>,
@@ -152,23 +135,49 @@ fn contact(row: &Enrollment) -> Option<(ContactChannel, &str)> {
                 .map(|address| (ContactChannel::Phone, address))
         })
 }
-pub async fn policy<C: ConnectionTrait>(db: &C, app: Option<Uuid>) -> Result<Policy, Error> {
-    Policy::find_by_statement(Statement::from_sql_and_values(
+#[derive(FromQueryResult)]
+pub(crate) struct PolicyWithApp {
+    #[sea_orm(nested)]
+    pub policy: Policy,
+    pub app_name: Option<String>,
+    pub supports_personal_enrollment: bool,
+}
+
+pub(crate) async fn policy_with_app<C: ConnectionTrait>(
+    db: &C,
+    app: Option<Uuid>,
+) -> Result<PolicyWithApp, Error> {
+    PolicyWithApp::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT p.app_id, COALESCE(p.mode, platform.mode) AS mode,
+        "SELECT p.app_id, a.name AS app_name,
+                a.tenant_mode IS DISTINCT FROM 'organization' AS supports_personal_enrollment,
+                COALESCE(p.mode, platform.mode) AS mode,
                 COALESCE(p.domains, platform.domains) AS domains,
                 COALESCE(p.approval_required, platform.approval_required) AS approval_required,
                 platform.emergency_stop, COALESCE(p.version, platform.version) AS version
          FROM registration_policies platform
          LEFT JOIN registration_policies p ON p.app_id=$1
-         WHERE platform.app_id IS NULL AND ($1::uuid IS NULL OR EXISTS (
-             SELECT 1 FROM apps WHERE id=$1 AND NOT system AND status='active'))",
+         LEFT JOIN apps a ON a.id=$1 AND NOT a.system AND a.status='active'
+         WHERE platform.app_id IS NULL AND ($1::uuid IS NULL OR a.id IS NOT NULL)",
         [app.into()],
     ))
     .one(db)
     .await?
     .ok_or_else(invalid)
 }
+
+pub async fn policy<C: ConnectionTrait>(db: &C, app: Option<Uuid>) -> Result<Policy, Error> {
+    Ok(policy_with_app(db, app).await?.policy)
+}
+
+async fn personal_policy<C: ConnectionTrait>(db: &C, app: Option<Uuid>) -> Result<Policy, Error> {
+    let scope = policy_with_app(db, app).await?;
+    scope
+        .supports_personal_enrollment
+        .then_some(scope.policy)
+        .ok_or_else(invalid)
+}
+
 pub(super) fn email_domain_allowed(domains: &[String], address: &str) -> bool {
     address
         .rsplit_once('@')
@@ -310,6 +319,16 @@ fn with_expiry(mut row: Enrollment) -> Enrollment {
 }
 
 impl Enrollment {
+    pub(crate) fn existing_invitee_error(&self) -> Option<&'static str> {
+        if self.group_id.is_some() {
+            Some("enrollment_existing_group_invitee")
+        } else if self.invitation && self.app_id.is_some() {
+            Some("enrollment_existing_app_invitee")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn is_account_invitation(&self) -> bool {
         self.manual_delivery && self.email.is_none()
     }
@@ -345,12 +364,11 @@ impl Enrollment {
 }
 
 pub(crate) async fn check<C: ConnectionTrait>(db: &C, row: &Enrollment) -> Result<Policy, Error> {
-    let mut p = policy(db, row.app_id).await?;
+    let mut p = personal_policy(db, row.app_id).await?;
     if p.app_id.is_some() && !row.invitation {
         let platform = policy(db, None).await?;
         p.approval_required = platform.mode == "self_service" && platform.approval_required;
     }
-    require_personal_app(db, row.app_id).await?;
     if let Some(id) = row.provider_id {
         allow_social(db, id).await?;
     }
@@ -377,7 +395,7 @@ pub(crate) async fn check<C: ConnectionTrait>(db: &C, row: &Enrollment) -> Resul
             return Err(invalid());
         }
         let access = super::permissions::load(db, actor).await?;
-        if !can_invite(&access, row.app_id, row.domain_exception)
+        if !can_invite(&access, row.app_id, row.group_id, row.domain_exception)
             || (row.is_account_invitation() && !access.super_admin)
         {
             return Err(invalid());
@@ -391,9 +409,15 @@ pub(crate) async fn check<C: ConnectionTrait>(db: &C, row: &Enrollment) -> Resul
     Ok(p)
 }
 
-fn can_invite(access: &super::permissions::Access, app: Option<Uuid>, exception: bool) -> bool {
+fn can_invite(
+    access: &permissions::Access,
+    app: Option<Uuid>,
+    group: Option<Uuid>,
+    exception: bool,
+) -> bool {
     access.super_admin
         || (app.is_none()
+            && group.is_none()
             && !exception
             && access.can_global(super::permissions::Permission::UsersCreate))
 }
@@ -421,9 +445,9 @@ async fn enqueue_delivery<C: ConnectionTrait>(
     expires: OffsetDateTime,
 ) -> Result<(), Error> {
     let (channel, address) = contact;
-    super::notify::enqueue_enrollment(
+    super::notify::enqueue(
         db,
-        id,
+        super::notify::Owner::Enrollment(id),
         &super::notify::Notification {
             channel: channel.key(),
             kind: "enrollment",
@@ -446,10 +470,16 @@ pub enum InvitationDelivery {
     AccountLink,
 }
 
+pub enum InvitationTarget {
+    Platform,
+    App(Uuid),
+    Group(Uuid),
+}
+
 pub async fn invite(
     state: &AppState,
     address: &str,
-    app: Option<Uuid>,
+    target: InvitationTarget,
     actor: &permissions::Actor,
     exception: bool,
     reason: &str,
@@ -465,9 +495,9 @@ pub async fn invite(
     start_contact(
         state,
         address.as_deref(),
-        app,
         false,
         StartKind::Invitation {
+            target,
             actor,
             exception,
             reason,
@@ -493,7 +523,6 @@ pub async fn start_from_request(
     start_contact(
         state,
         Some(&address),
-        request.map(|request| request.app_id),
         is_phone,
         StartKind::SelfService {
             request,
@@ -507,6 +536,7 @@ pub async fn start_from_request(
 
 enum StartKind<'a> {
     Invitation {
+        target: InvitationTarget,
         actor: &'a permissions::Actor,
         exception: bool,
         reason: &'a str,
@@ -527,7 +557,6 @@ struct StartedEnrollment {
 async fn start_contact(
     state: &AppState,
     address: Option<&str>,
-    app: Option<Uuid>,
     is_phone: bool,
     kind: StartKind<'_>,
 ) -> Result<StartedEnrollment, Error> {
@@ -542,11 +571,12 @@ async fn start_contact(
     let txn = state.db.begin().await?;
     let (invitation, source, social, previous) = match kind {
         StartKind::Invitation {
+            target,
             actor,
             exception,
             reason,
             ..
-        } => (Some((actor, exception, reason)), None, None, None),
+        } => (Some((target, actor, exception, reason)), None, None, None),
         StartKind::SelfService {
             request,
             social,
@@ -556,10 +586,12 @@ async fn start_contact(
             (None, request.map(ApplicationSource::from), social, previous)
         }
     };
+    let (app, group) = match &invitation {
+        Some((InvitationTarget::Group(id), ..)) => (None, Some(*id)),
+        Some((InvitationTarget::App(id), ..)) => (Some(*id), None),
+        _ => (source.map(|s| s.app_id), None),
+    };
     let (client_id, request_id) = if let Some(source) = source {
-        if Some(source.app_id) != app {
-            return Err(invalid());
-        }
         let current =
             crate::db::entity::authorization_requests::Entity::find_by_id(source.request_id)
                 .one(&txn)
@@ -592,25 +624,28 @@ async fn start_contact(
     } else {
         (None, None)
     };
-    let (invited, actor, exception, reason) = if let Some((actor, exception, reason)) = invitation {
-        let access = permissions::authorize(&txn, actor).await?;
-        if !can_invite(&access, app, exception)
-            || (!access.super_admin && (manual || !reason.is_empty()))
-        {
-            return Err(Error::Invalid("forbidden"));
-        }
-        if reason.len() > 500 || (exception && reason.trim().is_empty()) {
-            return Err(Error::Invalid("invalid_request"));
-        }
-        (true, Some(actor.session.user_id), exception, reason)
-    } else {
-        (false, None, false, "")
-    };
-    require_personal_app(&txn, app).await?;
+    let (invited, actor, exception, reason) =
+        if let Some((_, actor, exception, reason)) = invitation {
+            let access = permissions::authorize(&txn, actor).await?;
+            if !can_invite(&access, app, group, exception)
+                || (!access.super_admin && (manual || !reason.is_empty()))
+            {
+                return Err(Error::Invalid("forbidden"));
+            }
+            if reason.len() > 500 || (exception && reason.trim().is_empty()) {
+                return Err(Error::Invalid("invalid_request"));
+            }
+            (true, Some(actor.session.user_id), exception, reason)
+        } else {
+            (false, None, false, "")
+        };
+    let p = personal_policy(&txn, app).await?;
+    if let Some(id) = group {
+        super::access_group::require_active(&txn, id).await?;
+    }
     if let Some((provider, _)) = social {
         allow_social(&txn, provider).await?;
     }
-    let p = policy(&txn, app).await?;
     if is_phone {
         eligible_phone(&p)?;
     } else {
@@ -649,27 +684,34 @@ async fn start_contact(
     }
     // Only addressed invitations compete for the partial unique index.
     if invited && let Some(address) = address {
-        if app.is_some()
+        if (app.is_some() || group.is_some())
             && ContactChannel::Email
                 .find_account(&txn, address)
                 .await?
                 .is_some()
         {
-            return Err(Error::Invalid("enrollment_existing_app_invitee"));
+            return Err(Error::Invalid(if group.is_some() {
+                "enrollment_existing_group_invitee"
+            } else {
+                "enrollment_existing_app_invitee"
+            }));
         }
         let pending = txn.query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT id FROM enrollments WHERE invitation AND email=$1::citext AND (app_id=$2 OR ($2::uuid IS NULL AND app_id IS NULL))
+            "SELECT id FROM enrollments WHERE invitation AND email=$1::citext
+             AND app_id IS NOT DISTINCT FROM $2::uuid AND group_id IS NOT DISTINCT FROM $3::uuid
              AND expires_at>now() AND status IN ('pending_verification','pending_approval','ready')",
-            [address.into(), app.into()],
+            [address.into(), app.into(), group.into()],
         )).await?;
         if pending.is_some() {
             return Err(Error::Invalid("enrollment_invitation_exists"));
         }
         execute(
             &txn,
-            "UPDATE enrollments SET status='expired' WHERE invitation AND email=$1::citext AND (app_id=$2 OR ($2::uuid IS NULL AND app_id IS NULL)) AND expires_at<=now() AND status IN ('pending_verification','pending_approval','ready')",
-            vec![address.into(), app.into()],
+            "UPDATE enrollments SET status='expired' WHERE invitation AND email=$1::citext
+             AND app_id IS NOT DISTINCT FROM $2::uuid AND group_id IS NOT DISTINCT FROM $3::uuid
+             AND expires_at<=now() AND status IN ('pending_verification','pending_approval','ready')",
+            vec![address.into(), app.into(), group.into()],
         )
         .await?;
     }
@@ -693,8 +735,8 @@ async fn start_contact(
         &txn,
         "INSERT INTO enrollments (
             id,app_id,email,phone,invitation,invited_by,domain_exception,reason,token_hash,expires_at,
-            client_id,auth_request_id,provider_id,subject,manual_delivery,status
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            client_id,auth_request_id,provider_id,subject,manual_delivery,status,group_id
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
         vec![
             id.into(),
             app.into(),
@@ -712,6 +754,7 @@ async fn start_contact(
             subject.into(),
             manual.into(),
             (if account_invitation { "ready" } else { "pending_verification" }).into(),
+            group.into(),
         ],
     )
     .await?;
@@ -784,9 +827,9 @@ pub async fn manage(
                 enqueue_delivery(&txn, state, id, (channel, address), &token, row.expires_at)
                     .await?;
             } else {
-                super::notify::enqueue_enrollment(
+                super::notify::enqueue(
                     &txn,
-                    id,
+                    super::notify::Owner::Enrollment(id),
                     &super::notify::Notification {
                         channel: channel.key(),
                         kind: "enrollment_rejected",
@@ -914,9 +957,7 @@ pub(crate) async fn already_admitted<C: ConnectionTrait>(
     Ok(user_app_access::Entity::find_by_id((user, app))
         .one(db)
         .await?
-        .is_some_and(|access| {
-            access.status == CommonStatus::Active && access.admission_origin == "explicit"
-        }))
+        .is_some_and(|access| super::access::explicit(&access)))
 }
 
 pub struct EnrollmentResult {
@@ -985,8 +1026,10 @@ pub async fn finalize(
     let row = lookup(&txn, token).await?;
     let p = check(&txn, &row).await?;
     let existing = existing_account(&txn, &row).await?;
-    if row.invitation && row.app_id.is_some() && existing.is_some() {
-        return Err(Error::Invalid("enrollment_existing_app_invitee"));
+    if existing.is_some()
+        && let Some(error) = row.existing_invitee_error()
+    {
+        return Err(Error::Invalid(error));
     }
     if row.verified_at.is_none() && !row.is_account_invitation() {
         return Err(Error::Invalid("approval_required"));
@@ -1089,10 +1132,19 @@ pub async fn finalize(
         identity = Some(created_identity);
         user
     };
-    if let (Some(app), Some(inviter)) = (row.app_id, row.invited_by) {
+    if let (Some(group), Some(inviter)) = (row.group_id, row.invited_by) {
+        super::access_group::add_invitee(&txn, group, user.id, inviter, row.id).await?;
+    } else if let (Some(app), Some(inviter)) = (row.app_id, row.invited_by) {
         super::access::ordinary_app(&txn, app).await?;
-        super::access::grant_explicit(&txn, user.id, app, inviter, "app_access_invited", false)
-            .await?;
+        super::access::grant_explicit(
+            &txn,
+            user.id,
+            app,
+            inviter,
+            super::access::GrantSource::Invitation,
+            None,
+        )
+        .await?;
     }
     // Only a newly created personal account has an implicit workspace choice.
     // Existing accounts retain the original OAuth tenant selection.
@@ -1131,7 +1183,6 @@ pub async fn start_social(
     start_contact(
         state,
         Some(&address),
-        request.map(|request| request.app_id),
         false,
         StartKind::SelfService {
             request,
@@ -1141,26 +1192,6 @@ pub async fn start_social(
     )
     .await
     .map(|started| started.id)
-}
-
-pub(crate) async fn supports_personal_enrollment<C: ConnectionTrait>(
-    db: &C,
-    app: Option<Uuid>,
-) -> Result<bool, sea_orm::DbErr> {
-    match app {
-        None => Ok(true),
-        Some(app) => Ok(apps::Entity::find_by_id(app)
-            .one(db)
-            .await?
-            .is_some_and(|app| app.tenant_mode != "organization")),
-    }
-}
-
-async fn require_personal_app<C: ConnectionTrait>(db: &C, app: Option<Uuid>) -> Result<(), Error> {
-    if !supports_personal_enrollment(db, app).await? {
-        return Err(Error::Invalid("enrollment_unavailable"));
-    }
-    Ok(())
 }
 
 async fn limit_contact(state: &AppState, address: &str, invitation: bool) -> Result<(), Error> {
@@ -1273,6 +1304,8 @@ pub struct ProgressRow {
     pub id: Uuid,
     pub app_id: Option<Uuid>,
     pub app_name: Option<String>,
+    pub group_invitation: bool,
+    pub group_name: Option<String>,
     pub email: String,
     pub invitation: bool,
     pub status: String,
@@ -1327,15 +1360,16 @@ pub async fn list(
     let phone = owner.and_then(|u| ContactChannel::Phone.verified_value(u));
     let owner_id = owner.map(|u| u.id);
     let filter = "FROM (
-        SELECT e.*, a.name AS app_name,
+        SELECT e.*, a.name AS app_name, g.name AS group_name,
             CASE WHEN e.expires_at<=now() AND e.status IN ('pending_verification','pending_approval','ready')
                  THEN 'expired' ELSE e.status END AS effective_status
         FROM enrollments e LEFT JOIN apps a ON a.id=e.app_id
-    ) e WHERE ($1 OR app_id=$2 OR ($2::uuid IS NULL AND app_id IS NULL))
+        LEFT JOIN access_groups g ON g.id=e.group_id AND $3::uuid IS NULL
+    ) e WHERE ($1 OR (group_id IS NULL AND app_id IS NOT DISTINCT FROM $2::uuid))
       AND ($3::uuid IS NULL OR completed_user_id=$3
-           OR (completed_user_id IS NULL AND (NOT invitation OR app_id IS NULL)
+           OR (completed_user_id IS NULL AND group_id IS NULL AND (NOT invitation OR app_id IS NULL)
                AND (email=$4::citext OR phone=$5::citext)))
-      AND ($6='' OR strpos(lower(COALESCE(email::text,phone::text)),lower($6))>0 OR strpos(lower(COALESCE(app_name,'')),lower($6))>0)";
+      AND ($6='' OR strpos(lower(COALESCE(email::text,phone::text)),lower($6))>0 OR strpos(lower(COALESCE(app_name,group_name,'')),lower($6))>0)";
     let mut values: Vec<sea_orm::Value> = vec![
         (owner.is_some() || query.all_apps.unwrap_or(query.app.is_none())).into(),
         query.app.into(),
@@ -1360,7 +1394,7 @@ pub async fn list(
     let rows = ProgressRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
-            "SELECT id,app_id,app_name,COALESCE(email::text,phone::text,'') AS email,
+            "SELECT id,app_id,app_name,group_id IS NOT NULL AS group_invitation,group_name,COALESCE(email::text,phone::text,'') AS email,
                     invitation,effective_status AS status,
                     CASE WHEN $3::uuid IS NOT NULL AND (domain_exception OR (manual_delivery AND email IS NULL))
                          THEN '' ELSE reason END AS reason,
@@ -1393,7 +1427,7 @@ pub async fn owner_action(
         super::account_security::lock_account_session(&txn, actor, &state.config.sso).await?;
     let row = Enrollment::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT * FROM enrollments WHERE id=$1 AND (NOT invitation OR app_id IS NULL)
+        "SELECT * FROM enrollments WHERE id=$1 AND group_id IS NULL AND (NOT invitation OR app_id IS NULL)
          AND (email=$2::citext OR phone=$3::citext) AND expires_at>now()
          AND status IN ('pending_verification','pending_approval','ready')",
         [

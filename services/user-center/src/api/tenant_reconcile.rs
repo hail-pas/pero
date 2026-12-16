@@ -67,7 +67,7 @@ FROM (
     JOIN tenant_members m ON m.tenant_id=h.tenant_id AND m.user_id=h.user_id
     JOIN tenants t ON t.id=h.tenant_id
     JOIN users u ON u.id=h.user_id
-    JOIN user_app_access a ON a.user_id=h.user_id AND a.app_id=$1
+    JOIN effective_user_app_access a ON a.user_id=h.user_id AND a.app_id=$1
     JOIN apps app ON app.id=$1
     WHERE NOT app.system
 ) membership
@@ -147,7 +147,7 @@ pub async fn memberships(
             // Check both relationships before applying the history page limit.
             format!(
                 "WITH membership_history AS ({MEMBERSHIP_HISTORY} {cursor}
-                 AND (SELECT true FROM tenant_members m JOIN user_app_access a
+                 AND (SELECT true FROM tenant_members m JOIN effective_user_app_access a
                       ON a.user_id=m.user_id AND a.app_id=$1
                       WHERE m.tenant_id=h.tenant_id AND m.user_id=h.user_id)
                  ORDER BY tenant_id,user_id LIMIT 101)

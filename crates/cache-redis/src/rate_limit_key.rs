@@ -55,6 +55,12 @@ cache_key_specs! {
         args: (client_id: &str),
     }
 
+    pub rl_tenant_invitee_search: RlTenantInviteeSearchKey => u64 {
+        pattern: "rl:tenant:invitee:search:{actor}",
+        ttl: 60,
+        args: (actor: &str),
+    }
+
     pub rl_tenant_invite_actor: RlTenantInviteActorKey => u64 {
         pattern: "rl:tenant:invite:actor:{actor}",
         ttl: 3600,

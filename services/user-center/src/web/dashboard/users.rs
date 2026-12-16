@@ -115,7 +115,7 @@ pub async fn create(
         crate::service::enrollment::invite(
             &state,
             &form.email,
-            None,
+            crate::service::enrollment::InvitationTarget::Platform,
             &admin.actor(&state),
             form.domain_exception,
             &form.reason,
@@ -160,6 +160,9 @@ pub async fn detail(
     let access_list = access_rows
         .into_iter()
         .map(|(a, app)| UserAccessRow {
+            access_revision: a.access_revision,
+            direct: a.direct_source.is_some(),
+            until: a.explicit_until,
             app_id: a.app_id,
             app_code: app.code,
             app_name: app.name,
@@ -325,11 +328,23 @@ pub async fn grant_app(
         Err(_) => return json_error("invalid_app_id"),
     };
     let actor = admin.actor(&state);
-    let result = if form.restore {
-        crate::service::access::restore_app(&state.db, &actor, id, app_id).await
-    } else {
-        crate::service::access::grant_app(&state.db, &actor, id, app_id).await
+    let expires_at = match crate::service::access::deadline(&form.expires_at) {
+        Ok(end) => end,
+        Err(e) => return util::management_response(Err(e)),
     };
+    let result = crate::service::access::manage_grant(
+        &state.db,
+        &actor,
+        id,
+        app_id,
+        if form.restore { "restore" } else { "grant" },
+        crate::service::access::Change {
+            expires_at,
+            revision: form.access_revision,
+            ..Default::default()
+        },
+    )
+    .await;
     util::management_response(result)
 }
 
@@ -348,7 +363,18 @@ pub async fn revoke_app(
         Err(_) => return json_error("invalid_app_id"),
     };
     util::management_response(
-        crate::service::access::revoke_app(&state.db, &admin.actor(&state), id, app_id).await,
+        crate::service::access::manage_grant(
+            &state.db,
+            &admin.actor(&state),
+            id,
+            app_id,
+            "revoke",
+            crate::service::access::Change {
+                revision: Some(form.access_revision),
+                ..Default::default()
+            },
+        )
+        .await,
     )
 }
 

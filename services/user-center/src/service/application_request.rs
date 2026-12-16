@@ -7,6 +7,7 @@ use crate::{
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 // Both the portal and authenticated request flow evaluate the effective registration policy.
@@ -62,7 +63,8 @@ pub(super) async fn close_if_managed<C: ConnectionTrait>(
 ) -> Result<(), sea_orm::DbErr> {
     execute(
         db,
-        "UPDATE application_access_requests r SET status = 'closed', updated_at = now()
+        "UPDATE application_access_requests r SET status = 'closed',
+             updated_at = LEAST(statement_timestamp(), COALESCE(r.renewal_base, r.requested_until))
          FROM registration_policies platform
          LEFT JOIN registration_policies p ON p.app_id = $1
          WHERE platform.app_id IS NULL AND r.status = 'pending'
@@ -89,7 +91,7 @@ pub async fn current<C: ConnectionTrait>(
 ) -> Result<Option<RequestStatus>, sea_orm::DbErr> {
     RequestStatus::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT id, status, reason FROM application_access_requests WHERE user_id = $1 AND app_id = $2",
+        "SELECT id, status, reason FROM current_app_requests WHERE user_id = $1 AND app_id = $2",
         [user.into(), app.into()],
     ))
     .one(db)
@@ -98,6 +100,9 @@ pub async fn current<C: ConnectionTrait>(
 
 #[derive(FromQueryResult, serde::Serialize)]
 pub struct ApplicantRequest {
+    pub intent: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub until: Option<OffsetDateTime>,
     pub app_id: Uuid,
     pub app_name: String,
     pub app_code: String,
@@ -117,13 +122,13 @@ pub async fn for_applicant<C: ConnectionTrait>(
         ApplicantRequest::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "SELECT a.id AS app_id, a.name AS app_name, a.code::text AS app_code,
-                r.tenant_id, r.tenant_name, r.status, r.reason, r.updated_at
+                r.tenant_id, r.tenant_name, r.status, r.reason, r.updated_at,r.intent,r.until
          FROM (
              SELECT app_id, NULL::uuid AS tenant_id, NULL::text AS tenant_name,
-                    status, NULLIF(reason, '') AS reason, updated_at
-             FROM application_access_requests WHERE user_id = $1
+                    status, NULLIF(reason, '') AS reason, updated_at,intent, CASE WHEN status='approved' THEN approved_until ELSE requested_until END AS until
+             FROM current_app_requests WHERE user_id = $1
              UNION ALL
-             SELECT r.app_id, t.id, t.name, r.status, NULL, r.updated_at
+             SELECT r.app_id, t.id, t.name, r.status, NULL, r.updated_at,NULL,NULL
              FROM tenant_app_requests r
              JOIN tenants t ON t.id = r.tenant_id AND t.status <> 'deleted'
              JOIN tenant_members m ON m.tenant_id = t.id AND m.user_id = $1 AND m.status = 'active'
@@ -137,8 +142,25 @@ pub async fn for_applicant<C: ConnectionTrait>(
     )
 }
 
-/// A true result means the caller may continue the normal authorization flow.
+#[derive(Default)]
+pub struct RequestTerm<'a> {
+    pub until: Option<OffsetDateTime>,
+    pub renew: bool,
+    pub note: &'a str,
+    pub independent: bool,
+}
+
 pub async fn submit(state: &AppState, session: &SsoSession, app: Uuid) -> Result<bool, Error> {
+    submit_term(state, session, app, RequestTerm::default()).await
+}
+
+/// A true result means the caller may continue the normal authorization flow.
+pub async fn submit_term(
+    state: &AppState,
+    session: &SsoSession,
+    app: Uuid,
+    term: RequestTerm<'_>,
+) -> Result<bool, Error> {
     let txn = state.db.begin().await?;
     // A first grant has no access row to lock. Serialize its creation with other
     // admission writers before taking the account lock.
@@ -147,13 +169,35 @@ pub async fn submit(state: &AppState, session: &SsoSession, app: Uuid) -> Result
     let existing_access = access::lock_user_app_access(&txn, session.user_id, app.id).await?;
     let user =
         super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
-    if let Some(current) = existing_access {
-        if current.status != crate::db::enums::CommonStatus::Active {
-            return Err(Error::Invalid("app_access_disabled"));
+    let current = existing_access.as_ref();
+    if current.is_some_and(access::blocked) {
+        return Err(Error::Invalid("app_access_disabled"));
+    }
+    if term.independent && term.until.is_none() {
+        return Err(Error::Invalid("invalid_expiry"));
+    }
+    let base = if term.renew {
+        let existing = current
+            .filter(|r| access::direct(r))
+            .ok_or(Error::Invalid("invalid_expiry"))?;
+        if !existing
+            .direct_expires_at
+            .zip(term.until)
+            .is_some_and(|(prev, next)| next > prev)
+        {
+            return Err(Error::Invalid("invalid_expiry"));
         }
-        if current.admission_origin == "explicit" {
+        existing.direct_expires_at
+    } else {
+        if current.is_some_and(access::direct)
+            || (!term.independent && current.is_some_and(access::explicit))
+        {
             return Ok(true);
         }
+        None
+    };
+    if term.note.chars().count() > 500 {
+        return Err(Error::Invalid("invalid_request"));
     }
     let policy = policy(&txn, app.id).await?;
     if app.tenant_mode == "organization" || policy.paused || policy.mode == "managed" {
@@ -166,8 +210,8 @@ pub async fn submit(state: &AppState, session: &SsoSession, app: Uuid) -> Result
             session.user_id,
             app.id,
             session.user_id,
-            "app_access_self_service",
-            false,
+            access::GrantSource::SelfService,
+            term.until,
         )
         .await?;
         txn.commit().await?;
@@ -177,21 +221,27 @@ pub async fn submit(state: &AppState, session: &SsoSession, app: Uuid) -> Result
     let inserted = txn
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "INSERT INTO application_access_requests (id, user_id, app_id) VALUES ($1, $2, $3)
+            "INSERT INTO application_access_requests (id,user_id,app_id,intent,requested_until,request_note,renewal_base)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT (user_id, app_id) DO UPDATE SET id = EXCLUDED.id, status = 'pending',
+                 intent=EXCLUDED.intent, requested_until=EXCLUDED.requested_until, approved_until=NULL,
+                 request_note=EXCLUDED.request_note,renewal_base=EXCLUDED.renewal_base,
                  decided_by = NULL, reason = '', created_at = now(), updated_at = now()
-             WHERE CASE application_access_requests.status
-                 WHEN 'pending' THEN false
-                 WHEN 'rejected' THEN application_access_requests.updated_at <= now() - interval '5 minutes'
-                 WHEN 'closed' THEN application_access_requests.updated_at <= now() - interval '10 seconds'
-                 ELSE true
-             END",
-            [id.into(), session.user_id.into(), app.id.into()],
+             WHERE EXISTS (
+                 SELECT 1 FROM current_app_requests prev
+                 WHERE prev.id=application_access_requests.id AND CASE prev.status
+                     WHEN 'approved' THEN true
+                     WHEN 'rejected' THEN prev.updated_at <= statement_timestamp() - interval '5 minutes'
+                     WHEN 'closed' THEN prev.updated_at <= statement_timestamp() - interval '10 seconds'
+                     ELSE false
+                 END
+             )",
+            [id.into(), session.user_id.into(), app.id.into(),(if term.renew {"renew"}else{"join"}).into(),term.until.into(),term.note.trim().into(),base.into()],
         ))
         .await?
         .rows_affected();
     if inserted == 0 {
-        return if current(&txn, session.user_id, app.id)
+        return if self::current(&txn, session.user_id, app.id)
             .await?
             .is_some_and(|r| r.status == "pending")
         {
@@ -227,8 +277,10 @@ pub async fn withdraw(
     let updated = txn
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE application_access_requests SET status='closed', updated_at=now()
-         WHERE id=$1 AND user_id=$2 AND app_id=$3 AND status='pending'",
+            "UPDATE application_access_requests r SET status='closed', updated_at=now()
+             FROM current_app_requests c
+             WHERE r.id=c.id AND r.status='pending' AND c.status='pending'
+               AND c.id=$1 AND c.user_id=$2 AND c.app_id=$3",
             [request.into(), session.user_id.into(), app.into()],
         ))
         .await?;
@@ -248,6 +300,23 @@ pub async fn withdraw(
     Ok(())
 }
 
+/// Read just the due range of the partial index while holding the policy lock.
+pub(crate) async fn close_expired<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
+    let closed = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "UPDATE application_access_requests r SET status='closed', updated_at=due.expires_at
+             FROM (
+                 SELECT id, expires_at FROM current_app_requests
+                 WHERE stored_status='pending' AND requested_until IS NOT NULL
+                   AND expires_at<=statement_timestamp()
+                 ORDER BY expires_at LIMIT 100
+             ) due WHERE r.id=due.id",
+        ))
+        .await?;
+    Ok(closed.rows_affected() == 100)
+}
+
 pub(super) async fn close<C: ConnectionTrait>(
     db: &C,
     user: Option<Uuid>,
@@ -255,7 +324,8 @@ pub(super) async fn close<C: ConnectionTrait>(
 ) -> Result<u64, sea_orm::DbErr> {
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "UPDATE application_access_requests SET status = 'closed', updated_at = now()
+        "UPDATE application_access_requests SET status = 'closed',
+             updated_at = LEAST(statement_timestamp(), COALESCE(renewal_base, requested_until))
          WHERE status = 'pending' AND ($1::uuid IS NULL OR user_id = $1) AND ($2::uuid IS NULL OR app_id = $2)",
         [user.into(), app.into()],
     ))
@@ -265,12 +335,19 @@ pub(super) async fn close<C: ConnectionTrait>(
 
 #[derive(FromQueryResult, serde::Serialize)]
 pub struct PendingRequest {
+    pub intent: String,
+    pub request_note: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub requested_until: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub current_until: Option<OffsetDateTime>,
     pub id: Uuid,
     pub username: String,
 }
 
-// Use the same visibility rule for the approval queue and its counts.
-pub(crate) const PENDING_REQUESTS: &str = "r.status = 'pending' AND r.user_id <> $2
+// Match the partial queue index before checking whether a request has expired.
+pub(crate) const PENDING_REQUESTS: &str =
+    "r.stored_status = 'pending' AND r.status = 'pending' AND r.user_id <> $2
     AND ($1 OR NOT EXISTS (SELECT 1 FROM admin_roles a WHERE a.user_id = r.user_id))";
 
 #[derive(FromQueryResult)]
@@ -292,7 +369,7 @@ pub(crate) async fn pending_apps<C: ConnectionTrait>(
     let rows = PendingApp::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
-            "SELECT r.app_id, a.name, count(*) AS count FROM application_access_requests r
+            "SELECT r.app_id, a.name, count(*) AS count FROM current_app_requests r
              JOIN apps a ON a.id = r.app_id AND NOT a.system
              WHERE {PENDING_REQUESTS} AND ($1 OR r.app_id = ANY($3::uuid[]))
              GROUP BY r.app_id, a.name"
@@ -315,7 +392,9 @@ pub async fn pending<C: ConnectionTrait>(
     let mut rows = PendingRequest::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
-            "SELECT r.id, u.username::text FROM application_access_requests r
+            "SELECT r.id, u.username::text,r.intent,r.request_note,r.requested_until,
+                    r.renewal_base AS current_until
+             FROM current_app_requests r
              JOIN users u ON u.id = r.user_id
              WHERE {PENDING_REQUESTS} AND r.app_id = $3
              ORDER BY r.created_at, r.id LIMIT $4 OFFSET $5"
@@ -341,6 +420,7 @@ pub async fn review(
     app: Uuid,
     request: Uuid,
     approve: bool,
+    until: Option<OffsetDateTime>,
     reason: &str,
 ) -> Result<Uuid, Error> {
     let txn = db.begin().await?;
@@ -353,11 +433,14 @@ pub async fn review(
     )
     .await?;
     let application = access::ordinary_app(&txn, app).await?;
-    let user: Uuid = txn.query_one_raw(Statement::from_sql_and_values(
+    let row = txn.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT user_id FROM application_access_requests WHERE id = $1 AND app_id = $2 AND status = 'pending'",
+        "SELECT user_id,requested_until,renewal_base FROM current_app_requests WHERE id = $1 AND app_id = $2 AND status = 'pending'",
         [request.into(), app.into()],
-    )).await?.ok_or(Error::Invalid("request_not_pending"))?.try_get("", "user_id")?;
+    )).await?.ok_or(Error::Invalid("request_not_pending"))?;
+    let user: Uuid = row.try_get("", "user_id")?;
+    let requested: Option<OffsetDateTime> = row.try_get("", "requested_until")?;
+    let base: Option<OffsetDateTime> = row.try_get("", "renewal_base")?;
     if actor.session.user_id == user {
         return Err(Error::Invalid("cannot_review_own_request"));
     }
@@ -365,53 +448,72 @@ pub async fn review(
         return Err(Error::Invalid("invalid_request"));
     }
     permissions::protect_user(&txn, &permission, user).await?;
-    if approve {
+    let (status, end, reason) = if approve {
         let policy = policy(&txn, app).await?;
         if application.tenant_mode == "organization" || policy.paused || policy.mode == "managed" {
             return Err(Error::Invalid("registration_closed"));
         }
+        let end = until.or(requested);
+        if requested.zip(end).is_some_and(|(limit, e)| e > limit) {
+            return Err(Error::Invalid("invalid_expiry"));
+        }
+        let current = access::lock_user_app_access(&txn, user, app).await?;
+        if let Some(base) = base {
+            if !current
+                .as_ref()
+                .is_some_and(|r| access::direct(r) && r.direct_expires_at == Some(base))
+            {
+                return Err(Error::Invalid("request_not_pending"));
+            }
+            if end.is_none_or(|end| end <= base) {
+                return Err(Error::Invalid("invalid_expiry"));
+            }
+        }
         if !policy.domains.is_empty() {
-            // Match the app/access/user lock order used by token issuance.
-            access::lock_user_app_access(&txn, user, app).await?;
             let applicant = super::password::PasswordIdentityService::lock_user(&txn, user).await?;
             check_email_domain(&policy.domains, &applicant).map_err(Error::Invalid)?;
         }
-        let approved = access::grant_explicit(
+        ("approved", end, "")
+    } else {
+        ("rejected", None, reason.trim())
+    };
+    // Decide against the live request before a new grant replaces the renewal base.
+    let updated = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE application_access_requests r
+             SET status=$2, decided_by=$3, approved_until=$4, reason=$5, updated_at=now()
+             FROM current_app_requests c WHERE r.id=c.id AND c.id=$1 AND c.status='pending'",
+            [
+                request.into(),
+                status.into(),
+                actor.session.user_id.into(),
+                end.into(),
+                reason.into(),
+            ],
+        ))
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Error::Invalid("request_not_pending"));
+    }
+    if approve {
+        access::grant_explicit(
             &txn,
             user,
             app,
             actor.session.user_id,
-            "app_access_approved",
-            false,
+            access::GrantSource::Approval(request),
+            end,
         )
         .await?;
-        if approved != Some(request) {
-            return Err(Error::Invalid("request_not_pending"));
-        }
     } else {
-        let rejected = txn
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "UPDATE application_access_requests SET status = 'rejected', decided_by = $2,
-             reason = $3, updated_at = now() WHERE id = $1 AND status = 'pending'",
-                [
-                    request.into(),
-                    actor.session.user_id.into(),
-                    reason.trim().into(),
-                ],
-            ))
-            .await?
-            .rows_affected();
-        if rejected == 0 {
-            return Err(Error::Invalid("request_not_pending"));
-        }
         access::audit(
             &txn,
             actor.session.user_id,
             user,
             app,
             "app_access_rejected",
-            serde_json::json!({"request_id": request, "reason": reason.trim()}),
+            serde_json::json!({"request_id": request, "reason": reason}),
         )
         .await?;
     }

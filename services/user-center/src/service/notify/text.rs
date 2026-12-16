@@ -83,6 +83,10 @@ pub(super) fn render(message: &Payload) -> (String, String) {
         "mfa_recovery" => language.select("Two-factor authentication recovery", "双重验证恢复通知"),
         "identity_linked" => language.select("A sign-in method was linked", "已绑定新的登录方式"),
         "identity_unlinked" => language.select("A sign-in method was unlinked", "已解绑登录方式"),
+        "app_access_expiring" => language.select(
+            "Your application access expires within 24 hours",
+            "应用访问资格将在 24 小时内到期",
+        ),
         "sessions_revoked" => language.select("Sign-in sessions were revoked", "登录会话已撤销"),
         "new_login" => language.select("New sign-in to your account", "你的账户有新的登录"),
         _ => language.select("Account notification", "账户通知"),
@@ -102,7 +106,12 @@ pub(super) fn render(message: &Payload) -> (String, String) {
         body.push('\n');
         body.push_str(&message.link);
     }
-    let guidance = if message.kind == "tenant_invitation" {
+    let guidance = if message.kind == "app_access_expiring" {
+        language.select(
+            "Open My applications to review access and renewal options.",
+            "请前往我的应用查看到期范围和续期方式。",
+        )
+    } else if message.kind == "tenant_invitation" {
         language.select(
             "Ignore this invitation if you weren't expecting it.",
             "如未预期收到邀请，请忽略此通知。",

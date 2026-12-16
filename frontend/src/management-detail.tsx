@@ -13,7 +13,7 @@ import { Link as RouterLink } from "react-router-dom";
 import { date, lower, errorText } from "./api";
 import { DataList, ListIdentity } from "./components/data-list";
 import type { ViewEnvelope, DetailView, ViewDataMap } from "./contracts";
-import { clientFields, keyFields } from "./forms";
+import { accessDeadline, clientFields, keyFields } from "./forms";
 import { AccountInvitationButton } from "./enrollment";
 import { labelValue, t, useLocale } from "./i18n";
 import { appRequestsLink } from "./pending-approvals";
@@ -95,19 +95,24 @@ export function ManagementDetail({
           ["Client ID", data.provider.client_id],
         ];
   const editAction = isApp
-    ? allowed("apps.manage")
+    ? !system && allowed("apps.manage")
     : isUser
       ? allowed("users.update") || allowed("users.contact.update")
       : superAdmin && !system;
-  const disabledApps = new Set(
+  const activeApps = new Map(
+    isUser ? data.all_apps?.map(([id, , , system]) => [id, system]) : [],
+  );
+  const unavailable = new Set(
     isUser
       ? data.access_list
-          ?.filter((access) => lower(access.status) === "disabled")
+          ?.filter(
+            (access) => access.direct || lower(access.status) === "disabled",
+          )
           .map((access) => access.app_id)
       : [],
   );
   const grantableApps = isUser
-    ? (data.all_apps ?? []).filter(([id]) => !disabledApps.has(id))
+    ? (data.all_apps ?? []).filter(([id]) => !unavailable.has(id))
     : [];
   return (
     <>
@@ -164,7 +169,7 @@ export function ManagementDetail({
           {isApp && data.invitation_domains && (
             <AccountInvitationButton
               editor={editor}
-              app={data.app.id}
+              app={data.app}
               domains={data.invitation_domains}
             />
           )}
@@ -174,7 +179,7 @@ export function ManagementDetail({
               [
                 "/dashboard/registration?app=" + row.id,
                 t("注册策略与邀请"),
-                superAdmin,
+                superAdmin && enabled,
               ],
               [
                 pending ? appRequestsLink(row.id) : `${base}/members`,
@@ -362,6 +367,12 @@ export function ManagementDetail({
                         `${name} (${code})`,
                       ]),
                     },
+                    {
+                      ...accessDeadline,
+                      clearOnChange: ["app_id"],
+                      visibleWhen: ({ app_id }) =>
+                        activeApps.get(String(app_id)) === false,
+                    },
                   ])
                 }
               >
@@ -387,7 +398,12 @@ export function ManagementDetail({
                 },
                 {
                   label: t("状态"),
-                  render: (access) => <Status value={access.status} />,
+                  render: (access) => (
+                    <>
+                      <Status value={access.status} />{" "}
+                      {access.until && date(access.until)}
+                    </>
+                  ),
                 },
               ]}
               actions={(access) =>
@@ -395,13 +411,21 @@ export function ManagementDetail({
                   <Button
                     size="small"
                     disabled={
+                      !activeApps.has(access.app_id) ||
                       !can(data.layout, "apps.members.manage", access.app_id)
                     }
                     onClick={() =>
-                      ask("恢复访问", `${base}/grant-app`, {
-                        app_id: access.app_id,
-                        restore: true,
-                      })
+                      ask(
+                        "恢复访问",
+                        `${base}/grant-app`,
+                        {
+                          app_id: access.app_id,
+                          access_revision: access.access_revision,
+                          restore: true,
+                        },
+                        () =>
+                          `${access.app_name} · ${t("恢复并授予永久直接资格。")}`,
+                      )
                     }
                   >
                     {t("恢复访问")}
@@ -418,7 +442,10 @@ export function ManagementDetail({
                       ask(
                         "撤销应用权限",
                         `${base}/revoke-app`,
-                        { app_id: access.app_id },
+                        {
+                          app_id: access.app_id,
+                          access_revision: access.access_revision,
+                        },
                         "撤销后，该用户与此应用相关的授权及令牌将失效。",
                       )
                     }
@@ -861,8 +888,7 @@ function ClientActions({
               clientFields
                 .filter(
                   (field) =>
-                    field.name !== "identifier" &&
-                    field.name !== "secret",
+                    field.name !== "identifier" && field.name !== "secret",
                 )
                 .map((field) =>
                   client.account_sync_enabled &&

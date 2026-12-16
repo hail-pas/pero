@@ -7,7 +7,7 @@ SELECT id, code_hash, authorization_request_id, user_id, app_id, client_id, sess
 SELECT id, client_id, app_id, redirect_uri, scopes, client_state, nonce, code_challenge, prompt, max_age, login_hint, authorized_user_id, created_at, expires_at, completed_at, diagnostic_session_id FROM authorization_requests LIMIT 0;
 SELECT id, session_id, client_id, user_id, endpoint, created_at, expires_at, next_attempt_at, attempts, lease_id, leased_until, delivered_at, expired_at, last_error FROM backchannel_logout_deliveries LIMIT 0;
 SELECT id, user_id, change_type, new_value, status, verification_code_hash, nonce, requested_at, expires_at, verified_at, cancelled_at, created_at, updated_at FROM contact_change_requests LIMIT 0;
-SELECT id, app_id, client_id, auth_request_id, email, phone, invitation, invited_by, manual_delivery, domain_exception, reason, token_hash, status, verified_at, approved_by, approved_at, provider_id, subject, completed_user_id, tenant_id, created_at, expires_at, last_sent_at FROM enrollments LIMIT 0;
+SELECT id, app_id, group_id, client_id, auth_request_id, email, phone, invitation, invited_by, manual_delivery, domain_exception, reason, token_hash, status, verified_at, approved_by, approved_at, provider_id, subject, completed_user_id, tenant_id, created_at, expires_at, last_sent_at FROM enrollments LIMIT 0;
 SELECT id, user_id, provider_id, kind, subject, password_hash, password_algorithm, password_updated_at, profile, last_login_at, created_at, updated_at, unbound_at FROM identities LIMIT 0;
 SELECT activate_at, last_issued_until, id, provider_id, kid, use, algorithm, public_key_pem, private_key_pem_enc, certificate_pem, active, not_before, expires_at, revoked_at, created_at, updated_at FROM identity_provider_keys LIMIT 0;
 SELECT id, code, name, kind, issuer, authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, end_session_endpoint, client_id, client_secret_enc, scopes, settings, enabled, created_at, updated_at FROM identity_providers LIMIT 0;
@@ -32,6 +32,7 @@ DECLARE object_name text;
 BEGIN
     -- Never satisfy application-table checks via a fallback schema on search_path.
     FOREACH object_name IN ARRAY ARRAY[
+        'access_groups', 'access_group_members', 'access_group_apps',
         'admin_app_permissions', 'admin_permissions', 'admin_roles', 'application_access_requests',
         'account_sync_deliveries', 'apps', 'audit_events', 'authorization_codes', 'authorization_requests',
         'backchannel_logout_deliveries', 'contact_change_requests', 'enrollments', 'identities',
@@ -47,6 +48,7 @@ BEGIN
         END IF;
     END LOOP;
     FOREACH object_name IN ARRAY ARRAY[
+        'ix_access_due', 'ix_access_request_expiry', 'ix_access_group_members_user', 'ix_access_group_apps_app',
         'ux_users_email_alive', 'ux_users_phone_alive', 'ux_users_username_alive',
         'ux_sso_sessions_token_hash', 'ux_identity_provider_keys_active_signing', 'ux_identity_providers_local',
         'ux_refresh_tokens_token_hash', 'ux_app_sessions_active', 'ux_client_sessions_active', 'ux_contact_change_nonce',
@@ -56,24 +58,25 @@ BEGIN
     ] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
                        WHERE c.relnamespace=current_schema()::regnamespace AND c.relname=object_name
-                       AND i.indisvalid AND i.indisunique) THEN
+                       AND i.indisvalid AND (i.indisunique OR object_name LIKE 'ix_access_%')) THEN
             RAISE EXCEPTION 'Missing/invalid security index: %', object_name;
         END IF;
     END LOOP;
     FOREACH object_name IN ARRAY ARRAY['assisted_recovery_pair','ck_previous_client_secret','ck_account_sync_confidential',
                                       'ck_tenant_owner_shape', 'tenants_max_members_check', 'apps_organization_access_check',
-                                      'ck_app_admission_origin', 'apps_max_sessions_check', 'ck_enrollment_contact',
-                                      'ck_registration_policies_emergency_stop', 'ck_application_access_request_decision',
+                                      'ck_app_access_scope','ck_direct_access_dates','ck_app_admission_origin', 'apps_max_sessions_check', 'ck_enrollment_contact',
+                                      'ck_enrollment_group', 'ck_registration_policies_emergency_stop', 'ck_application_access_request_decision',
+                                      'ck_application_access_request_term',
                                       'ck_notification_outbox_owner', 'account_sync_deliveries_kind_check'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace=current_schema()::regnamespace
                        AND conname=object_name AND convalidated) THEN
             RAISE EXCEPTION 'Missing security constraint: %', object_name;
         END IF;
     END LOOP;
-    FOREACH object_name IN ARRAY ARRAY['session_backchannel_logout','session_delete_backchannel_logout','app_backchannel_logout',
+    FOREACH object_name IN ARRAY ARRAY['session_backchannel_logout','session_delete_backchannel_logout','app_backchannel_logout','access_reminder_changed','access_renewal_changed',
                                       'client_backchannel_logout','client_session_backchannel_logout','app_session_revocation',
                                       'tenant_session_revocation','tenant_member_session_revocation','notification_outbox_deleted',
-                                      'tenant_invitation_notification_cancelled',
+                                      'tenant_invitation_notification_cancelled','user_access_notifications_changed',
                                       'user_account_sync','membership_account_sync','client_account_sync','app_account_sync',
                                       'tg_pero_personal_tenant','tenant_membership_sync','tenant_status_sync','tenant_member_count_sync',
                                       'aa_tenant_app_history_access','aa_tenant_app_history_member',
@@ -95,9 +98,13 @@ END $$;
 
 SELECT id,kind,name,slug,owner_user_id,status,platform_suspended,auth_version,created_at,updated_at,max_members FROM tenants LIMIT 0;
 SELECT tenant_id,user_id,role,status,auth_version,joined_at,updated_at FROM tenant_members LIMIT 0;
-SELECT id,tenant_id,client_id,email,role,token_hash,status,invited_by,expires_at,accepted_at,accepted_user_id,created_at,notification_id FROM tenant_invitations LIMIT 0;
+SELECT id,tenant_id,client_id,invitee_id,role,token_hash,status,invited_by,expires_at,accepted_at,created_at,notification_id FROM tenant_invitations LIMIT 0;
 SELECT tenant_mode,organization_access,organization_auto_access FROM apps LIMIT 0;
-SELECT admission_origin FROM user_app_access LIMIT 0;
+SELECT admission_origin,explicit_until,direct_source,direct_granted_at,direct_expires_at,organization_activated,organization_eligible,access_revision FROM effective_user_app_access LIMIT 0;
+SELECT group_id,deadline FROM access_group_sources LIMIT 0;
+SELECT id,stored_status,status,expires_at FROM current_app_requests LIMIT 0;
+SELECT intent,requested_until,approved_until,request_note,renewal_base FROM application_access_requests LIMIT 0;
+SELECT pero_reconcile_access(user_id,app_id),pero_access_summary(v,false),reminder_id FROM effective_user_app_access v LIMIT 0;
 SELECT id, user_id, app_id, status, decided_by, reason, created_at, updated_at FROM application_access_requests LIMIT 0;
 SELECT tenant_id,app_id FROM tenant_app_grants LIMIT 0;
 SELECT tenant_id FROM authorization_requests LIMIT 0;

@@ -107,7 +107,7 @@ pub(super) fn account_return_to(method: &Method, uri: &Uri, headers: &HeaderMap)
     // A mutation cannot be resumed through a GET after login or MFA.
     let path = uri.path();
     let fallback = reauth_return_to(path).unwrap_or_else(|| {
-        if path.starts_with("/account/enrollments/") {
+        if path.starts_with("/account/enrollments/") || path.starts_with("/account/invitations/") {
             "/account/requests"
         } else {
             path.match_indices('/')

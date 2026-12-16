@@ -34,7 +34,7 @@ pub struct Change {
 #[derive(Deserialize)]
 pub struct Invite {
     csrf_token: String,
-    email: String,
+    user_id: Uuid,
     role: String,
 }
 #[derive(Deserialize)]
@@ -184,6 +184,46 @@ pub async fn leave(
         Err(error) => util::management_response(Err(error)),
     }
 }
+pub async fn accept(
+    State(s): State<AppState>,
+    jar: CookieJar,
+    a: AccountContext,
+    Path(id): Path<Uuid>,
+    Form(f): Form<OnlyCsrf>,
+) -> Response {
+    if let Some(error) = checked(&jar, &f.csrf_token, &s) {
+        return error;
+    }
+    match svc::accept_invitation(&s, id, &a.session).await {
+        Err(crate::service::ManagementError::Invalid("reauth_required")) => {
+            super::mfa::redirect_to("/account/reauth", "/account/requests").into_response()
+        }
+        result => util::management_response(result.map(|_| ())),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct InviteeSearch {
+    csrf_token: String,
+    q: String,
+}
+
+pub async fn search_invitees(
+    State(s): State<AppState>,
+    jar: CookieJar,
+    a: AccountContext,
+    Path(id): Path<Uuid>,
+    Form(f): Form<InviteeSearch>,
+) -> Response {
+    if let Some(e) = checked(&jar, &f.csrf_token, &s) {
+        return e;
+    }
+    match svc::search_invitees(&s, a.user.id, id, &f.q).await {
+        Ok(users) => pero_api_axum::json_ok_with_data(serde_json::json!({"users": users})),
+        Err(e) => util::management_response(Err(e)),
+    }
+}
+
 pub async fn invite(
     State(s): State<AppState>,
     jar: CookieJar,
@@ -194,7 +234,7 @@ pub async fn invite(
     if let Some(e) = checked(&jar, &f.csrf_token, &s) {
         return e;
     }
-    util::management_response(svc::invite(&s, actor(&s, &a), id, &f.email, &f.role).await)
+    util::management_response(svc::invite(&s, actor(&s, &a), id, f.user_id, &f.role).await)
 }
 pub async fn revoke_invite(
     State(s): State<AppState>,

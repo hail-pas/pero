@@ -91,9 +91,12 @@ pub fn management_response(result: Result<(), crate::service::ManagementError>) 
                 | "forbidden" => axum::http::StatusCode::FORBIDDEN,
                 "rate_limited" => axum::http::StatusCode::TOO_MANY_REQUESTS,
                 "not_found" => axum::http::StatusCode::NOT_FOUND,
-                "permission_revision_conflict" | "policy_conflict" | "enrollment_flow_changed" => {
-                    axum::http::StatusCode::CONFLICT
-                }
+                "access_revision_conflict"
+                | "group_revision_conflict"
+                | "access_preview_changed"
+                | "permission_revision_conflict"
+                | "policy_conflict"
+                | "enrollment_flow_changed" => axum::http::StatusCode::CONFLICT,
                 "notification_disabled" => {
                     tracing::error!("Notification delivery is disabled");
                     axum::http::StatusCode::SERVICE_UNAVAILABLE

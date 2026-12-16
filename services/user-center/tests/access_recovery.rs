@@ -1067,6 +1067,15 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     )
     .await
     .unwrap();
+    // A former organization activation without a live source must not block the MFA-backed grant.
+    execute(
+        &db,
+        "INSERT INTO user_app_access(user_id,app_id,admission_origin,organization_activated,direct_source,direct_granted_at)
+         VALUES($1,$2,'organization',true,NULL,NULL)",
+        vec![user.into(), application.into()],
+    )
+    .await
+    .unwrap();
     // Pause approval after it writes the access row, then reactivate another eligible workspace.
     let blocker = db.begin().await.unwrap();
     let blocker_pid: i32 = blocker
@@ -1120,13 +1129,14 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .unwrap();
     assert_eq!(access.status, CommonStatus::Active);
     assert_eq!(access.admission_origin, "explicit");
+    assert_eq!(access.direct_source.as_deref(), Some("super_admin"));
     assert_eq!(
         user_center::service::application_request::current(&db, user, application)
             .await
             .unwrap()
             .unwrap()
             .status,
-        "approved"
+        "closed"
     );
     execute(
         &db,
@@ -1142,10 +1152,37 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .contains("code=")
     );
 
+    // Reopening after expiry requires the same MFA challenge as the initial grant.
+    execute(
+        &db,
+        "UPDATE user_app_access SET direct_granted_at=now()-interval '1 day',
+             direct_expires_at=now(),explicit_until=now() WHERE user_id=$1 AND app_id=$2",
+        vec![user.into(), application.into()],
+    )
+    .await
+    .unwrap();
+    let expired = request(&app, &cookie, &in_workspace, None).await;
+    assert!(
+        expired["redirect"]
+            .as_str()
+            .is_some_and(|path| path.starts_with("/sso/mfa?")),
+        "{expired}"
+    );
+
     let administrator = database::management_actor(&db).await;
-    user_center::service::access::revoke_app(&db, &administrator, user, application)
-        .await
-        .unwrap();
+    user_center::service::access::manage_grant(
+        &db,
+        &administrator,
+        user,
+        application,
+        "revoke",
+        user_center::service::access::Change {
+            revision: Some(access.access_revision),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let denied = request(&app, &cookie, start, None).await;
     assert!(
         denied["redirect"]

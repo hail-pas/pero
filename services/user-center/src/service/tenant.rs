@@ -1,8 +1,11 @@
 //! Basic organization governance. Business roles and data remain application-owned.
 use super::{ManagementError as Error, contact::ContactChannel};
+use crate::db::entity::{oauth_clients, users};
 use pero_cache_redis::{
     rate_limit::{RateLimitError, enforce_rate_limit},
-    rate_limit_key::{rl_tenant_invite_actor, rl_tenant_invite_recipient},
+    rate_limit_key::{
+        rl_tenant_invite_actor, rl_tenant_invite_recipient, rl_tenant_invitee_search,
+    },
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
@@ -36,12 +39,14 @@ impl Actor<'_> {
         self,
         txn: &DatabaseTransaction,
         organization: Option<Uuid>,
-    ) -> Result<crate::db::entity::users::Model> {
-        use crate::db::{entity::users, enums::UserStatus, helper::session::lock_active};
+    ) -> Result<users::Model> {
+        use crate::db::{enums::UserStatus, helper::session::lock_active};
         let (session, config) = match self {
             Self::Account(session, config) => (session, config),
             Self::Delegated(access, config) => {
-                return authorize_delegation(txn, access, config, organization, false).await;
+                return authorize_delegation(txn, access, config, organization, false)
+                    .await
+                    .map(|(user, _)| user);
             }
         };
         // Match token issuance: shared user and session locks before the organization lock.
@@ -70,12 +75,8 @@ async fn authorize_delegation(
     config: &crate::config::SsoConfig,
     organization: Option<Uuid>,
     allow_personal_recovery: bool,
-) -> Result<crate::db::entity::users::Model> {
-    use crate::db::{
-        entity::{oauth_clients, sso_sessions},
-        enums::CommonStatus,
-        helper::session::app_query,
-    };
+) -> Result<(users::Model, oauth_clients::Model)> {
+    use crate::db::{entity::sso_sessions, enums::CommonStatus, helper::session::app_query};
     let context = access.tenant.as_ref();
     let tenant = context.map(|tenant| tenant.tenant_id);
     if !access
@@ -144,7 +145,7 @@ async fn authorize_delegation(
     {
         return Err(Error::Invalid("unauthorized"));
     }
-    Ok(grant.user)
+    Ok((grant.user, client))
 }
 
 #[derive(FromQueryResult, Serialize)]
@@ -169,7 +170,7 @@ pub struct Member {
 #[derive(FromQueryResult, Serialize)]
 pub struct Invitation {
     pub id: Uuid,
-    pub email: String,
+    pub username: Option<String>,
     pub role: String,
     pub status: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -310,14 +311,27 @@ pub async fn invitations<C: ConnectionTrait>(
     id: Uuid,
 ) -> Result<Vec<Invitation>> {
     governance(db, user, id).await?;
-    Ok(Invitation::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        format!("SELECT i.id,i.email::text,i.role,{INVITATION_STATUS} AS status,i.expires_at FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id WHERE i.tenant_id=$1 ORDER BY i.created_at DESC LIMIT 100"),[id.into()])).all(db).await?)
+    Ok(
+        Invitation::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!(
+                "SELECT i.id,u.username::text,i.role,{INVITATION_STATUS} AS status,i.expires_at
+                FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id
+                LEFT JOIN users u ON u.id=i.invitee_id AND u.deleted_at IS NULL
+                WHERE i.tenant_id=$1 ORDER BY i.created_at DESC LIMIT 100"
+            ),
+            [id.into()],
+        ))
+        .all(db)
+        .await?,
+    )
 }
 
 #[derive(FromQueryResult, Serialize)]
 pub struct ReceivedInvitation {
     pub id: Uuid,
     pub tenant_name: String,
+    pub role: String,
     pub status: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: time::OffsetDateTime,
@@ -327,18 +341,16 @@ pub async fn received_invitations<C: ConnectionTrait>(
     db: &C,
     user: &crate::db::entity::users::Model,
 ) -> Result<Vec<ReceivedInvitation>> {
-    let email = ContactChannel::Email.verified_value(user);
     Ok(
         ReceivedInvitation::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
-                "SELECT i.id, t.name AS tenant_name, {INVITATION_STATUS} AS status, i.expires_at
+                "SELECT i.id, t.name AS tenant_name, i.role, {INVITATION_STATUS} AS status, i.expires_at
                 FROM tenant_invitations i JOIN tenants t ON t.id = i.tenant_id
-                WHERE i.accepted_user_id = $1
-                   OR (i.status <> 'accepted' AND i.email = $2::citext)
+                WHERE i.invitee_id = $1
                 ORDER BY i.created_at DESC, i.id DESC"
             ),
-            [user.id.into(), email.into()],
+            [user.id.into()],
         ))
         .all(db)
         .await?,
@@ -535,9 +547,8 @@ pub async fn update_member(
         // access immediately after removal. The tenant lock also serializes acceptance.
         exec(
             &txn,
-            "UPDATE tenant_invitations i SET status='revoked' FROM users u
-             WHERE i.tenant_id=$1 AND u.id=$2 AND u.email_verified_at IS NOT NULL
-               AND i.email=u.email AND i.status='pending'",
+            "UPDATE tenant_invitations SET status='revoked'
+             WHERE tenant_id=$1 AND invitee_id=$2 AND status='pending'",
             vec![tenant.into(), target.into()],
         )
         .await?;
@@ -574,49 +585,81 @@ pub async fn update_member(
 pub async fn leave(db: &DatabaseConnection, actor: Actor<'_>, tenant: Uuid) -> Result<()> {
     update_member(db, actor, tenant, actor.user_id(), "remove").await
 }
+
+async fn limit_invitation(
+    state: &crate::state::app::AppState,
+    key: pero_cache_redis::CacheKey<u64>,
+    limit: u64,
+) -> Result<()> {
+    match enforce_rate_limit(&state.cache, &key, limit).await {
+        Ok(()) => Ok(()),
+        Err(RateLimitError::Denied { .. }) => Err(Error::Invalid("rate_limited")),
+        Err(RateLimitError::Redis(error)) => Err(Error::Credential(error)),
+    }
+}
+
+#[derive(FromQueryResult, Serialize)]
+pub struct Invitee {
+    pub id: Uuid,
+    pub username: String,
+}
+
+pub async fn search_invitees(
+    state: &crate::state::app::AppState,
+    actor: Uuid,
+    tenant: Uuid,
+    query: &str,
+) -> Result<Vec<Invitee>> {
+    if governance(&state.db, actor, tenant).await?.status != "active" {
+        return Err(Error::Invalid("tenant_disabled"));
+    }
+    let prefix = query.trim();
+    if crate::db::helper::user::validate_username(prefix).is_err() {
+        return Ok(Vec::new());
+    }
+    limit_invitation(state, rl_tenant_invitee_search.key(&actor.to_string())?, 30).await?;
+    Ok(Invitee::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"SELECT u.id, u.username::text FROM users u
+           WHERE u.deleted_at IS NULL AND u.status='active'
+             AND starts_with(lower(u.username::text) COLLATE "C", lower($2))
+             AND NOT EXISTS (SELECT 1 FROM tenant_members m
+                             WHERE m.tenant_id=$1 AND m.user_id=u.id AND m.status='active')
+           ORDER BY lower(u.username::text) COLLATE "C" LIMIT 20"#,
+        [tenant.into(), prefix.into()],
+    ))
+    .all(&state.db)
+    .await?)
+}
+
 pub async fn invite(
     state: &crate::state::app::AppState,
     actor: Actor<'_>,
     id: Uuid,
-    email: &str,
+    invitee_id: Uuid,
     role: &str,
 ) -> Result<()> {
-    invite_from_client(state, actor, id, email, role, None).await
-}
-
-pub async fn invite_from_client(
-    state: &crate::state::app::AppState,
-    actor: Actor<'_>,
-    id: Uuid,
-    email: &str,
-    role: &str,
-    client_id: Option<Uuid>,
-) -> Result<()> {
-    let email = super::enrollment::email(email)?;
+    use crate::db::enums::UserStatus;
     if !matches!(role, "admin" | "member") {
         return Err(Error::Invalid("invalid_request"));
     }
-    if !state.config.notification.available("email") {
-        return Err(Error::Invalid("notification_disabled"));
-    }
     let txn = state.db.begin().await?;
-    if let Some(client_id) = client_id {
-        use crate::db::{entity::oauth_clients, enums::CommonStatus};
-        use sea_orm::EntityTrait;
-        oauth_clients::Entity::find_by_id(client_id)
-            .lock_shared()
-            .one(&txn)
-            .await?
-            .filter(|client| {
-                client.status == CommonStatus::Active
-                    && client
-                        .login_uri
-                        .as_deref()
-                        .is_some_and(super::client::valid_login_uri)
-            })
-            .ok_or(Error::Invalid("enrollment_unavailable"))?;
-    }
-    let user = actor.authorize(&txn, Some(id)).await?.id;
+    super::admin::read_lock_policy(&txn).await?;
+    let (user, client_id) = match actor {
+        Actor::Account(..) => (actor.authorize(&txn, Some(id)).await?.id, None),
+        Actor::Delegated(access, config) => {
+            let (user, client) =
+                authorize_delegation(&txn, access, config, Some(id), false).await?;
+            if !client
+                .login_uri
+                .as_deref()
+                .is_some_and(super::client::valid_login_uri)
+            {
+                return Err(Error::Invalid("enrollment_unavailable"));
+            }
+            (user.id, Some(client.id))
+        }
+    };
     let space = governance(&txn, user, id).await?;
     if space.status != "active" {
         return Err(Error::Invalid("tenant_disabled"));
@@ -624,57 +667,83 @@ pub async fn invite_from_client(
     if !can_invite(&txn, id).await? {
         return Err(Error::Invalid("tenant_member_limit"));
     }
+    if role == "admin" && space.role != "owner" {
+        return Err(Error::Invalid("forbidden"));
+    }
+    // Count attempts to invite unavailable accounts against the sender's quota too.
+    limit_invitation(state, rl_tenant_invite_actor.key(&user.to_string())?, 10).await?;
+    // Keep the verified destination stable until the notification is queued.
+    let invitee = users::Entity::find_by_id(invitee_id)
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .filter(users::Column::DeletedAt.is_null())
+        .lock_shared()
+        .one(&txn)
+        .await?
+        .ok_or(Error::Invalid("tenant_invitee_unavailable"))?;
+    if crate::db::entity::tenant_members::Entity::find_by_id((id, invitee_id))
+        .one(&txn)
+        .await?
+        .is_some_and(|m| m.status == "active")
+    {
+        return Err(Error::Invalid("tenant_already_member"));
+    }
     if space.role != "owner" {
-        if role == "admin" {
-            return Err(Error::Invalid("forbidden"));
-        }
         // Reissuing a member invitation must not replace an active Owner-issued admin invitation.
         let protected = txn
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "SELECT id FROM tenant_invitations WHERE tenant_id=$1 AND email=$2::citext AND status='pending' AND role='admin' AND expires_at>now()",
-                [id.into(), email.clone().into()],
+                "SELECT id FROM tenant_invitations WHERE tenant_id=$1 AND invitee_id=$2 AND status='pending' AND role='admin' AND expires_at>now()",
+                [id.into(), invitee_id.into()],
             ))
             .await?;
         if protected.is_some() {
             return Err(Error::Invalid("forbidden"));
         }
     }
-    // Bound notification abuse both per sender and recipient. Hash the email in cache keys.
-    let actor_key = rl_tenant_invite_actor
-        .key(&user.to_string())
-        .map_err(Error::Credential)?;
-    let recipient_key = rl_tenant_invite_recipient
-        .key(&pero_utils::crypto::sha256_hex(&email))
-        .map_err(Error::Credential)?;
-    for (key, limit) in [(&actor_key, 10), (&recipient_key, 3)] {
-        match enforce_rate_limit(&state.cache, key, limit).await {
-            Ok(()) => {}
-            Err(RateLimitError::Denied { .. }) => return Err(Error::Invalid("rate_limited")),
-            Err(RateLimitError::Redis(error)) => return Err(Error::Credential(error)),
-        }
-    }
-    let token = pero_utils::crypto::generate_token();
-    let hash = pero_utils::crypto::sha256_hex(&token);
-    let expiry = time::OffsetDateTime::now_utc() + time::Duration::days(7);
-    exec(&txn,"UPDATE tenant_invitations SET status='revoked' WHERE tenant_id=$1 AND email=$2::citext AND status='pending'",vec![id.into(),email.clone().into()]).await?;
-    let mut link =
-        pero_utils::oauth::url::issuer_endpoint(&state.config.sso.base_url, "sso/register");
-    pero_utils::encode::append_query_param(&mut link, "invitation", &token);
-    let notification = super::notify::enqueue(
-        &txn,
-        user,
-        &super::notify::Notification {
-            channel: "email",
-            kind: "tenant_invitation",
-            to: &email,
-            code: None,
-            link: &link,
-        },
-        expiry,
+    limit_invitation(
+        state,
+        rl_tenant_invite_recipient.key(&invitee_id.to_string())?,
+        3,
     )
     .await?;
-    exec(&txn,"INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,invited_by,expires_at,client_id,notification_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",vec![id.into(),email.clone().into(),role.into(),hash.into(),user.into(),expiry.into(),client_id.into(),notification.into()]).await?;
+    let expiry = time::OffsetDateTime::now_utc() + time::Duration::days(7);
+    exec(&txn,"UPDATE tenant_invitations SET status='revoked' WHERE tenant_id=$1 AND invitee_id=$2 AND status='pending'",vec![id.into(),invitee_id.into()]).await?;
+    let destination = [ContactChannel::Email, ContactChannel::Phone]
+        .into_iter()
+        .filter(|channel| state.config.notification.available(channel.key()))
+        .find_map(|channel| {
+            channel
+                .verified_value(&invitee)
+                .map(|to| (channel.key(), to))
+        });
+    let (notification, hash) = if let Some((channel, to)) = destination {
+        let token = pero_utils::crypto::generate_token();
+        let mut link =
+            pero_utils::oauth::url::issuer_endpoint(&state.config.sso.base_url, "sso/register");
+        pero_utils::encode::append_query_param(&mut link, "invitation", &token);
+        let notification = super::notify::enqueue(
+            &txn,
+            super::notify::Owner::User(invitee_id),
+            &super::notify::Notification {
+                channel,
+                kind: "tenant_invitation",
+                to,
+                code: None,
+                link: &link,
+            },
+            expiry,
+        )
+        .await?;
+        (
+            Some(notification),
+            Some(pero_utils::crypto::sha256_hex(&token)),
+        )
+    } else {
+        (None, None)
+    };
+    exec(&txn,"INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,invited_by,expires_at,client_id,notification_id)
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        vec![id.into(),invitee_id.into(),role.into(),hash.into(),user.into(),expiry.into(),client_id.into(),notification.into()]).await?;
     audit(&txn, user, "tenant.invitation.created", &id.to_string()).await?;
     txn.commit().await?;
     Ok(())
@@ -707,186 +776,123 @@ pub async fn revoke_invite(
     txn.commit().await?;
     Ok(())
 }
-#[derive(FromQueryResult, Serialize)]
+#[derive(FromQueryResult)]
 pub struct InviteDetail {
+    pub id: Uuid,
     pub tenant_id: Uuid,
     pub tenant_name: String,
-    pub email: String,
+    pub invitee_id: Uuid,
     pub role: String,
+    pub expires_at: time::OffsetDateTime,
     pub client_id: Option<Uuid>,
     pub app_id: Option<Uuid>,
     pub status: String,
-    #[serde(skip)]
-    pub(crate) accepted_user_id: Option<Uuid>,
-}
-pub async fn invitation<C: ConnectionTrait>(db: &C, token: &str) -> Result<InviteDetail> {
-    let invite = invitation_progress(db, token).await?;
-    if invite.status != "pending" {
-        return Err(Error::Invalid("invalid_invitation"));
-    }
-    Ok(invite)
 }
 
 pub async fn invitation_progress<C: ConnectionTrait>(db: &C, token: &str) -> Result<InviteDetail> {
     let hash = pero_utils::crypto::sha256_hex(token);
-    InviteDetail::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        format!("SELECT i.tenant_id,t.name AS tenant_name,i.email::text,i.role,i.client_id,c.app_id,i.accepted_user_id,{INVITATION_STATUS} AS status FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id LEFT JOIN oauth_clients c ON c.id=i.client_id WHERE i.token_hash=$1"),
-        [hash.into()])).one(db).await?.ok_or(Error::Invalid("not_found"))
+    InviteDetail::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "SELECT i.id,i.tenant_id,t.name AS tenant_name,i.invitee_id,i.role,i.expires_at,
+                    i.client_id,c.app_id,{INVITATION_STATUS} AS status
+             FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id
+             LEFT JOIN oauth_clients c ON c.id=i.client_id WHERE i.token_hash=$1"
+        ),
+        [hash.into()],
+    ))
+    .one(db)
+    .await?
+    .ok_or(Error::Invalid("not_found"))
 }
-async fn accept_in_transaction(
-    txn: &sea_orm::DatabaseTransaction,
-    user: Uuid,
-    tenant: Uuid,
+
+pub async fn finalize_invitation(
+    state: &crate::state::app::AppState,
     token: &str,
-) -> Result<()> {
-    let hash = pero_utils::crypto::sha256_hex(token);
+    session: &crate::state::session::SsoSession,
+) -> Result<super::enrollment::EnrollmentResult> {
+    let invite = invitation_progress(&state.db, token).await?;
+    if invite.status != "pending" || invite.invitee_id != session.user_id {
+        return Err(Error::Invalid("invalid_invitation"));
+    }
+    accept_invitation(state, invite.id, session).await
+}
+
+/// Inbox actions and notification links both require the invited account.
+pub async fn accept_invitation(
+    state: &crate::state::app::AppState,
+    id: Uuid,
+    session: &crate::state::session::SsoSession,
+) -> Result<super::enrollment::EnrollmentResult> {
+    let txn = state.db.begin().await?;
+    super::admin::lock_policy(&txn).await?;
+    if super::enrollment::policy(&txn, None).await?.emergency_stop {
+        return Err(Error::Invalid("registration_closed"));
+    }
+    let user = session.user_id;
+    if super::security::role(&txn, user).await?.is_some() {
+        super::account_security::lock_recent_account_session(&txn, session, &state.config.sso)
+            .await?;
+    } else {
+        super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
+    }
+    let tenant: Uuid = txn.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT tenant_id FROM tenant_invitations WHERE id=$1 AND invitee_id=$2 AND status='pending'",
+        [id.into(), user.into()],
+    )).await?.ok_or(Error::Invalid("invalid_invitation"))?.try_get("", "tenant_id")?;
+    lock_organization(&txn, tenant).await?;
     let row=txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT i.id,i.role FROM tenant_invitations i JOIN tenants t ON t.id=i.tenant_id JOIN users u ON u.id=$2 WHERE i.token_hash=$1 AND i.tenant_id=$3 AND i.status='pending' AND i.expires_at>now() AND t.status='active' AND t.kind='organization' AND u.email=i.email AND u.email_verified_at IS NOT NULL AND u.status='active' AND u.deleted_at IS NULL AND EXISTS (SELECT 1 FROM tenant_members inviter JOIN users issuer ON issuer.id=inviter.user_id WHERE inviter.tenant_id=i.tenant_id AND inviter.user_id=i.invited_by AND inviter.status='active' AND issuer.status='active' AND issuer.deleted_at IS NULL AND (inviter.role='owner' OR (inviter.role='admin' AND i.role='member'))) FOR UPDATE OF i",
-        [hash.into(),user.into(),tenant.into()])).await?.ok_or(Error::Invalid("invalid_invitation"))?;
-    let id: Uuid = row.try_get("", "id")?;
+        "SELECT i.role, i.client_id, c.app_id FROM tenant_invitations i
+         JOIN tenants t ON t.id=i.tenant_id
+         LEFT JOIN oauth_clients c ON c.id=i.client_id
+         WHERE i.id=$1 AND i.invitee_id=$2 AND i.tenant_id=$3 AND i.status='pending'
+           AND i.expires_at>statement_timestamp() AND t.status='active' AND t.kind='organization'
+           AND EXISTS (SELECT 1 FROM tenant_members inviter JOIN users issuer ON issuer.id=inviter.user_id
+                       WHERE inviter.tenant_id=i.tenant_id AND inviter.user_id=i.invited_by
+                         AND inviter.status='active' AND issuer.status='active' AND issuer.deleted_at IS NULL
+                         AND (inviter.role='owner' OR (inviter.role='admin' AND i.role='member')))
+         FOR UPDATE OF i",
+        [id.into(),user.into(),tenant.into()])).await?.ok_or(Error::Invalid("invalid_invitation"))?;
     let role: String = row.try_get("", "role")?;
+    let app_id = row.try_get("", "app_id")?;
+    let client_id = row.try_get("", "client_id")?;
     let joined = txn.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT user_id FROM tenant_members WHERE tenant_id=$1 AND user_id=$2 AND status='active'",
         [tenant.into(), user.into()],
     )).await?.is_some();
     if !joined {
-        if !can_invite(txn, tenant).await? {
+        if !can_invite(&txn, tenant).await? {
             return Err(Error::Invalid("tenant_member_limit"));
         }
-        exec(txn,"INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET role=EXCLUDED.role,status='active',auth_version=tenant_members.auth_version+1,updated_at=now()",vec![tenant.into(),user.into(),role.into()]).await?;
+        exec(&txn,"INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET role=EXCLUDED.role,status='active',auth_version=tenant_members.auth_version+1,updated_at=now()",vec![tenant.into(),user.into(),role.into()]).await?;
     }
     exec(
-        txn,
-        "UPDATE tenant_invitations SET status='accepted',accepted_at=now(),accepted_user_id=$2 WHERE id=$1",
-        vec![id.into(), user.into()],
+        &txn,
+        "UPDATE tenant_invitations SET status='accepted',accepted_at=now() WHERE id=$1",
+        vec![id.into()],
     )
     .await?;
-    audit(txn, user, "tenant.invitation.accepted", &tenant.to_string()).await?;
-    Ok(())
-}
-
-pub async fn finalize_invitation(
-    state: &crate::state::app::AppState,
-    token: &str,
-    username: &str,
-    password: &str,
-    session: Option<&crate::state::session::SsoSession>,
-    proof: Option<&super::enrollment::SocialProof>,
-) -> Result<super::enrollment::EnrollmentResult> {
-    use super::{enrollment, password::PasswordIdentityService, user::RegistrationCredential};
-    let initial = invitation(&state.db, token).await?;
-    let exists = ContactChannel::Email
-        .find_account(&state.db, &initial.email)
-        .await?
-        .is_some();
-    if !exists && session.is_some() {
-        return Err(Error::Invalid("enrollment_sign_out_required"));
-    }
-    if !exists {
-        crate::db::helper::user::validate_username(username).map_err(Error::Invalid)?;
-    }
-    let proof = proof.filter(|proof| {
-        proof.is_fresh()
-            && proof.invitation_hash.as_deref()
-                == Some(pero_utils::crypto::sha256_hex(token).as_str())
-    });
-    let hash = if !exists && proof.is_none() {
-        state
-            .config
-            .password
-            .validate_password(password)
-            .map_err(Error::Validation)?;
-        Some(PasswordIdentityService::hash_password(password).await?)
-    } else {
-        None
-    };
-    let txn = state.db.begin().await?;
-    super::admin::lock_policy(&txn).await?;
-    let policy = enrollment::policy(&txn, None).await?;
-    // Authenticate and lock the existing user before taking the organization lock.
-    let existing = ContactChannel::Email
-        .find_account(&txn, &initial.email)
-        .await?;
-    policy
-        .check_tenant_invitation(&initial.email, existing.is_some())
-        .map_err(Error::Invalid)?;
-    let existing = if let Some(user) = existing {
-        let session = session
-            .filter(|s| s.user_id == user.id)
-            .ok_or(Error::Invalid("existing_account_login_required"))?;
-        // The authenticated account and its single-use mailbox invitation
-        // are sufficient for joining an organization. Platform administrators
-        // retain the stronger recent-authentication requirement.
-        let is_admin = super::security::role(&txn, user.id).await?.is_some();
-        let user = if is_admin {
-            super::account_security::lock_recent_account_session(&txn, session, &state.config.sso)
-                .await?
-        } else {
-            super::account_security::lock_account_session(&txn, session, &state.config.sso).await?
-        };
-        Some((user, is_admin))
-    } else {
-        None
-    };
-    lock_organization(&txn, initial.tenant_id).await?;
-    let invite = invitation(&txn, token).await?;
-    let (user_id, identity) = if let Some((user, is_admin)) = existing {
-        if !ContactChannel::Email
-            .current_value(&user)
-            .is_some_and(|email| ContactChannel::Email.matches(email, &invite.email))
-        {
-            return Err(Error::Invalid("invalid_invitation"));
-        }
-        if user.email_verified_at.is_none() {
-            if is_admin {
-                return Err(Error::Invalid("invalid_invitation"));
-            }
-            exec(
-                &txn,
-                "UPDATE users SET email_verified_at=now(),updated_at=now() WHERE id=$1",
-                vec![user.id.into()],
-            )
-            .await?;
-        }
-        (user.id, None)
-    } else {
-        if session.is_some() {
-            return Err(Error::Invalid("enrollment_sign_out_required"));
-        }
-        let credential = if let Some(proof) = proof {
-            RegistrationCredential::Social {
-                provider_id: proof.provider,
-                subject: &proof.subject,
-            }
-        } else {
-            RegistrationCredential::Password(hash.ok_or(Error::Invalid("invalid_request"))?)
-        };
-        let (user, identity) = super::user::create_registered_user(
-            &txn,
-            username,
-            Some(invite.email.clone()),
-            None,
-            true,
-            credential,
-        )
-        .await?;
-        (user.id, Some(identity))
-    };
-    accept_in_transaction(&txn, user_id, invite.tenant_id, token).await?;
+    audit(
+        &txn,
+        user,
+        "tenant.invitation.accepted",
+        &tenant.to_string(),
+    )
+    .await?;
     txn.commit().await?;
-    Ok(enrollment::EnrollmentResult {
-        user_id,
-        authenticated_at: proof.and_then(|proof| proof.authenticated_at),
-        identity,
-        app_id: invite.app_id,
-        client_id: invite.client_id,
+    Ok(super::enrollment::EnrollmentResult {
+        user_id: user,
+        authenticated_at: None,
+        identity: None,
+        app_id,
+        client_id,
         auth_request_id: None,
-        tenant_id: Some(invite.tenant_id),
+        tenant_id: Some(tenant),
     })
 }
 
-/// Set an explicit target state so client retries cannot accidentally restore access.
 pub async fn set_status(
     db: &DatabaseConnection,
     actor: Actor<'_>,
@@ -900,7 +906,10 @@ pub async fn set_status(
     let user = match actor {
         Actor::Delegated(access, config) => {
             // A disabled organization can only be recovered with a personal-workspace token.
-            authorize_delegation(&txn, access, config, Some(tenant), status == "active").await?
+            let (user, _) =
+                authorize_delegation(&txn, access, config, Some(tenant), status == "active")
+                    .await?;
+            user
         }
         Actor::Account(..) => actor.authorize(&txn, Some(tenant)).await?,
     }

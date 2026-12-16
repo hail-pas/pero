@@ -192,15 +192,15 @@ pub async fn get(
                     .one(&state.db)
                     .await?;
                 let application = application_request::current(&state.db, user_id, app.id).await?;
-                let granted = access.as_ref().is_some_and(|access| {
-                    access.status == CommonStatus::Active && access.admission_origin == "explicit"
-                });
+                let granted = access
+                    .as_ref()
+                    .is_some_and(crate::service::access::explicit);
                 let self_service = app.status == CommonStatus::Active
                     && app.tenant_mode != "organization"
                     && policy.mode != "managed"
                     && !policy.paused
                     && !granted
-                    && access.is_none_or(|access| access.status == CommonStatus::Active);
+                    && access.is_none_or(|a| !crate::service::access::blocked(&a));
                 let admission_error = if self_service {
                     application_request::check_email_domain(&policy.domains, &user).err()
                 } else {

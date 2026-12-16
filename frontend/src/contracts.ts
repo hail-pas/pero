@@ -26,6 +26,33 @@ export type Values = Record<
   string | boolean | number | null | undefined
 >;
 export type DateValue = string;
+type AppOption = [id: string, code: string, name: string, system: boolean];
+export interface AccessSummary {
+  revision: number;
+  origin: "explicit" | "organization" | "none" | "blocked";
+  organization: boolean;
+  direct: string | null;
+  until: string | null;
+  direct_until: string | null;
+  groups: { name: string | null; until: string | null }[];
+}
+export interface GroupItem {
+  id: string;
+  name: string;
+  code: string | null;
+}
+interface GroupInfo extends GroupItem {
+  description: string;
+  revision: number;
+  status: string;
+}
+export interface GroupImpact {
+  username: string;
+  app: string;
+  origin: string;
+  until: string | null;
+  admin: boolean;
+}
 export interface UserLayout {
   user_name: string;
   user_username: string;
@@ -140,6 +167,8 @@ export interface ProgressRow {
   id: string;
   app_id: string | null;
   app_name: string | null;
+  group_invitation: boolean;
+  group_name: string | null;
   email: string;
   invitation: boolean;
   status: string;
@@ -235,7 +264,7 @@ export interface ViewDataMap {
       grants: Omit<AdminAccess, "super_admin"> | null;
     }[];
     catalog: PermissionDefinition[];
-    apps: [string, string, string][];
+    apps: AppOption[];
   };
   SessionListView: RowsPage<{
     id: string;
@@ -378,7 +407,9 @@ export interface ViewDataMap {
     social: boolean;
     tenant_name?: string;
     tenant_invitation?: boolean;
+    tenant_role?: "admin" | "member" | null;
     account_invitation?: boolean;
+    group_invitation: boolean;
     manual_delivery?: boolean;
     password_policy?: {
       min_length: number;
@@ -402,6 +433,7 @@ export interface ViewDataMap {
   };
   EnrollmentAdminView: AccountPage &
     ProgressList & {
+      app_name: string | null;
       policy: {
         app_id: string | null;
         mode: string;
@@ -416,6 +448,8 @@ export interface ViewDataMap {
   AccountRequestsView: AccountPage & {
     progress: ProgressList;
     applications: {
+      intent: string | null;
+      until: string | null;
       app_id: string;
       app_name: string;
       app_code: string;
@@ -428,6 +462,7 @@ export interface ViewDataMap {
     invitations: {
       id: string;
       tenant_name: string;
+      role: string;
       status: string;
       expires_at: string;
     }[];
@@ -443,6 +478,7 @@ export interface ViewDataMap {
       homepage_url: string | null;
       logo_url: string | null;
       status: string | null;
+      access: AccessSummary | null;
       organization_admission: boolean;
       organization_only: boolean;
       self_service_open?: boolean;
@@ -513,7 +549,13 @@ export interface ViewDataMap {
     invitation_domains: string[] | null;
   };
   ProviderFormView: FormPage & { provider_id: string };
+  AccessGroupsView: RowsPage<GroupInfo & { members: number; apps: number }>;
+  AccessGroupDetailView: RowsPage<
+    GroupItem & { granted_at: string; expires_at: string | null }
+  > &
+    GroupInfo & { invitation_domains?: string[] | null };
   AppMembersView: RowsPage<{
+    access: AccessSummary;
     user_id: string;
     username: string;
     nickname: string | null;
@@ -521,8 +563,16 @@ export interface ViewDataMap {
   }> & {
     app_id: string;
     app_name: string;
+    app_status: string;
     system: boolean;
-    requests?: { id: string; username: string }[];
+    requests?: {
+      id: string;
+      username: string;
+      intent: string;
+      request_note: string;
+      requested_until: string | null;
+      current_until: string | null;
+    }[];
     requests_page?: number;
     more_requests?: boolean;
   };
@@ -543,13 +593,16 @@ export interface ViewDataMap {
       last_login_at: string | null;
     }[];
     access_list: {
+      access_revision: number;
+      direct: boolean;
+      until: string | null;
       app_id: string;
       app_code: string;
       app_name: string;
       app_logo_url: string | null;
       status: string;
     }[];
-    all_apps: [string, string, string][];
+    all_apps: AppOption[];
     error: string;
   };
   TenantAdminView: AccountPage & {
@@ -653,9 +706,10 @@ export type TenantMember = {
   role: string;
   status: string;
 };
+export type UserOption = { id: string; username: string };
 export type TenantInvitation = {
   id: string;
-  email: string;
+  username: string | null;
   role: string;
   status: string;
   expires_at: string;
@@ -686,6 +740,12 @@ export type ActionResponse = {
   error?: string;
   code?: number;
   data?: Partial<Approvals> & {
+    users?: UserOption[];
+    options?: GroupItem[];
+    before?: GroupImpact[];
+    after?: GroupImpact[];
+    preview_digest?: string;
+    revoked_invitations?: number;
     secret?: string;
     nonce?: string;
     purpose?: string;

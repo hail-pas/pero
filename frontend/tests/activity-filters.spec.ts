@@ -64,12 +64,21 @@ test("activity queries refresh rows and preserve combined filters", async ({
       },
     });
   });
-  await page.goto("/dashboard/events?page=2");
+  await page.goto("/dashboard/events?user_id=member-id&page=2");
+  await expect(page.getByText(/用户 ID.*member-id/)).toBeVisible();
+  await page.getByRole("button", { name: "清除用户筛选" }).click();
+  await expect(page).toHaveURL(/\/dashboard\/events$/);
   const rows = page.locator("tbody tr");
   await expect(rows).toHaveCount(3);
   await page.getByLabel("用户名", { exact: true }).fill("admin");
   await page.getByLabel("IP 地址", { exact: true }).fill("127.0.0.1");
   await page.getByLabel("开始时间", { exact: true }).fill("2026-10-30T12:00");
+  await page.getByLabel("结束时间", { exact: true }).fill("2026-10-30T11:00");
+  await page.getByLabel("IP 地址", { exact: true }).press("Enter");
+  await expect(
+    page.getByLabel("结束时间", { exact: true }),
+  ).toHaveAccessibleDescription("结束时间不能早于开始时间。");
+  await expect(page).toHaveURL(/\/dashboard\/events$/);
   await page.getByLabel("结束时间", { exact: true }).fill("2026-10-30T13:00");
   await page.getByRole("button", { name: "查询", exact: true }).click();
   await expect(rows).toHaveCount(1);

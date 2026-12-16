@@ -15,6 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 #[derive(serde::Serialize, FromQueryResult)]
 struct AppRow {
+    access: Option<serde_json::Value>,
     id: Uuid,
     name: String,
     status: Option<String>,
@@ -40,11 +41,10 @@ pub async fn get(
     jar: CookieJar,
     account: AccountContext,
 ) -> Response {
-    let eligibility = crate::service::tenant_context::AUTO_ELIGIBILITY;
     let access_mode = application_request::ACCESS_MODE_SQL;
     let rows = AppRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        format!("SELECT a.id,a.name,a.code,a.description,a.homepage_url,a.logo_url,
+        format!("SELECT pero_access_summary(u,false) AS access,a.id,a.name,a.code,a.description,a.homepage_url,a.logo_url,
             a.tenant_mode='organization' AS organization_only,
             admission.mode<>'managed' AND NOT platform.emergency_stop AS self_service_open,
             admission.mode='open' AS opens_immediately,
@@ -52,13 +52,13 @@ pub async fn get(
             request.id AS request_id, request.status AS request_status, request.reason AS request_reason,
             COALESCE(u.require_mfa,false) AS require_mfa,
             COALESCE(u.admission_origin='organization',false) AS organization_admission,
-            CASE WHEN u.status='active' AND u.admission_origin='organization' AND NOT ({eligibility}) THEN NULL ELSE u.status::text END AS status
+            CASE WHEN u.admission_origin<>'none' THEN u.status::text END AS status
             FROM apps a
             JOIN registration_policies platform ON platform.app_id IS NULL
             LEFT JOIN registration_policies p ON p.app_id=a.id
             CROSS JOIN LATERAL (SELECT {access_mode} AS mode) admission
-            LEFT JOIN user_app_access u ON u.app_id=a.id AND u.user_id=$1
-            LEFT JOIN application_access_requests request ON request.user_id=$1 AND request.app_id=a.id
+            LEFT JOIN effective_user_app_access u ON u.app_id=a.id AND u.user_id=$1
+            LEFT JOIN current_app_requests request ON request.user_id=$1 AND request.app_id=a.id
             WHERE NOT a.system AND a.status='active' ORDER BY a.name"),
         [account.user.id.into()],
     ))
@@ -122,6 +122,11 @@ pub async fn requests(
 
 #[derive(Deserialize)]
 pub struct Action {
+    #[serde(default)]
+    requested_until: String,
+    #[serde(default)]
+    request_note: String,
+
     request_id: Option<Uuid>,
     csrf_token: String,
     #[serde(default)]
@@ -141,9 +146,22 @@ pub async fn app(
     }
     let result = match f.action.as_str() {
         "leave" => crate::service::account_security::leave_app(&state, &account.session, id).await,
-        "join" => crate::service::application_request::submit(&state, &account.session, id)
+        "join" | "renew" | "direct" => match crate::service::access::deadline(&f.requested_until) {
+            Ok(until) => application_request::submit_term(
+                &state,
+                &account.session,
+                id,
+                application_request::RequestTerm {
+                    until,
+                    renew: f.action == "renew",
+                    independent: f.action == "direct",
+                    note: &f.request_note,
+                },
+            )
             .await
             .map(|_| ()),
+            Err(e) => Err(e),
+        },
         "withdraw" => {
             crate::service::application_request::withdraw(
                 &state,

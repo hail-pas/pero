@@ -108,7 +108,7 @@ pub async fn set_status(
         super::enrollment::invalidate_sponsor(&txn, id).await?;
         super::security::execute(
             &txn,
-            "UPDATE tenant_invitations SET status='revoked' WHERE invited_by=$1 AND status='pending'",
+            "UPDATE tenant_invitations SET status='revoked' WHERE (invited_by=$1 OR invitee_id=$1) AND status='pending'",
             vec![id.into()],
         )
         .await?;

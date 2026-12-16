@@ -82,7 +82,7 @@ export default defineConfig(({ command }) => ({
               /^\/dashboard\/users\/[^/]+\/security$/.test(pathname) ||
               /^\/dashboard\/audit\/[^/]+$/.test(pathname) ||
               /^\/(?:account|dashboard)\/tenants(?:\/[^/]+)?$/.test(pathname) ||
-              /^\/dashboard(?:\/(?:apps|users|providers)(?:\/[^/]+(?:\/edit)?)?)?$/.test(
+              /^\/dashboard(?:\/(?:apps|users|providers|groups)(?:\/[^/]+(?:\/edit)?)?)?$/.test(
                 pathname,
               );
             if (

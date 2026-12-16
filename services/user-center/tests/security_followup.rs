@@ -91,6 +91,7 @@ async fn authorization_and_recovery_regressions() {
         database::client_session(&db, user, app_a, client_a, sid_old, Some(tenant.tenant_id)).await;
     let old_at = pero_utils::oauth::jwt::sign_access_token_with_key(
         &pero_utils::oauth::jwt::AccessTokenParams {
+            issued_at: time::OffsetDateTime::now_utc().unix_timestamp(),
             issuer: &issuer,
             user_id: &user.to_string(),
             client_identifier: "admin-client",
@@ -361,7 +362,7 @@ async fn authorization_and_recovery_regressions() {
     sql(&db,"INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '1 hour')",vec![user.into(),pero_utils::crypto::sha256_hex(&reset).into()]).await;
     user_center::service::notify::enqueue(
         &db,
-        user,
+        user_center::service::notify::Owner::User(user),
         &user_center::service::notify::Notification {
             channel: "email",
             kind: "reset_password",

@@ -56,6 +56,9 @@ export function Security({
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const { view, data } = page;
+  const dashboard = location.pathname.startsWith("/dashboard");
+  const userId =
+    dashboard && view === "ActivityListView" && params.get("user_id");
   function filter(name: string, value: string) {
     const next = new URLSearchParams(params);
     if (value) next.set(name, value);
@@ -114,17 +117,27 @@ export function Security({
         }
       />
       {(view === "ActivityListView" || view === "AuditListView") && (
-        <Panel title={t("检索条件")}>
+        <Panel
+          title={t("检索条件")}
+          description={userId && labelValue("用户 ID", userId)}
+          action={
+            userId && (
+              <Button size="small" onClick={() => filter("user_id", "")}>
+                {t("清除用户筛选")}
+              </Button>
+            )
+          }
+        >
           <FieldsForm
             filters
             submitSize="small"
             key={params.toString()}
             fields={[
-              {
-                name: "q",
-                label:
-                  view === "AuditListView" ? t("操作者用户名") : t("用户名"),
-              },
+              ...(view === "AuditListView"
+                ? [{ name: "q", label: t("操作者用户名") }]
+                : dashboard && !userId
+                  ? [{ name: "q", label: t("用户名") }]
+                  : []),
               { name: "ip", label: t("IP 地址") },
               ...(view === "AuditListView"
                 ? [
@@ -134,7 +147,15 @@ export function Security({
                   ]
                 : [{ name: "provider_id", label: t("身份源 ID") }]),
               { name: "from", label: t("开始时间"), type: "datetime-local" },
-              { name: "to", label: t("结束时间"), type: "datetime-local" },
+              {
+                name: "to",
+                label: t("结束时间"),
+                type: "datetime-local",
+                validate: (end, { from }) =>
+                  from && end && String(from) > String(end)
+                    ? "结束时间不能早于开始时间。"
+                    : undefined,
+              },
             ]}
             initial={Object.fromEntries(
               [
@@ -266,7 +287,7 @@ export function Security({
             rowKey={(event) => event.id}
             columns={[
               { label: t("时间"), render: (event) => date(event.created_at) },
-              ...(location.pathname.startsWith("/dashboard")
+              ...(dashboard
                 ? [
                     {
                       label: t("用户"),

@@ -14,7 +14,7 @@ pub async fn lock_policy<C: ConnectionTrait>(db: &C) -> Result<(), sea_orm::DbEr
     sec::execute(db, "SELECT pg_advisory_xact_lock(71234019)", vec![]).await
 }
 
-pub(super) async fn read_lock_policy<C: ConnectionTrait>(db: &C) -> Result<(), sea_orm::DbErr> {
+pub(crate) async fn read_lock_policy<C: ConnectionTrait>(db: &C) -> Result<(), sea_orm::DbErr> {
     sec::execute(db, "SELECT pg_advisory_xact_lock_shared(71234019)", vec![]).await
 }
 /// Call under the policy lock when removing a role or disabling its account.
@@ -40,7 +40,7 @@ pub async fn protect_last_super_admin<C: ConnectionTrait>(
 pub async fn update_role(
     db: &DatabaseConnection,
     actor: &super::permissions::Actor,
-    username: &str,
+    user_id: Uuid,
     role: &str,
 ) -> Result<(), ManagementError> {
     if !matches!(role, "super_admin" | "admin" | "remove") {
@@ -48,9 +48,7 @@ pub async fn update_role(
     }
     let txn = db.begin().await?;
     super::permissions::require_super(&txn, actor).await?;
-    let mut query = users::Entity::find()
-        .filter(users::Column::Username.eq(username.trim()))
-        .filter(users::Column::DeletedAt.is_null());
+    let mut query = users::Entity::find_by_id(user_id).filter(users::Column::DeletedAt.is_null());
     if role != "remove" {
         query = query.filter(users::Column::Status.eq(UserStatus::Active));
     }

@@ -113,6 +113,26 @@ async fn editable(
     Ok(app)
 }
 
+// Close both personal entry paths so a later policy change cannot revive old links.
+async fn close_personal_admission(
+    txn: &sea_orm::DatabaseTransaction,
+    app: uuid::Uuid,
+) -> Result<(), sea_orm::DbErr> {
+    super::application_request::close(txn, None, Some(app)).await?;
+    super::security::execute(
+        txn,
+        "WITH revoked AS (
+            UPDATE enrollments SET status='revoked'
+            WHERE app_id=$1 AND status IN ('pending_verification','pending_approval','ready')
+              AND expires_at>statement_timestamp()
+            RETURNING id
+         )
+         DELETE FROM notification_outbox o USING revoked WHERE o.enrollment_id=revoked.id",
+        vec![app.into()],
+    )
+    .await
+}
+
 pub async fn update(
     db: &DatabaseConnection,
     actor: &Actor,
@@ -133,7 +153,7 @@ pub async fn update(
         return Err(ManagementError::Invalid("forbidden"));
     }
     if old.tenant_mode != input.tenant_mode && input.tenant_mode == "organization" {
-        super::application_request::close(&txn, None, Some(id)).await?;
+        close_personal_admission(&txn, id).await?;
     }
     // Never let old restricted grants silently come back after the application
     // has been made open or personal-only and is later restricted again.
@@ -189,9 +209,14 @@ pub async fn set_enabled(
     active.updated_at = Set(time::OffsetDateTime::now_utc());
     active.update(&txn).await?;
     if status == CommonStatus::Disabled {
-        super::application_request::close(&txn, None, Some(id)).await?;
-        super::security::execute(&txn,"DELETE FROM notification_outbox WHERE enrollment_id IN (SELECT id FROM enrollments WHERE app_id=$1 AND status IN ('pending_verification','pending_approval','ready'))",vec![id.into()]).await?;
-        super::security::execute(&txn,"UPDATE enrollments SET status='revoked' WHERE app_id=$1 AND status IN ('pending_verification','pending_approval','ready')",vec![id.into()]).await?;
+        close_personal_admission(&txn, id).await?;
+        super::security::execute(
+            &txn,
+            "DELETE FROM notification_outbox o USING user_app_access a
+             WHERE a.app_id=$1 AND o.id=a.reminder_id",
+            vec![id.into()],
+        )
+        .await?;
         super::session::SessionService::revoke_app_grants(&txn, id, None, "app_disabled").await?;
     }
     txn.commit().await?;

@@ -1,8 +1,13 @@
 import { AuthLayout } from "./components/auth-layout";
 import {
+  Alert,
   Box,
   Button,
   Chip,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   MenuItem,
   Stack,
   TextField,
@@ -12,14 +17,18 @@ import { Link as RouterLink, useLocation, useNavigate } from "react-router-dom";
 import type {
   TenantAdminMembers,
   TenantMember,
+  UserOption,
+  ViewDataMap,
   ViewEnvelope,
 } from "./contracts";
-import type { ReactNode } from "react";
-import { date } from "./api";
+import { useCallback, useState, type ReactNode } from "react";
+import { date, request, RequestError } from "./api";
+import { UserPicker, type UserLookup } from "./components/user-picker";
+import { useAction } from "./use-action";
 import { DataList, ListIdentity } from "./components/data-list";
 import { Label } from "./components/label";
 import type { Actions } from "./shared";
-import { Heading, PaginationFooter, Panel, Status } from "./shared";
+import { Heading, PaginationFooter, Panel, Status, tenantRole } from "./shared";
 import { labelValue, t, useLocale } from "./i18n";
 
 function tenantStatus(status: string) {
@@ -27,26 +36,6 @@ function tenantStatus(status: string) {
     active: "正常",
     disabled: "已停用",
     deleted: "已删除",
-  };
-  return t(Object.hasOwn(labels, status) ? labels[status] : "未知状态");
-}
-
-function tenantRole(role: string) {
-  const labels: Record<string, string> = {
-    owner: "所有者",
-    admin: "管理员",
-    member: "成员",
-  };
-  return t(Object.hasOwn(labels, role) ? labels[role] : "未知角色");
-}
-
-function invitationStatus(status: string) {
-  const labels: Record<string, string> = {
-    pending: "待接受",
-    accepted: "已加入",
-    revoked: "已撤销",
-    expired: "已过期",
-    blocked: "组织已停用",
   };
   return t(Object.hasOwn(labels, status) ? labels[status] : "未知状态");
 }
@@ -63,7 +52,8 @@ export function Tenants({
   page,
   ask,
   editor,
-}: { page: TenantPage } & Pick<Actions, "ask" | "editor">) {
+  mutate,
+}: { page: TenantPage } & Actions) {
   useLocale();
   const { view, data } = page;
   const navigate = useNavigate();
@@ -594,6 +584,7 @@ export function Tenants({
   } = data;
   const isOrganization = tenant.kind === "organization";
   const isOwner = tenant.role === "owner";
+  const onlyMember = member_count === 1;
   const canManage = isOwner || tenant.role === "admin";
 
   return (
@@ -603,8 +594,11 @@ export function Tenants({
         back="/account/tenants"
         description={isOrganization ? t("组织工作空间") : t("个人工作空间")}
       />
-      <Panel title={t("组织资料")}>
-        <Stack direction="row" spacing={2} sx={{ alignItems: "center", mb: 2 }}>
+      <Panel title={t(isOrganization ? "组织资料" : "个人空间")}>
+        <Stack
+          direction="row"
+          sx={{ alignItems: "center", flexWrap: "wrap", gap: 2, mb: 2 }}
+        >
           <Chip label={tenantRole(tenant.role)} />
           <Chip variant="outlined" label={tenantStatus(tenant.status)} />
           {isOrganization && (
@@ -635,16 +629,15 @@ export function Tenants({
             {t("编辑组织")}
           </Button>
         )}
-        {isOrganization && (
+        {isOrganization && !onlyMember && (
           <Button
             color="error"
             sx={{ ml: 2 }}
             onClick={() =>
-              ask(
-                "退出组织",
-                `/account/tenants/${tenant.id}/leave`,
-                {},
-                "退出后将不能再以此组织身份访问应用。",
+              ask("退出组织", `/account/tenants/${tenant.id}/leave`, {}, () =>
+                t("退出「{{name}}」后将不能再以此组织身份访问应用。", {
+                  name: tenant.name,
+                }),
               )
             }
           >
@@ -769,40 +762,7 @@ export function Tenants({
         <Panel
           title={t("组织成员")}
           action={
-            canManage ? (
-              <Button
-                variant="contained"
-                disabled={!can_invite}
-                onClick={() =>
-                  editor(
-                    "邀请成员",
-                    `/account/tenants/${tenant.id}/invitations`,
-                    [
-                      {
-                        name: "email",
-                        label: "成员邮箱",
-                        type: "email",
-                        required: true,
-                      },
-                      {
-                        name: "role",
-                        label: "治理角色",
-                        required: true,
-                        options: isOwner
-                          ? [
-                              ["member", "成员"],
-                              ["admin", "管理员"],
-                            ]
-                          : [["member", "成员"]],
-                      },
-                    ],
-                    { role: "member" },
-                  )
-                }
-              >
-                {t("邀请成员")}
-              </Button>
-            ) : undefined
+            canManage ? <InviteMember data={data} mutate={mutate} /> : undefined
           }
         >
           {!can_invite && canManage && (
@@ -832,7 +792,7 @@ export function Tenants({
                             {t("设为所有者")}
                           </Button>
                         )}
-                        {isOwner && member.role !== "member" && (
+                        {isOwner && !onlyMember && member.role !== "member" && (
                           <Button
                             size="small"
                             onClick={() =>
@@ -886,7 +846,7 @@ export function Tenants({
       {isOrganization &&
         isOwner &&
         !tenant.platform_suspended &&
-        member_count === 1 && (
+        onlyMember && (
           <Panel title={t("解散组织")}>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
               {t(
@@ -932,8 +892,10 @@ export function Tenants({
             rowKey={(inv) => inv.id}
             columns={[
               {
-                label: t("邮箱"),
-                render: (inv) => <ListIdentity name={inv.email} />,
+                label: t("用户名"),
+                render: (inv) => (
+                  <ListIdentity name={inv.username || t("已注销用户")} />
+                ),
               },
               {
                 label: t("角色"),
@@ -944,7 +906,7 @@ export function Tenants({
                 render: (inv) => (
                   <Status
                     value={inv.status}
-                    label={invitationStatus(inv.status)}
+                    label={inv.status === "pending" ? t("待接受") : undefined}
                   />
                 ),
               },
@@ -970,6 +932,116 @@ export function Tenants({
           />
         </Panel>
       )}
+    </>
+  );
+}
+
+function InviteMember({
+  data: { tenant, can_invite, csrf_token },
+  mutate,
+}: {
+  data: ViewDataMap["TenantDetailView"];
+  mutate: Actions["mutate"];
+}) {
+  const [open, setOpen] = useState(false);
+  const [selected, select] = useState<UserOption | null>(null);
+  const [role, setRole] = useState("member");
+  const { busy, error, clearError, run } = useAction();
+  const navigate = useNavigate();
+  const base = `/account/tenants/${tenant.id}`;
+  const lookup = useCallback<UserLookup>(
+    async (q, signal) => {
+      if (!/^[a-zA-Z0-9_-]{3,64}$/.test(q)) return [];
+      const result = await request(
+        `${base}/invitees`,
+        { q, csrf_token },
+        { signal },
+      );
+      if (result.view) throw new RequestError("401");
+      if (result.redirect && !signal.aborted) {
+        const target = new URL(result.redirect, window.location.origin);
+        await navigate(target.pathname + target.search, { replace: true });
+      }
+      return result.data?.users ?? [];
+    },
+    [base, csrf_token, navigate],
+  );
+  function choose(user: UserOption | null) {
+    select(user);
+    setRole("member");
+    clearError();
+  }
+  return (
+    <>
+      <Button
+        variant="contained"
+        disabled={!can_invite}
+        onClick={() => {
+          choose(null);
+          setOpen(true);
+        }}
+      >
+        {t("邀请成员")}
+      </Button>
+      <Dialog
+        fullWidth
+        maxWidth="sm"
+        open={open}
+        onClose={() => !busy && setOpen(false)}
+      >
+        <DialogTitle>
+          {t("邀请成员加入「{{name}}」", { name: tenant.name })}
+        </DialogTitle>
+        <DialogContent>
+          <Stack sx={{ gap: 3, pt: 1 }}>
+            {error && <Alert severity="error">{error}</Alert>}
+            <UserPicker
+              lookup={lookup}
+              value={selected}
+              onChange={choose}
+              disabled={busy}
+              label={t("搜索并选择用户")}
+              hint={t("输入用户名的前 3 个或更多字符，选择要邀请的账户。")}
+            />
+            <TextField
+              select
+              label={t("治理角色")}
+              value={role}
+              disabled={!selected || busy || tenant.role !== "owner"}
+              onChange={(e) => setRole(e.target.value)}
+              helperText={t(
+                "受邀人可在个人中心的「我的申请与邀请」中接受邀请。",
+              )}
+            >
+              <MenuItem value="member">{t("成员")}</MenuItem>
+              {tenant.role === "owner" && (
+                <MenuItem value="admin">{t("管理员")}</MenuItem>
+              )}
+            </TextField>
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button disabled={busy} onClick={() => setOpen(false)}>
+            {t("取消")}
+          </Button>
+          <Button
+            variant="contained"
+            disabled={!selected || busy}
+            onClick={() =>
+              selected &&
+              run(async () => {
+                await mutate(`${base}/invitations`, {
+                  user_id: selected.id,
+                  role,
+                });
+                setOpen(false);
+              })
+            }
+          >
+            {t("确认发送邀请")}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </>
   );
 }

@@ -159,12 +159,24 @@ struct AuditListView {
     page: u64,
     total_pages: u64,
 }
+fn visible_events(super_admin: bool) -> sea_orm::Select<audit_events::Entity> {
+    let rows = audit_events::Entity::find();
+    if super_admin {
+        rows
+    } else {
+        rows.filter(sea_orm::sea_query::Expr::cust(
+            "action NOT LIKE 'group.%' AND action NOT LIKE '/dashboard/groups%'",
+        ))
+    }
+}
+
 pub async fn list(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: AdminContext,
     Query(query): Query<ListQuery>,
 ) -> Response {
+    let mut select = visible_events(admin.access.super_admin);
     let AdminPage {
         layout,
         csrf_token,
@@ -174,7 +186,7 @@ pub async fn list(
     if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
         return pero_api_axum::json_error("invalid_request");
     }
-    let mut select = audit_events::Entity::find();
+
     if !query.q.is_empty() {
         select = select.filter(audit_events::Column::ActorUsername.contains(&query.q));
     }
@@ -308,7 +320,11 @@ pub async fn detail(
     admin: AdminContext,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let event = match audit_events::Entity::find_by_id(id).one(&state.db).await {
+    let event = match visible_events(admin.access.super_admin)
+        .filter(audit_events::Column::Id.eq(id))
+        .one(&state.db)
+        .await
+    {
         Ok(Some(e)) => e,
         Ok(None) => return axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(e) => return util::dependency_error(e),

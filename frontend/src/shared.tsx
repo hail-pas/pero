@@ -44,11 +44,13 @@ export function Heading({
   title,
   description,
   back,
+  backLabel,
   action,
 }: {
   title: string;
   description?: React.ReactNode;
   back?: string;
+  backLabel?: string;
   action?: React.ReactNode;
 }) {
   useLocale();
@@ -63,7 +65,7 @@ export function Heading({
           color="inherit"
           sx={{ mb: 1.5, ml: -0.5 }}
         >
-          {t("返回列表")}
+          {backLabel ?? t("返回列表")}
         </Button>
       )}
       <Stack
@@ -213,6 +215,15 @@ const statusMap: Record<
   revoked: { label: "已撤销", color: "error" },
 };
 
+export function tenantRole(role: string) {
+  const labels: Record<string, string> = {
+    owner: "所有者",
+    admin: "管理员",
+    member: "成员",
+  };
+  return t(Object.hasOwn(labels, role) ? labels[role] : "未知角色");
+}
+
 export function providerKind(value: string) {
   switch (lower(value)) {
     case "local":
@@ -320,7 +331,7 @@ export function MetaGrid({
             {label}
           </Typography>
           <Typography variant="body2" sx={{ mt: 0.5, fontWeight: 500 }}>
-            {value || "—"}
+            {value === 0 ? value : value || "—"}
           </Typography>
         </Box>
       ))}

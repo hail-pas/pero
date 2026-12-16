@@ -1097,7 +1097,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         .call(
             &app,
             "/dashboard/admins",
-            Some(&[("username", "mfa-user"), ("role", "remove")]),
+            Some(&[("user_id", &user.to_string()), ("role", "remove")]),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
@@ -1329,7 +1329,7 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
             .call(
                 &app,
                 "/dashboard/admins",
-                Some(&[("username", "activity-user"), ("role", role)]),
+                Some(&[("user_id", &user.to_string()), ("role", role)]),
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");

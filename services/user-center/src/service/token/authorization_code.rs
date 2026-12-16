@@ -291,13 +291,12 @@ impl TokenService<'_> {
             "Application session changed; authorize again",
         ))?;
         let scopes_str = auth_code.scopes.join(" ");
-        let issuer = TokenIssuer::new(self.state, client, &signing);
+        let issuer = TokenIssuer::new(self.state, client, &signing, tenant.as_ref())?;
         let access_token = match issuer.issue_access_token(
             user.id,
             &scopes_str,
             Some(session_id),
             access.token_version,
-            tenant.as_ref(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -318,7 +317,6 @@ impl TokenService<'_> {
                     access_token: &access_token,
                     authorization_code: raw_code,
                 },
-                tenant.as_ref(),
             ) {
                 Ok(t) => Some(t),
                 Err(e) => {
@@ -338,7 +336,6 @@ impl TokenService<'_> {
             let rt_raw = pero_utils::crypto::generate_token();
             let rt_hash = pero_utils::crypto::sha256_hex(&rt_raw);
             let now = time::OffsetDateTime::now_utc();
-            let rt_expires = now + time::Duration::seconds(client.refresh_token_ttl_seconds as i64);
 
             let rt_model = crate::db::entity::refresh_tokens::ActiveModel {
                 id: Set(uuid::Uuid::now_v7()),
@@ -353,7 +350,7 @@ impl TokenService<'_> {
                 client_session_id: Set(Some(session_id)),
                 scopes: Set(auth_code.scopes.clone()),
                 created_at: Set(now),
-                expires_at: Set(rt_expires),
+                expires_at: Set(issuer.refresh_expires_at()),
                 revoked_at: Set(None),
                 revoke_reason: Set(None),
             };
@@ -402,7 +399,7 @@ impl TokenService<'_> {
         Ok(TokenSuccessBody {
             access_token,
             token_type: "Bearer".to_owned(),
-            expires_in: client.access_token_ttl_seconds as i64,
+            expires_in: issuer.ttl(client.access_token_ttl_seconds),
             refresh_token,
             id_token,
             scope: scopes_str,

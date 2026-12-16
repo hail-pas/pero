@@ -31,33 +31,23 @@ struct QueuedNotification<'a> {
     locale: Option<Locale>,
 }
 
+pub enum Owner {
+    User(Uuid),
+    Enrollment(Uuid),
+    AppAccess { user: Uuid, reminder_id: Uuid },
+}
+
 pub async fn enqueue<C: ConnectionTrait>(
     db: &C,
-    user_id: Uuid,
+    owner: Owner,
     message: &Notification<'_>,
     expires_at: OffsetDateTime,
 ) -> Result<Uuid, DbErr> {
-    enqueue_owned(db, Some(user_id), None, message, expires_at).await
-}
-
-pub async fn enqueue_enrollment<C: ConnectionTrait>(
-    db: &C,
-    enrollment_id: Uuid,
-    message: &Notification<'_>,
-    expires_at: OffsetDateTime,
-) -> Result<(), DbErr> {
-    enqueue_owned(db, None, Some(enrollment_id), message, expires_at)
-        .await
-        .map(|_| ())
-}
-
-async fn enqueue_owned<C: ConnectionTrait>(
-    db: &C,
-    user_id: Option<Uuid>,
-    enrollment_id: Option<Uuid>,
-    message: &Notification<'_>,
-    expires_at: OffsetDateTime,
-) -> Result<Uuid, DbErr> {
+    let (user_id, enrollment_id, id) = match owner {
+        Owner::User(user) => (Some(user), None, Uuid::now_v7()),
+        Owner::Enrollment(id) => (None, Some(id), Uuid::now_v7()),
+        Owner::AppAccess { user, reminder_id } => (Some(user), None, reminder_id),
+    };
     // An organization invitation is addressed to someone other than the initiator.
     let locale = if message.kind == "tenant_invitation" {
         None
@@ -74,10 +64,27 @@ async fn enqueue_owned<C: ConnectionTrait>(
         _ => "***".into(),
     };
     // Queue and metadata are atomic even for callers without an explicit transaction.
-    let id = Uuid::now_v7();
-    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "WITH queued AS (INSERT INTO notification_outbox(id,payload_enc,expires_at,user_id,enrollment_id,kind) VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),$3,$4,$5,$6) RETURNING id) INSERT INTO notification_deliveries(id,user_id,enrollment_id,kind,channel,recipient) SELECT id,$4,$5,$6,$7,$8 FROM queued",
-        [id.into(),payload.into(),expires_at.into(),user_id.into(),enrollment_id.into(),message.kind.into(),message.channel.into(),recipient.into()])).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "WITH queued AS (
+            INSERT INTO notification_outbox(id,payload_enc,expires_at,user_id,enrollment_id,kind)
+            VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),$3,$4,$5,$6)
+            RETURNING id,user_id,enrollment_id,kind
+         )
+         INSERT INTO notification_deliveries(id,user_id,enrollment_id,kind,channel,recipient)
+         SELECT id,user_id,enrollment_id,kind,$7,$8 FROM queued",
+        [
+            id.into(),
+            payload.into(),
+            expires_at.into(),
+            user_id.into(),
+            enrollment_id.into(),
+            message.kind.into(),
+            message.channel.into(),
+            recipient.into(),
+        ],
+    ))
+    .await?;
     Ok(id)
 }
 
@@ -130,7 +137,7 @@ pub async fn enqueue_verification<C: ConnectionTrait>(
     pero_utils::encode::append_query_param(&mut link, "nonce", &verification.nonce);
     enqueue(
         db,
-        user_id,
+        Owner::User(user_id),
         &Notification {
             channel,
             kind: "verify_contact",

@@ -62,12 +62,19 @@ pub async fn revoke_authorization(
         .await?
         .ok_or(ManagementError::Invalid("not_found"))?;
     // Match grant issuance's app -> access -> user -> grant lock order.
-    user_app_access::Entity::find_by_id((user_id, app_id))
-        .lock_exclusive()
-        .one(&txn)
-        .await?;
+    super::access::lock_user_app_access(&txn, user_id, app_id).await?;
     lock_account_session(&txn, session, config).await?;
     SessionService::revoke_app_grants(&txn, app_id, Some(user_id), "consent_revoked").await?;
+    delete_app_consents(&txn, user_id, app_id).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn delete_app_consents(
+    txn: &sea_orm::DatabaseTransaction,
+    user_id: Uuid,
+    app_id: Uuid,
+) -> Result<(), sea_orm::DbErr> {
     let clients = oauth_clients::Entity::find()
         .select_only()
         .column(oauth_clients::Column::Id)
@@ -76,9 +83,8 @@ pub async fn revoke_authorization(
     user_consents::Entity::delete_many()
         .filter(user_consents::Column::UserId.eq(user_id))
         .filter(user_consents::Column::ClientId.in_subquery(clients))
-        .exec(&txn)
+        .exec(txn)
         .await?;
-    txn.commit().await?;
     Ok(())
 }
 
@@ -271,13 +277,17 @@ pub async fn leave_app(
     if app.system {
         return Err(ManagementError::Invalid("system_app_protected"));
     }
+    // An explicit withdrawal survives expiry or loss of the last group grant.
     let access = super::access::lock_user_app_access(&txn, session.user_id, app_id).await?;
     lock_account_session(&txn, session, &state.config.sso).await?;
-    if !access.is_some_and(|access| access.status == CommonStatus::Active) {
+    let Some(access) = access else {
         return Ok(());
+    };
+    if !super::access::blocked(&access) {
+        super::access::revoke_explicit(&txn, session.user_id, app_id, "membership_withdrawn")
+            .await?;
     }
-    super::access::revoke_explicit(&txn, session.user_id, app_id, "membership_withdrawn").await?;
-    super::security::execute(&txn,"DELETE FROM user_consents WHERE user_id=$1 AND client_id IN (SELECT id FROM oauth_clients WHERE app_id=$2)",vec![session.user_id.into(),app_id.into()]).await?;
+    delete_app_consents(&txn, session.user_id, app_id).await?;
     super::security::execute(&txn,"INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status) SELECT id,username,'membership_withdrawn',$2,'success',200 FROM users WHERE id=$1",vec![session.user_id.into(),app_id.to_string().into()]).await?;
     txn.commit().await?;
     Ok(())
@@ -293,19 +303,14 @@ pub async fn close_account(
     super::admin::lock_policy(&txn).await?;
     // A concurrent organization creation must commit before the last-owner check.
     super::tenant_policy::lock_creator_creation(&txn, session.user_id).await?;
-    let access = user_app_access::Entity::find()
-        .filter(user_app_access::Column::UserId.eq(session.user_id))
-        .all(&txn)
-        .await?;
-    let mut app_ids = access.iter().map(|a| a.app_id).collect::<Vec<_>>();
-    app_ids.sort();
-    for id in app_ids {
-        apps::Entity::find_by_id(id).lock_shared().one(&txn).await?;
-        user_app_access::Entity::find_by_id((session.user_id, id))
-            .lock_exclusive()
-            .one(&txn)
-            .await?;
-    }
+    // Take app and grant locks in issuance order in a single round trip.
+    super::security::execute(
+        &txn,
+        "SELECT a.id FROM apps a JOIN user_app_access u ON u.app_id=a.id
+         WHERE u.user_id=$1 ORDER BY a.id FOR SHARE OF a FOR UPDATE OF u",
+        vec![session.user_id.into()],
+    )
+    .await?;
     let user = lock_recent_account_session(&txn, session, &state.config.sso).await?;
     if super::security::role(&txn, session.user_id)
         .await?
@@ -346,11 +351,26 @@ pub async fn close_account(
     super::security::execute(
         &txn,
         "UPDATE tenant_invitations SET status='revoked'
-         WHERE status='pending' AND (invited_by=$1 OR email=$2::citext)",
-        vec![user.id.into(), email.into()],
+         WHERE status='pending' AND (invited_by=$1 OR invitee_id=$1)",
+        vec![user.id.into()],
     )
     .await?;
-    super::security::execute(&txn,"UPDATE user_app_access SET status='disabled',token_version=token_version+1,updated_at=now() WHERE user_id=$1",vec![user.id.into()]).await?;
+    super::security::execute(
+        &txn,
+        "WITH removed AS (DELETE FROM access_group_members WHERE user_id=$1 RETURNING group_id)
+        UPDATE access_groups SET revision=revision+1 WHERE id IN(SELECT group_id FROM removed)",
+        vec![user.id.into()],
+    )
+    .await?;
+    super::security::execute(
+        &txn,
+        "UPDATE user_app_access SET status='disabled',admission_origin='explicit',
+             direct_source=NULL,direct_granted_at=NULL,direct_expires_at=NULL,explicit_until=NULL,
+             organization_activated=false,token_version=token_version+1,updated_at=now()
+         WHERE user_id=$1",
+        vec![user.id.into()],
+    )
+    .await?;
     super::security::execute(
         &txn,
         "DELETE FROM application_access_requests WHERE user_id=$1",
@@ -408,14 +428,11 @@ pub async fn set_app_mfa(
         .one(&txn)
         .await?
         .ok_or(ManagementError::Invalid("not_found"))?;
-    if app.system || app.status != crate::db::enums::CommonStatus::Active {
+    if app.system || app.status != CommonStatus::Active {
         return Err(ManagementError::Invalid("forbidden"));
     }
-    let access = user_app_access::Entity::find_by_id((session.user_id, app_id))
-        .lock_exclusive()
-        .one(&txn)
+    let access = super::access::lock_active_grant(&txn, session.user_id, app_id)
         .await?
-        .filter(|a| a.status == crate::db::enums::CommonStatus::Active)
         .ok_or(ManagementError::Invalid("forbidden"))?;
     lock_recent_account_session(&txn, session, &state.config.sso).await?;
     if required && !super::security::mfa_enabled(&txn, session.user_id).await? {

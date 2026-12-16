@@ -1,3 +1,4 @@
+import { AccessGroups, GroupDetail } from "./access-groups";
 import { DashboardOverview, ApprovalQueue } from "./dashboard";
 import {
   Enrollment,
@@ -56,6 +57,10 @@ export function PageContent({
       return <Enrollment data={data} mutate={mutate} />;
     case "EnrollmentAdminView":
       return <EnrollmentAdmin data={data} {...actions} />;
+    case "AccessGroupsView":
+      return <AccessGroups data={data} {...actions} />;
+    case "AccessGroupDetailView":
+      return <GroupDetail key={data.id} data={data} {...actions} />;
     case "AppMembersView":
       return <AppMembers data={data} {...actions} />;
     case "AdmissionView":

@@ -131,7 +131,9 @@ pub fn app_query(
         sea_orm::Condition::any()
             .add(sso_sessions::Column::MfaVerifiedAt.is_not_null())
             .add(Expr::cust_with_values(
-                "EXISTS (SELECT 1 FROM apps a JOIN user_app_access u ON u.app_id=a.id WHERE a.id = $1 AND u.user_id=sso_sessions.user_id AND NOT a.system AND NOT u.require_mfa)",
+                "EXISTS (SELECT 1 FROM apps a JOIN effective_user_app_access u ON u.app_id=a.id
+                         WHERE a.id=$1 AND u.user_id=sso_sessions.user_id AND NOT a.system
+                           AND u.status='active' AND NOT u.require_mfa)",
                 [app_id],
             )),
     )

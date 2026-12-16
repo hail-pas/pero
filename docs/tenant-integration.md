@@ -47,7 +47,7 @@ SSO 会话只关联用户；切换空间必须重新授权，Refresh Token 不�
 | POST | `/tenants` | 提交 `{name, slug}` 创建组织，成功返回 HTTP 201 和 `{"id":"<tenant-uuid>"}` |
 | GET | `/tenants/{id}` | 获取当前组织信息 |
 | GET | `/tenants/{id}/members` | 分页列出有效成员。可传 `member_page`（从 1 开始）和 `member_q`（用户名或昵称），每页 20 人。返回 `rows`、`total`、`page`、`total_pages` 和 `q` |
-| GET / POST | `/tenants/{id}/invitations` | 查看最近 100 条邀请 / 邀请成员：`{email,role}` |
+| GET / POST | `/tenants/{id}/invitations` | 查看最近 100 条邀请（含受邀用户名 `username`） / 提交 `{user_id, role}` 邀请已有用户 |
 | POST | `/tenants/{id}/invitations/{invitation}/revoke` | 撤销待接受邀请 |
 | POST | `/tenants/{id}/members/{user}` | 提交 `{action}` 改变角色或移除成员，值为 `owner`、`admin`、`member` 或 `remove`，仍受操作者的治理权限限制 |
 | POST | `/tenants/{id}/rename` | 修改组织名称：`{name}` |
@@ -110,4 +110,8 @@ Owner 可在 `/account/tenants/{id}` 查看组织适用的应用，对 `organiza
 
 ## 注册与邀请接入
 
-业务应用调用成员邀请接口时，Pero 从已验证的 Access Token 记录来源客户端。接受邀请后，应用可通过来源客户端的 `login_uri` 和返回的 `tenant_id` 发起新授权。授权时会校验组织成员资格与应用准入。回跳及重试流程见 [注册与邀请接入](registration-invitation-design.md)。
+业务应用可通过[按用户名查找和下拉搜索](account-lifecycle-sync.md#按用户名查找和下拉搜索)选择本应用可见的有效账户。将所选账户的 `sub`（用户 UUID）作为 `user_id`，向 `POST /api/tenants/{id}/invitations` 提交 `{"user_id":"<用户 UUID>","role":"member"}`。只有 Owner 可将 `role` 设为 `admin`。缺少 `user_id` 时返回 HTTP 422。
+
+邀请绑定受邀用户 ID，受邀人可在个人中心「我的申请与邀请」中直接接受，完成后留在个人中心。配置了可用通知渠道时，优先投递至已验证邮箱，其次使用已验证手机号。没有可用渠道或已验证联系方式时，仅生成站内邀请。
+
+业务应用调用成员邀请接口时，Pero 从已验证的 Access Token 记录来源客户端。通过通知链接接受邀请后，应用可通过来源客户端的 `login_uri` 和返回的 `tenant_id` 发起新授权。授权时会校验组织成员资格与应用准入。回跳及重试流程见 [注册与邀请接入](registration-invitation-design.md)。

@@ -371,6 +371,13 @@ impl<'a> OAuthService<'a> {
         {
             return Err(OAuthError::InteractionRequired);
         }
+        let expires_at = tenant
+            .as_ref()
+            .and_then(|t| t.access_until)
+            .map_or(expires_at, |end| end.min(expires_at));
+        if expires_at <= OffsetDateTime::now_utc() {
+            return Err(OAuthError::AccessDenied);
+        }
         auth_code::create(
             &txn,
             auth_code::CreateParams {
@@ -415,13 +422,13 @@ impl<'a> OAuthService<'a> {
             .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?;
         }
         if opened_access {
-            super::access::record_explicit_grant(
+            super::access::record_grant(
                 &txn,
                 session.user_id,
                 auth_request.app_id,
                 session.user_id,
-                "app_access_granted",
-                serde_json::json!({ "source": "super_admin_oauth" }),
+                super::access::GrantSource::SuperAdmin,
+                None,
             )
             .await
             .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?;

@@ -99,6 +99,7 @@ pub struct AccessTokenParams<'a> {
     pub tenant_kind: Option<String>,
     pub tenant_version: Option<i64>,
     pub tenant_member_version: Option<i64>,
+    pub issued_at: i64,
     pub ttl_seconds: i64,
     pub session_id: Option<&'a str>,
     pub tenant_id: Option<&'a str>,
@@ -109,7 +110,7 @@ pub fn sign_access_token_with_key(
     params: &AccessTokenParams<'_>,
     key: &EncodingKey,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let now = params.issued_at;
     let claims = AccessTokenClaims {
         iss: params.issuer.to_owned(),
         sub: params.user_id.to_owned(),
@@ -145,6 +146,7 @@ pub struct IdTokenParams<'a> {
     pub at_hash: Option<&'a str>,
     pub c_hash: Option<&'a str>,
     pub user: &'a IdTokenUser,
+    pub issued_at: i64,
     pub ttl_seconds: i64,
     pub session_id: Option<&'a str>,
     pub kid: Option<&'a str>,
@@ -161,7 +163,7 @@ pub fn sign_id_token_with_key(
     params: &IdTokenParams<'_>,
     key: &EncodingKey,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let now = params.issued_at;
     let claims = IdTokenClaims {
         iss: params.issuer.to_owned(),
         sub: params.user_id.to_owned(),

@@ -14,7 +14,7 @@
 
 ## 初始基线与后续升级
 
-首次部署在空库执行 `001_init.sql`，验收通过后，`schema_migrations` 中只有这一条记录。迁移完成后，全局注册策略为仅限邀请（`invite_only`），应用列表为空。bootstrap 随后创建本地身份源、签名密钥和首个超级管理员。
+首次部署在空库执行 `001_init.sql`，组织邀请、用户组和限期授权均包含在初始结构中。迁移完成后，全局注册策略为仅限邀请（`invite_only`），应用列表为空。bootstrap 随后创建本地身份源、签名密钥和首个超级管理员。
 
 基线将 `pgcrypto` 和 `citext` 安装在数据库的 `public` schema，应用表位于当前 schema。使用自定义 `search_path` 时，将应用 schema 放在 `public` 之前。
 

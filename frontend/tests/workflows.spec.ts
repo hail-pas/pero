@@ -13,6 +13,10 @@ for (const kind of ["apps", "providers"] as const) {
             name: "Original",
             kind: "oidc",
             issuer: "https://issuer.example.test",
+            end_session_endpoint: "https://issuer.example.test/logout",
+            authorization_endpoint: "https://issuer.example.test/authorize",
+            token_endpoint: "https://issuer.example.test/token",
+            jwks_uri: "https://issuer.example.test/keys",
             client_id: "client-1",
             userinfo_endpoint: "https://issuer.example.test/userinfo",
           };
@@ -651,6 +655,7 @@ test("dashboard approval counts refresh and link to the existing review queues",
     ...base,
     app_id: "app-1",
     app_name: "内部应用",
+    app_status: "active",
     system: false,
     page: 1,
     total_pages: 1,
@@ -718,6 +723,9 @@ test("dashboard approval counts refresh and link to the existing review queues",
   await expect(page).toHaveURL(/\/members#pending-approvals$/);
   await expect(page.getByText("待审访问申请")).toBeInViewport();
   await page.getByRole("button", { name: "批准", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "允许 applicant 访问「内部应用」",
+  );
   await page.getByRole("dialog").getByRole("button", { name: "确认" }).click();
   await expect(approvalLink(2)).toBeVisible();
 
@@ -848,7 +856,7 @@ test("app details issue account links scoped to the application", async ({
   );
   await page.goto(path);
   await page.getByRole("button", { name: "邀请开户" }).click();
-  const editor = page.getByRole("dialog", { name: "邀请开户" });
+  const editor = page.getByRole("dialog", { name: "邀请开户 · App" });
   await editor
     .getByRole("checkbox", { name: "允许此邀请超出域名限制" })
     .check();
@@ -877,6 +885,7 @@ test("approval filtering, rejection reasons and owner progress use the expected 
       data: {
         ...base,
         ...progress,
+        app_name: "内部应用",
         policy: {
           id: "app-1",
           app_id: "app-1",
@@ -911,6 +920,7 @@ test("approval filtering, rejection reasons and owner progress use the expected 
           {
             id: "invite-1",
             tenant_name: "设计组织",
+            role: "member",
             status: "pending",
             expires_at: "2026-12-10T12:00:00Z",
           },
@@ -933,7 +943,7 @@ test("approval filtering, rejection reasons and owner progress use the expected 
       return container.scrollWidth - container.clientWidth;
     }),
   ).toBe(0);
-  await page.getByLabel("搜索邮箱或应用").fill("member");
+  await page.getByLabel("搜索邮箱、手机号、应用或用户组").fill("member");
   await page.getByRole("button", { name: "查询", exact: true }).click();
   await expect(page).toHaveURL(/app=app-1&q=member/);
   expect(new URL(page.url()).searchParams.has("page")).toBeFalsy();
@@ -957,6 +967,15 @@ test("approval filtering, rejection reasons and owner progress use the expected 
   await expect(
     page.getByRole("table", { name: "组织邀请" }).getByText("待接受"),
   ).toBeVisible();
+  await page.getByRole("button", { name: "接受邀请" }).click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "确认以成员身份加入「设计组织」",
+  );
+  const accepted = page.waitForRequest((r) => r.method() === "POST");
+  await page.getByRole("dialog").getByRole("button", { name: "确认" }).click();
+  expect((await accepted).url()).toContain(
+    "/account/invitations/invite-1/accept",
+  );
   const continued = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "继续办理", exact: true }).click();
   expect((await continued).url()).toContain("/account/enrollments/request-1");
@@ -971,6 +990,7 @@ test("enrollment dialogs update their labels and instructions when another tab c
       data: {
         ...base,
         ...progress,
+        app_name: null,
         rows: [
           ...progress.rows,
           {
@@ -981,8 +1001,7 @@ test("enrollment dialogs update their labels and instructions when another tab c
           },
         ],
         policy: {
-          id: "app-1",
-          app_id: "app-1",
+          app_id: null,
           mode: "self_service",
           domains: [],
           approval_required: true,
@@ -995,6 +1014,9 @@ test("enrollment dialogs update their labels and instructions when another tab c
     },
   });
   await page.goto("/dashboard/registration");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+    "平台注册与邀请",
+  );
   await page.getByRole("button", { name: "切换语言" }).click();
   await page.getByRole("menuitem", { name: /English/ }).click();
   await page.getByRole("button", { name: "Get activation link" }).click();
@@ -1071,14 +1093,22 @@ test("members, audit details and account selection render their actions", async 
     const params = new URL(request.url()).searchParams;
     const pageNumber = Number(params.get("page") || 1);
     const member =
-      pageNumber === 1
-        ? { user_id: "user-2", username: "other-member", status: "active" }
-        : {
-            user_id: "user-1",
-            username: "member",
-            nickname: "成员",
-            status: "active",
-          };
+      params.get("status") === "none"
+        ? {
+            user_id: "user-3",
+            username: "expired-member",
+            status: "disabled",
+            access: { origin: "none", groups: [], revision: 2 },
+          }
+        : pageNumber === 1
+          ? { user_id: "user-2", username: "other-member", status: "active" }
+          : {
+              user_id: "user-1",
+              username: "member",
+              nickname: "成员",
+              status: "active",
+              access: { origin: "explicit", groups: [], revision: 3 },
+            };
     return route.fulfill({
       json: {
         view: "AppMembersView",
@@ -1086,6 +1116,7 @@ test("members, audit details and account selection render their actions", async 
           ...base,
           app_id: "app-1",
           app_name: "内部应用",
+          app_status: "active",
           system: false,
           page: pageNumber,
           total_pages: accessRevoked ? 1 : 2,
@@ -1100,10 +1131,20 @@ test("members, audit details and account selection render their actions", async 
     members.getByRole("columnheader", { name: "状态" }),
   ).toBeVisible();
   await page.getByLabel("完整用户名").fill("another");
+  const expiry = page.locator('input[name="expires_at"]');
+  await expiry.focus();
+  await page.keyboard.type("12");
+  await page.getByRole("button", { name: "授予访问资格", exact: true }).click();
+  await expect(expiry).toHaveAccessibleDescription(
+    "请填写完整有效的日期和时间。",
+  );
+  await expiry.fill("2035-01-01T10:00");
   const granted = page.waitForRequest((r) => r.method() === "POST");
   await page.getByRole("button", { name: "授予访问资格", exact: true }).click();
-  expect(new URLSearchParams((await granted).postData()!).get("username")).toBe(
-    "another",
+  const grant = new URLSearchParams((await granted).postData()!);
+  expect(grant.get("username")).toBe("another");
+  expect(grant.get("expires_at")).toBe(
+    await page.evaluate(() => new Date("2035-01-01T10:00").toISOString()),
   );
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(
@@ -1121,11 +1162,18 @@ test("members, audit details and account selection render their actions", async 
   await dialog.getByRole("button", { name: "确认" }).click();
   const revocation = new URLSearchParams((await revoked).postData()!);
   expect(revocation.get("user_id")).toBe("user-1");
+  expect(revocation.get("access_revision")).toBe("3");
   expect(revocation.get("username")).toBeNull();
   await expect(page).toHaveURL(/\/members\?status=active&page=1$/);
   await expect(
     members.getByRole("rowheader", { name: "other-member" }),
   ).toBeVisible();
+  await page.goto(`${membersPath}?status=none`);
+  await expect(members.getByRole("button", { name: "重新授予" })).toBeVisible();
+  await expect(members.getByRole("button", { name: "禁止访问" })).toBeVisible();
+  await expect(members.getByRole("button", { name: "恢复访问" })).toHaveCount(
+    0,
+  );
   await page.goto("/dashboard/audit/event-1");
   await expect(page.getByText('"旧名称"')).toBeVisible();
   await expect(page.getByText('"新名称"')).toBeVisible();
@@ -1528,6 +1576,62 @@ test("permission assignment checks dependencies and submits explicit application
   await expect(assignment).toBeFocused();
 });
 
+test("organization invitations require a selection and submit only the user ID and role", async ({
+  page,
+}) => {
+  const path = "/account/tenants/org";
+  await mock(page, {
+    [path]: {
+      view: "TenantDetailView",
+      data: {
+        ...base,
+        tenant: {
+          id: "org",
+          name: "设计组织",
+          kind: "organization",
+          role: "owner",
+          status: "active",
+          max_members: 20,
+        },
+        members: { rows: [], page: 1, total_pages: 1, q: "" },
+        member_count: 1,
+        apps: [],
+        invitations: [],
+        can_invite: true,
+      },
+    },
+  });
+  await page.route("**/org/invitees", (route) => {
+    const params = new URLSearchParams(route.request().postData()!);
+    expect(params.get("csrf_token")).toBe("csrf-test");
+    const users =
+      params.get("q") === "ali" ? [{ id: "u1", username: "alice" }] : [];
+    return route.fulfill({ json: { code: 0, data: { users } } });
+  });
+  await page.goto(path);
+  await page.getByRole("button", { name: "邀请成员" }).click();
+  const dialog = page.getByRole("dialog");
+  const search = dialog.getByRole("combobox", { name: "搜索并选择用户" });
+  const submit = dialog.getByRole("button", { name: "确认发送邀请" });
+  await search.fill("ali");
+  await expect(submit).toBeDisabled();
+  await page.getByRole("option", { name: "alice" }).click();
+  await expect(submit).toBeEnabled();
+  await search.fill("alice@example.test");
+  await expect(submit).toBeDisabled();
+  await search.fill("ali");
+  await page.getByRole("option", { name: "alice" }).click();
+  const sent = page.waitForRequest((r) => r.url().endsWith("/org/invitations"));
+  await submit.click();
+  expect(
+    Object.fromEntries(new URLSearchParams((await sent).postData()!)),
+  ).toEqual({
+    user_id: "u1",
+    role: "member",
+    csrf_token: "csrf-test",
+  });
+});
+
 test("administrator roles require a searched user and expose removal as an action", async ({
   page,
 }) => {
@@ -1589,7 +1693,10 @@ test("administrator roles require a searched user and expose removal as an actio
   await page.getByRole("button", { name: "保存更改", exact: true }).click();
   expect(
     Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toMatchObject({ username: "alice", role: "admin" });
+  ).toEqual({ user_id: "user-2", role: "admin", csrf_token: "csrf-test" });
+  await expect(
+    page.getByRole("combobox", { name: "搜索并选择用户" }),
+  ).toHaveValue("");
   await page
     .getByRole("textbox", { name: "搜索用户名", exact: true })
     .fill("operator");
@@ -1632,6 +1739,12 @@ test("provider presets remain editable and switching clears protocol settings wh
   };
   await choose("Google");
   await expect(issuer).not.toBeVisible();
+  await clientId.fill("client-from-console");
+  await choose("Microsoft Entra ID");
+  await page.getByRole("textbox", { name: "目录（租户）ID" }).fill("common");
+  await page.getByRole("button", { name: "保存更改" }).click();
+  await expect(page.getByRole("alert")).toContainText("格式为 GUID");
+  await choose("Google");
   await expect(clientId).toHaveAccessibleDescription(/服务商应用控制台/);
   await expect(
     page.getByRole("checkbox", { name: "启用此身份提供方" }),
@@ -1726,4 +1839,154 @@ test("provider presets remain editable and switching clears protocol settings wh
     scopes: "openid,profile,email",
     settings: "{}",
   });
+});
+
+test("group invitations use the shared delivery form and explain automatic membership", async ({
+  page,
+}) => {
+  const path = "/dashboard/groups/engineering";
+  const link = "https://sso.example.test/sso/register?token=group";
+  await mock(page, {
+    [path]: {
+      view: "AccessGroupDetailView",
+      data: {
+        ...base,
+        id: "engineering",
+        name: "研发组",
+        status: "active",
+        invitation_domains: ["example.test"],
+        rows: [],
+        page: 1,
+        total_pages: 1,
+      },
+    },
+    "/sso/register": {
+      view: "EnrollmentView",
+      data: {
+        ...base,
+        mode: "invite_only",
+        status: "ready",
+        group_invitation: true,
+        email: "new@example.test",
+        flow: "registration",
+      },
+    },
+  });
+  await page.route("**/dashboard/invitations", (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: { secret: link, purpose: "invitation_activation" },
+      },
+    }),
+  );
+  await page.goto(path);
+  await page.getByRole("button", { name: "创建邀请" }).click();
+  const dialog = page.getByRole("dialog", { name: "创建邀请 · 研发组" });
+  await dialog.getByRole("combobox", { name: "交付方式" }).click();
+  await page.getByRole("option", { name: "手动分享链接（指定邮箱）" }).click();
+  await dialog.getByLabel("邀请邮箱").fill("new@example.test");
+  const submitted = page.waitForRequest(
+    (r) => r.method() === "POST" && r.url().endsWith("/dashboard/invitations"),
+  );
+  await dialog.getByRole("button", { name: "创建邀请" }).click();
+  expect(
+    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
+  ).toEqual({
+    group: "engineering",
+    delivery: "manual",
+    email: "new@example.test",
+    reason: "",
+    csrf_token: base.csrf_token,
+  });
+  await expect(page.getByLabel("激活链接", { exact: true })).toHaveValue(link);
+  await page.goto("/sso/register");
+  await expect(
+    page.getByText("创建账号后，你将自动加入受邀用户组。"),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "创建账号" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "登录已有账户" })).toHaveCount(0);
+});
+
+test("group membership changes preview the remaining access before committing", async ({
+  page,
+}) => {
+  const path = "/dashboard/groups/engineering";
+  let revision = 1;
+  let reason = "转岗";
+  await mock(page, {});
+  await page.route("**" + path, async (route) => {
+    const request = route.request();
+    if (!request.headers().accept?.includes("application/json"))
+      return route.continue();
+    if (request.method() === "GET") {
+      return route.fulfill({
+        json: {
+          view: "AccessGroupDetailView",
+          data: {
+            ...base,
+            id: "engineering",
+            name: "研发组",
+            code: "dev",
+            status: "active",
+            page: 1,
+            total_pages: 1,
+            revision,
+            rows:
+              revision === 1
+                ? [{ id: "u", name: "alice", expires_at: null }]
+                : [],
+          },
+        },
+      });
+    }
+    const body = new URLSearchParams(request.postData()!);
+    expect(body.get("csrf_token")).toBe(base.csrf_token);
+    const change = JSON.parse(body.get("change")!);
+    if (change.action === "disable") {
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: { preview_digest: "disable", revoked_invitations: 2 },
+        },
+      });
+    }
+    expect(change).toMatchObject({
+      action: "remove_member",
+      ids: ["u"],
+      revision: 1,
+      reason,
+    });
+    if (!change.preview_digest) {
+      const before = [{ username: "alice", app: "Wiki", origin: "explicit" }];
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: { preview_digest: "preview", before, after: before },
+        },
+      });
+    }
+    expect(change.preview_digest).toBe("preview");
+    revision++;
+    return route.fulfill({ json: { code: 0 } });
+  });
+  await page.goto(path);
+  const remove = page.getByRole("button", { name: "移除", exact: true });
+  const preview = page.getByRole("button", { name: "预览变更" });
+  await remove.click();
+  await page.getByLabel("备注（选填）").fill(reason);
+  await preview.click();
+  await expect(page.getByText("备注 · 转岗")).toBeVisible();
+  await page.getByRole("button", { name: "取消" }).click();
+  reason = "";
+  await remove.click();
+  await preview.click();
+  await expect(page.getByText("alice · Wiki")).toBeVisible();
+  await expect(page.getByText(/^备注/)).toHaveCount(0);
+  await page.getByRole("button", { name: "确认变更" }).click();
+  await expect(page.getByText("alice", { exact: true })).toHaveCount(0);
+  expect(revision).toBe(2);
+  await page.getByRole("button", { name: "停用", exact: true }).click();
+  await preview.click();
+  await expect(page.getByText(/将撤销 2 份未完成的邀请/)).toBeVisible();
 });

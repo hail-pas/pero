@@ -84,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let graceful_timeout = Duration::from_secs(app_config.server.graceful_shutdown_timeout_secs);
 
     let state = AppState::new(app_config, db, cache, http_client);
+    let expiry_handle = user_center::task::access_expiry::start(state.clone());
     let delivery_handle = user_center::service::notify::start_delivery_task(state.clone());
     let sync_handle = user_center::service::account_sync::start(state.clone());
     let logout_handle = user_center::service::backchannel::start(state.clone());
@@ -115,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     sync_handle.abort();
     logout_handle.abort();
+    expiry_handle.abort();
     delivery_handle.abort();
     cleanup_handle.abort();
     let shutdown = async {

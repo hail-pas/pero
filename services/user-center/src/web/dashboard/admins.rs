@@ -23,7 +23,7 @@ struct Row {
 #[derive(Deserialize)]
 pub struct Input {
     csrf_token: String,
-    username: String,
+    user_id: Uuid,
     role: String,
 }
 #[derive(Default, Deserialize)]
@@ -49,8 +49,17 @@ pub async fn search_users(
     if q.is_empty() {
         return axum::Json(serde_json::json!({"users":[]})).into_response();
     }
-    match User::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT id,username::text FROM users WHERE id<>$2 AND deleted_at IS NULL AND status='active' AND strpos(lower(username::text),lower($1))>0 ORDER BY username LIMIT 20", [q.into(), admin.user.id.into()])).all(&state.db).await {
+    match User::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT id,username::text FROM users
+         WHERE id<>$2 AND deleted_at IS NULL AND status='active'
+           AND strpos(lower(username::text),lower($1))>0
+         ORDER BY (lower(username::text)=lower($1)) DESC,username LIMIT 20",
+        [q.into(), admin.user.id.into()],
+    ))
+    .all(&state.db)
+    .await
+    {
         Ok(users) => axum::Json(serde_json::json!({"users":users})).into_response(),
         Err(e) => util::dependency_error(e),
     }
@@ -121,15 +130,21 @@ pub async fn update(
     if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
         return r;
     }
-    util::management_response(
-        crate::service::admin::update_role(
-            &state.db,
-            &admin.actor(&state),
-            &input.username,
-            &input.role,
-        )
-        .await,
+    let result = crate::service::admin::update_role(
+        &state.db,
+        &admin.actor(&state),
+        input.user_id,
+        &input.role,
     )
+    .await;
+    (
+        axum::Extension(super::audit::ResolvedTarget(format!(
+            "/dashboard/admins/{}",
+            input.user_id
+        ))),
+        util::management_response(result),
+    )
+        .into_response()
 }
 
 pub async fn catalog() -> Response {

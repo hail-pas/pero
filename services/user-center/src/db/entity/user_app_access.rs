@@ -14,6 +14,13 @@ pub struct Model {
     pub status: CommonStatus,
     pub admission_origin: String,
     pub token_version: i64,
+    pub direct_source: Option<String>,
+    pub direct_granted_at: Option<TimeDateTimeWithTimeZone>,
+    pub direct_expires_at: Option<TimeDateTimeWithTimeZone>,
+    pub explicit_until: Option<TimeDateTimeWithTimeZone>,
+    pub reminder_id: Option<Uuid>,
+    pub access_revision: i64,
+    pub organization_activated: bool,
     #[serde(default)]
     pub require_mfa: bool,
     pub created_at: TimeDateTimeWithTimeZone,

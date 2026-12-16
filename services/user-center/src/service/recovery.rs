@@ -115,7 +115,7 @@ pub async fn request(
     pero_utils::encode::append_query_param(&mut link, "token", &token);
     super::notify::enqueue(
         &txn,
-        user.id,
+        super::notify::Owner::User(user.id),
         &super::notify::Notification {
             channel,
             kind: "reset_password",

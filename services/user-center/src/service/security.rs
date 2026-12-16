@@ -275,7 +275,7 @@ pub async fn notify<C: ConnectionTrait>(
         if let Some(to) = to.filter(|_| verified) {
             super::notify::enqueue(
                 db,
-                user.id,
+                super::notify::Owner::User(user.id),
                 &super::notify::Notification {
                     channel,
                     kind,

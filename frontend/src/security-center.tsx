@@ -5,7 +5,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AdminPermissions } from "./admin-permissions";
 import {
   Alert,
-  Autocomplete,
   Box,
   Button,
   MenuItem,
@@ -28,15 +27,10 @@ import {
 } from "./shared";
 import { DataList, ListIdentity } from "./components/data-list";
 import { Label } from "./components/label";
-import type { ViewDataMap } from "./contracts";
+import { UserPicker, type UserLookup } from "./components/user-picker";
+import type { ViewDataMap, UserOption } from "./contracts";
 import { t, useLocale } from "./i18n";
-import {
-  errorText,
-  fetchApi,
-  readJson,
-  RequestError,
-  requestErrorText,
-} from "./api";
+import { errorText, fetchApi, readJson, RequestError } from "./api";
 
 export function isStandaloneSecurity(
   pathname: string,
@@ -431,6 +425,23 @@ export function SecurityCenter({
   );
   return standalone ? <AuthLayout wide>{content}</AuthLayout> : content;
 }
+const searchAdmins: UserLookup = async (query, signal) => {
+  const response = await fetchApi(
+    `/dashboard/admins/users?q=${encodeURIComponent(query)}`,
+    { signal },
+  );
+  if (!response.ok) throw new RequestError(String(response.status));
+  const result = await readJson(response);
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !("users" in result) ||
+    !Array.isArray(result.users)
+  )
+    throw new RequestError("invalid_response");
+  return result.users;
+};
+
 export function AdminRoles({
   data,
   mutate,
@@ -441,55 +452,8 @@ export function AdminRoles({
   const [editing, setEditing] = useState<Record<string, HTMLButtonElement>>({});
   const returnFocus = useRef<HTMLButtonElement | null>(null);
   const [query, setQuery] = useState(params.get("q") || "");
-  const [search, setSearch] = useState("");
-  const [options, setOptions] = useState<{ id: string; username: string }[]>(
-    [],
-  );
-  const [selected, setSelected] = useState<{
-    id: string;
-    username: string;
-  } | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState<{ cause: unknown }>();
+  const [selected, setSelected] = useState<UserOption | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    setOptions([]);
-    setSearchError(undefined);
-    if (!search.trim() || selected?.username === search) {
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    const timer = setTimeout(async () => {
-      try {
-        const response = await fetchApi(
-          `/dashboard/admins/users?q=${encodeURIComponent(search.trim())}`,
-          {
-            signal: controller.signal,
-          },
-        );
-        if (!response.ok) throw new RequestError(String(response.status));
-        const result = await readJson(response);
-        if (
-          !result ||
-          typeof result !== "object" ||
-          !("users" in result) ||
-          !Array.isArray(result.users)
-        )
-          throw new RequestError("invalid_response");
-        if (!controller.signal.aborted) setOptions(result.users);
-      } catch (cause) {
-        if (!controller.signal.aborted) setSearchError({ cause });
-      } finally {
-        if (!controller.signal.aborted) setSearching(false);
-      }
-    }, 300);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [search, selected]);
   useLayoutEffect(() => {
     returnFocus.current?.focus();
     returnFocus.current = null;
@@ -597,7 +561,7 @@ export function AdminRoles({
                   ask(
                     "移除管理员",
                     "/dashboard/admins",
-                    { username: row.username, role: "remove" },
+                    { user_id: row.user_id, role: "remove" },
                     () =>
                       t("确认移除 {{0}} 的管理员权限？", { "0": row.username }),
                   )
@@ -629,39 +593,20 @@ export function AdminRoles({
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           {t("不能修改自己的管理员角色，请由其他超级管理员操作。")}
         </Typography>
-        <Autocomplete
-          options={options}
-          value={selected}
-          inputValue={search}
-          loading={searching}
-          disabled={busy}
-          filterOptions={(values) => values}
-          getOptionLabel={(user) => user.username}
-          getOptionDisabled={(user) => user.id === data.current_user_id}
-          isOptionEqualToValue={(a, b) => a.id === b.id}
-          onInputChange={(_, value, reason) => {
-            setSearch(value);
-            if (reason === "input") setSelected(null);
-          }}
-          onChange={(_, value) => setSelected(value)}
-          noOptionsText={t(search.trim() ? "无匹配用户" : "输入用户名搜索")}
-          loadingText={t("正在搜索…")}
-          renderInput={(props) => (
-            <TextField
-              {...props}
-              label={t("搜索并选择用户")}
-              error={!!searchError}
-              helperText={
-                searchError
-                  ? requestErrorText(searchError.cause)
-                  : t("输入用户名搜索，仅可选择匹配的用户。")
-              }
-            />
-          )}
-          sx={{ maxWidth: 480, mb: 3 }}
-        />
         <Box sx={{ maxWidth: 480 }}>
+          <Box sx={{ mb: 3 }}>
+            <UserPicker
+              lookup={searchAdmins}
+              value={selected}
+              onChange={setSelected}
+              disabled={busy}
+              exclude={data.current_user_id}
+              label={t("搜索并选择用户")}
+              hint={t("输入用户名搜索，仅可选择匹配的用户。")}
+            />
+          </Box>
           <FieldsForm
+            key={selected?.id}
             fields={[
               {
                 name: "role",
@@ -676,12 +621,13 @@ export function AdminRoles({
             ]}
             disabled={!selected || selected.id === data.current_user_id}
             onBusyChange={setBusy}
-            submit={(v) =>
-              mutate("/dashboard/admins", {
+            submit={async (v) => {
+              await mutate("/dashboard/admins", {
                 ...v,
-                username: selected!.username,
-              })
-            }
+                user_id: selected!.id,
+              });
+              setSelected(null);
+            }}
           />
         </Box>
       </Panel>

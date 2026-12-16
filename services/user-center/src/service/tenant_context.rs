@@ -8,6 +8,8 @@ pub struct TenantContext {
     pub tenant_id: Uuid,
     pub tenant_kind: String,
     pub membership_role: String,
+    #[serde(skip)]
+    pub access_until: Option<time::OffsetDateTime>,
     pub tenant_version: i64,
     pub tenant_member_version: i64,
 }
@@ -23,13 +25,13 @@ const TENANT_ADMISSION: &str = "FROM tenants t
     JOIN tenant_members m ON m.tenant_id=t.id
     JOIN apps a ON a.id=$2
     JOIN users u ON u.id=m.user_id
+    LEFT JOIN app_access_terms ua ON ua.user_id=m.user_id AND ua.app_id=a.id
     WHERE m.user_id=$1 AND u.status='active' AND u.deleted_at IS NULL
       AND m.status='active' AND t.status='active' AND a.status='active'
       AND (a.tenant_mode='both' OR a.tenant_mode=t.kind)
       AND (t.kind='personal' OR a.organization_access='open'
            OR EXISTS (SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=a.id))
-      AND ($3 OR EXISTS (SELECT 1 FROM user_app_access ua
-           WHERE ua.app_id=a.id AND ua.user_id=m.user_id AND ua.status='active'
+      AND ($3 OR (ua.status='active'
              AND (ua.admission_origin='explicit' OR (ua.admission_origin='organization'
                   AND a.organization_auto_access AND t.kind='organization'))))";
 
@@ -88,7 +90,9 @@ async fn context<C: ConnectionTrait>(
         DbBackend::Postgres,
         format!(
             "SELECT t.id AS tenant_id,t.kind AS tenant_kind,m.role AS membership_role,
-                        t.auth_version AS tenant_version,m.auth_version AS tenant_member_version
+                        t.auth_version AS tenant_version,m.auth_version AS tenant_member_version,
+                        CASE WHEN t.kind='organization' AND a.organization_auto_access AND ua.organization_activated
+                             THEN NULL ELSE ua.explicit_until END AS access_until
                  {TENANT_ADMISSION} AND t.id=$4"
         ),
         [
@@ -154,10 +158,6 @@ pub(crate) async fn grant_context_is_current<C: ConnectionTrait>(
         .is_some_and(|app| app.system))
 }
 
-// Shared by OAuth admission and the account application list.
-// The outer query uses the app alias a and binds the user ID as $1.
-pub(crate) const AUTO_ELIGIBILITY: &str = "a.organization_auto_access AND a.tenant_mode IN ('organization','both') AND EXISTS (SELECT 1 FROM tenant_members m JOIN tenants t ON t.id=m.tenant_id WHERE m.user_id=$1 AND m.status='active' AND t.kind='organization' AND t.status='active' AND (a.organization_access='open' OR EXISTS(SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=a.id)))";
-
 /// Whether the user belongs to any currently admitted organization for this app.
 /// Explicitly disabled user-app grants are still authoritative.
 pub async fn auto_eligible<C: ConnectionTrait>(
@@ -165,9 +165,13 @@ pub async fn auto_eligible<C: ConnectionTrait>(
     user: Uuid,
     app: Uuid,
 ) -> Result<bool, DbErr> {
-    let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        format!("SELECT EXISTS(SELECT 1 FROM apps a WHERE a.id=$2 AND a.status='active' AND {AUTO_ELIGIBILITY}) AS eligible"),
-        [user.into(),app.into()])).await?;
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pero_organization_eligible($1,$2) AS eligible",
+            [user.into(), app.into()],
+        ))
+        .await?;
     row.ok_or(DbErr::Custom("missing eligibility result".into()))?
         .try_get("", "eligible")
 }

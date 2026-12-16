@@ -1,0 +1,107 @@
+//! Expiry is enforced on reads. This worker settles sessions, sync events and reminders.
+use crate::{
+    service::{admin, application_request, notify},
+    state::app::AppState,
+};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
+
+pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let delay = match run(&state).await {
+                Ok(true) => 1,
+                Ok(false) => 30,
+                Err(error) => {
+                    tracing::error!(%error, "Application access maintenance failed");
+                    30
+                }
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        }
+    })
+}
+
+pub async fn run(state: &AppState) -> Result<bool, DbErr> {
+    let txn = state.db.begin().await?;
+    admin::lock_policy(&txn).await?;
+    let more_requests = application_request::close_expired(&txn).await?;
+    let due = txn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "WITH due AS MATERIALIZED (
+                SELECT user_id,app_id FROM user_app_access
+                WHERE explicit_until<=statement_timestamp()
+                ORDER BY explicit_until,app_id,user_id LIMIT 100
+             )
+             SELECT pero_reconcile_access(user_id,app_id) FROM due ORDER BY app_id,user_id",
+        ))
+        .await?;
+    txn.commit().await?;
+    let more_reminders = send_reminders(state).await?;
+    Ok(more_requests || due.len() == 100 || more_reminders)
+}
+
+async fn send_reminders(state: &AppState) -> Result<bool, DbErr> {
+    let email = state.config.notification.available("email");
+    let phone = state.config.notification.available("phone");
+    if !email && !phone {
+        return Ok(false);
+    }
+    let txn = state.db.begin().await?;
+    admin::read_lock_policy(&txn).await?;
+    // Claim and enqueue atomically. A cancelled message can be replaced after a
+    // contact change or reactivation. Queued, retrying and delivered jobs stay unique.
+    let reminders = txn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "WITH due AS (
+                SELECT a.user_id,a.app_id,
+                       CASE WHEN $1 AND u.email_verified_at IS NOT NULL THEN u.email::text END AS email,
+                       u.phone::text
+                FROM user_app_access a JOIN users u ON u.id=a.user_id JOIN apps p ON p.id=a.app_id
+                WHERE a.explicit_until>statement_timestamp()
+                  AND a.explicit_until<=statement_timestamp()+interval '24 hours'
+                  AND (a.reminder_id IS NULL OR EXISTS (
+                      SELECT 1 FROM notification_deliveries d WHERE d.id=a.reminder_id AND d.status='cancelled'
+                  ))
+                  AND a.status='active'
+                  AND u.status='active' AND u.deleted_at IS NULL AND p.status='active'
+                  AND (($1 AND u.email_verified_at IS NOT NULL) OR ($2 AND u.phone_verified_at IS NOT NULL))
+                ORDER BY a.explicit_until,a.app_id,a.user_id LIMIT 50
+                FOR UPDATE OF a SKIP LOCKED FOR SHARE OF u SKIP LOCKED
+             )
+             UPDATE user_app_access a SET reminder_id=uuidv7()
+             FROM due WHERE a.user_id=due.user_id AND a.app_id=due.app_id
+             RETURNING a.user_id,a.reminder_id,a.explicit_until,due.email,due.phone",
+            [email.into(),phone.into()],
+        ))
+        .await?;
+    let link = format!(
+        "{}/account/applications",
+        state.config.sso.base_url.trim_end_matches('/')
+    );
+    for row in &reminders {
+        let (channel, to) = match row.try_get::<Option<String>>("", "email")? {
+            Some(email) => ("email", email),
+            None => ("phone", row.try_get("", "phone")?),
+        };
+        notify::enqueue(
+            &txn,
+            notify::Owner::AppAccess {
+                user: row.try_get("", "user_id")?,
+                reminder_id: row.try_get("", "reminder_id")?,
+            },
+            &notify::Notification {
+                channel,
+                to: &to,
+                kind: "app_access_expiring",
+                code: None,
+                link: &link,
+            },
+            row.try_get("", "explicit_until")?,
+        )
+        .await?;
+    }
+    txn.commit().await?;
+    Ok(reminders.len() == 50)
+}

@@ -79,6 +79,9 @@ CREATE UNIQUE INDEX ux_users_username_alive
 ON users (username)
 WHERE deleted_at IS NULL;
 
+CREATE INDEX ix_users_active_username_prefix
+ON users (lower(username::text) COLLATE "C") WHERE deleted_at IS NULL AND status='active';
+
 CREATE INDEX ix_users_alive_created
 ON users (created_at DESC, id DESC) WHERE deleted_at IS NULL;
 
@@ -371,26 +374,22 @@ COMMENT ON COLUMN oauth_clients.status IS
 CREATE TABLE tenant_invitations (
     id uuid PRIMARY KEY DEFAULT uuidv7(),
     tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    email citext NOT NULL,
+    invitee_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     role text NOT NULL CHECK (role IN ('admin','member')),
-    token_hash text NOT NULL UNIQUE,
+    token_hash text UNIQUE,
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','revoked','expired')),
     invited_by uuid REFERENCES users(id) ON DELETE SET NULL,
     expires_at timestamptz NOT NULL,
     accepted_at timestamptz,
-    accepted_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     client_id uuid REFERENCES oauth_clients(id) ON DELETE SET NULL,
     notification_id uuid
 );
-CREATE UNIQUE INDEX ux_tenant_invitation_pending ON tenant_invitations(tenant_id,email) WHERE status='pending';
+CREATE UNIQUE INDEX ux_tenant_invitation_pending ON tenant_invitations(tenant_id,invitee_id) WHERE status='pending';
 CREATE INDEX ix_tenant_invitation_expiry ON tenant_invitations(expires_at) WHERE status='pending';
 CREATE INDEX ix_tenant_invitations_tenant_created ON tenant_invitations(tenant_id,created_at DESC);
 CREATE INDEX ix_tenant_invitations_cleanup ON tenant_invitations(expires_at);
-CREATE INDEX ix_tenant_invitations_email_unaccepted ON tenant_invitations (email)
-    WHERE status <> 'accepted';
-CREATE INDEX ix_tenant_invitations_accepted_user ON tenant_invitations (accepted_user_id)
-    WHERE accepted_user_id IS NOT NULL;
+CREATE INDEX ix_tenant_invitations_recipient ON tenant_invitations(invitee_id, created_at DESC);
 CREATE INDEX ix_tenant_invitations_pending_inviter ON tenant_invitations (invited_by, tenant_id)
     WHERE status = 'pending';
 
@@ -1111,6 +1110,37 @@ COMMENT ON COLUMN user_consents.granted_at IS
 -- 12. user_app_access
 -- ============================================================
 
+-- Application groups are platform-wide. Neither relationship grants tenant membership.
+CREATE TABLE access_groups (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    code citext NOT NULL UNIQUE CHECK (length(code) BETWEEN 1 AND 64),
+    name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    description text NOT NULL DEFAULT '' CHECK (length(description) <= 500),
+    status common_status NOT NULL DEFAULT 'disabled',
+    revision bigint NOT NULL DEFAULT 0,
+    created_by uuid NOT NULL REFERENCES users(id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE access_group_members (
+    group_id uuid NOT NULL REFERENCES access_groups(id) ON DELETE CASCADE,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    granted_by uuid NOT NULL REFERENCES users(id),
+    granted_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz CHECK (expires_at > granted_at),
+    PRIMARY KEY (group_id,user_id)
+);
+CREATE INDEX ix_access_group_members_user ON access_group_members(user_id,group_id);
+CREATE TABLE access_group_apps (
+    group_id uuid NOT NULL REFERENCES access_groups(id) ON DELETE CASCADE,
+    app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    granted_by uuid NOT NULL REFERENCES users(id),
+    granted_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz CHECK (expires_at > granted_at),
+    PRIMARY KEY (group_id,app_id)
+);
+CREATE INDEX ix_access_group_apps_app ON access_group_apps(app_id,group_id);
+
 CREATE TABLE user_app_access (
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
@@ -1122,10 +1152,29 @@ CREATE TABLE user_app_access (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
 
-    PRIMARY KEY (user_id, app_id),
+    direct_source text DEFAULT 'admin' CHECK (direct_source IN ('admin','approval','invitation','self_service','super_admin')),
+    direct_granted_at timestamptz DEFAULT now(),
+    direct_expires_at timestamptz,
+    organization_activated boolean NOT NULL DEFAULT false,
+    explicit_until timestamptz,
+    reminder_id uuid,
+    access_revision bigint NOT NULL DEFAULT 0,
     admission_origin text NOT NULL DEFAULT 'explicit'
-        CONSTRAINT ck_app_admission_origin CHECK (admission_origin IN ('explicit','organization'))
+        CONSTRAINT ck_app_admission_origin CHECK (admission_origin IN ('explicit','organization','none')),
+    PRIMARY KEY (user_id,app_id),
+    CONSTRAINT ck_app_access_scope CHECK (
+        (admission_origin <> 'none' OR status = 'disabled') AND
+        (admission_origin <> 'organization' OR organization_activated) AND
+        (explicit_until IS NULL OR (status='active' AND admission_origin='explicit'))
+    ),
+    CONSTRAINT ck_direct_access_dates CHECK (
+        direct_expires_at IS NULL OR
+        (direct_source IS NOT NULL AND direct_granted_at IS NOT NULL AND direct_granted_at < direct_expires_at)
+    )
 );
+
+CREATE INDEX ix_access_due ON user_app_access(explicit_until,app_id,user_id)
+    WHERE explicit_until IS NOT NULL;
 
 CREATE INDEX ix_user_app_access_app_created
 ON user_app_access (app_id, created_at DESC, user_id DESC);
@@ -1146,7 +1195,7 @@ COMMENT ON COLUMN user_app_access.app_id IS
 '应用 ID。';
 
 COMMENT ON COLUMN user_app_access.status IS
-'访问状态。active=允许访问；disabled=禁止访问。';
+'disabled + none 表示资格自然结束，disabled + explicit 表示明确禁止。实时访问使用 effective_user_app_access。';
 
 COMMENT ON COLUMN user_app_access.created_at IS
 '创建时间。';
@@ -1160,11 +1209,22 @@ CREATE TABLE application_access_requests (
     user_id uuid NOT NULL REFERENCES users(id),
     app_id uuid NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'closed')),
+    intent text NOT NULL DEFAULT 'join' CHECK (intent IN ('join','renew')),
+    requested_until timestamptz,
+    approved_until timestamptz,
+    request_note text NOT NULL DEFAULT '' CHECK (length(request_note)<=500),
+    -- Renewals lapse when the direct grant ends, even if a group still grants access.
+    renewal_base timestamptz,
     decided_by uuid REFERENCES users(id),
     reason text NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, app_id),
+    CONSTRAINT ck_application_access_request_term CHECK (
+        (intent='join' AND renewal_base IS NULL) OR
+        (intent='renew' AND renewal_base IS NOT NULL AND requested_until IS NOT NULL
+         AND renewal_base < requested_until)
+    ),
     CONSTRAINT ck_application_access_request_decision CHECK (
         (status IN ('approved', 'rejected')) = (decided_by IS NOT NULL)
     )
@@ -1172,7 +1232,39 @@ CREATE TABLE application_access_requests (
 
 CREATE INDEX ix_application_access_review_queue
     ON application_access_requests (app_id, created_at, id) WHERE status = 'pending';
+CREATE INDEX ix_access_request_expiry ON application_access_requests (COALESCE(renewal_base,requested_until))
+    WHERE status='pending' AND requested_until IS NOT NULL;
 CREATE INDEX ix_application_access_requests_app ON application_access_requests (app_id);
+
+CREATE VIEW current_app_requests AS
+SELECT r.id,r.user_id,r.app_id,r.intent,r.request_note,r.requested_until,r.approved_until,
+       r.created_at,CASE WHEN expired THEN expires_at ELSE r.updated_at END AS updated_at,
+       r.reason,r.renewal_base,r.status AS stored_status,expires_at,
+       CASE WHEN expired THEN 'closed' ELSE r.status END AS status
+FROM application_access_requests r
+CROSS JOIN LATERAL (SELECT COALESCE(r.renewal_base,r.requested_until) AS expires_at) term
+CROSS JOIN LATERAL (SELECT r.status='pending' AND expires_at<=statement_timestamp() AS expired) expiry;
+
+-- Keep the indexed renewal deadline in sync with edits to the same direct grant.
+-- Replacement, removal and extensions that satisfy the request end the review.
+CREATE FUNCTION sync_access_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    revised_until timestamptz;
+BEGIN
+    IF NEW.direct_granted_at=OLD.direct_granted_at AND OLD.direct_expires_at>statement_timestamp() THEN
+        revised_until := NEW.direct_expires_at;
+    END IF;
+    UPDATE application_access_requests r
+    SET status=CASE WHEN revised_until<r.requested_until THEN 'pending' ELSE 'closed' END,
+        renewal_base=CASE WHEN revised_until<r.requested_until THEN revised_until ELSE r.renewal_base END,
+        updated_at=LEAST(statement_timestamp(),r.renewal_base)
+    WHERE r.user_id=NEW.user_id AND r.app_id=NEW.app_id AND r.status='pending' AND r.intent='renew';
+    RETURN NEW;
+END $$;
+CREATE TRIGGER access_renewal_changed AFTER UPDATE OF direct_granted_at,direct_expires_at ON user_app_access
+    FOR EACH ROW WHEN (OLD.direct_expires_at IS NOT NULL AND
+        (OLD.direct_granted_at,OLD.direct_expires_at) IS DISTINCT FROM (NEW.direct_granted_at,NEW.direct_expires_at))
+    EXECUTE FUNCTION sync_access_renewal();
 
 -- ============================================================
 -- 13. contact_change_requests
@@ -1392,6 +1484,7 @@ ALTER SEQUENCE registration_policy_version_seq OWNED BY registration_policies.ve
 CREATE TABLE enrollments (
     id uuid PRIMARY KEY,
     app_id uuid REFERENCES apps(id) ON DELETE CASCADE,
+    group_id uuid REFERENCES access_groups(id) ON DELETE CASCADE,
     client_id uuid REFERENCES oauth_clients(id) ON DELETE SET NULL,
     auth_request_id uuid REFERENCES authorization_requests(id) ON DELETE SET NULL,
     email citext,
@@ -1414,6 +1507,7 @@ CREATE TABLE enrollments (
     last_sent_at timestamptz NOT NULL DEFAULT now(),
     tenant_id uuid REFERENCES tenants(id) ON DELETE SET NULL,
     CHECK (invitation=(invited_by IS NOT NULL)),
+    CONSTRAINT ck_enrollment_group CHECK (group_id IS NULL OR (invitation AND app_id IS NULL)),
     CHECK (NOT domain_exception OR invitation),
     CHECK ((provider_id IS NULL)=(subject IS NULL)),
     CONSTRAINT ck_enrollment_contact CHECK (
@@ -1430,10 +1524,11 @@ CREATE INDEX ix_enrollments_pending_inviter ON enrollments(invited_by)
 CREATE INDEX ix_enrollments_pending_approver ON enrollments(approved_by)
     WHERE approved_by IS NOT NULL AND status IN ('pending_verification','pending_approval','ready');
 CREATE INDEX ix_enrollments_app ON enrollments(app_id);
+CREATE INDEX ix_enrollments_group ON enrollments(group_id) WHERE group_id IS NOT NULL;
 CREATE INDEX ix_enrollments_completed_user ON enrollments(completed_user_id) WHERE completed_user_id IS NOT NULL;
 CREATE INDEX ix_enrollments_auth_request ON enrollments(auth_request_id) WHERE auth_request_id IS NOT NULL;
 -- Unaddressed manual links are distinct. Addressed invitations are unique per scope.
-CREATE UNIQUE INDEX ux_enrollments_invitation ON enrollments(email, app_id) NULLS NOT DISTINCT
+CREATE UNIQUE INDEX ux_enrollments_invitation ON enrollments(email, app_id, group_id) NULLS NOT DISTINCT
     WHERE invitation AND email IS NOT NULL AND status IN ('pending_verification','pending_approval','ready');
 CREATE INDEX ix_enrollments_email_created ON enrollments(email,created_at DESC,id DESC) WHERE email IS NOT NULL;
 CREATE INDEX ix_enrollments_phone_created ON enrollments(phone,created_at DESC,id DESC)
@@ -1569,6 +1664,20 @@ CREATE TRIGGER tenant_invitation_notification_cancelled
     WHEN (OLD.status='pending' AND NEW.status<>'pending' AND OLD.notification_id IS NOT NULL)
     EXECUTE FUNCTION cancel_tenant_invitation_notification();
 
+-- These messages belong to the account, but their queued payload has a fixed destination.
+CREATE FUNCTION cancel_stale_access_notifications() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM notification_outbox o USING notification_deliveries d
+    WHERE o.user_id=NEW.id AND o.id=d.id AND o.kind IN ('tenant_invitation','app_access_expiring')
+      AND (NEW.status<>'active'
+           OR (d.channel='email' AND (NEW.email IS DISTINCT FROM OLD.email OR NEW.email_verified_at IS NULL))
+           OR (d.channel='phone' AND (NEW.phone IS DISTINCT FROM OLD.phone OR NEW.phone_verified_at IS NULL)));
+    RETURN NEW;
+END $$;
+CREATE TRIGGER user_access_notifications_changed
+    AFTER UPDATE OF email,email_verified_at,phone,phone_verified_at,status ON users
+    FOR EACH ROW EXECUTE FUNCTION cancel_stale_access_notifications();
+
 CREATE TABLE backchannel_logout_deliveries (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     session_id uuid NOT NULL,
@@ -1649,6 +1758,16 @@ BEGIN
 END $$;
 CREATE TRIGGER session_delete_backchannel_logout BEFORE DELETE ON sso_sessions
 FOR EACH ROW WHEN (OLD.revoked_at IS NULL) EXECUTE FUNCTION enqueue_sso_delete_logout();
+
+CREATE FUNCTION cancel_access_reminder() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM notification_outbox WHERE id=OLD.reminder_id;
+    NEW.reminder_id := NULL;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER access_reminder_changed BEFORE UPDATE OF explicit_until ON user_app_access
+    FOR EACH ROW WHEN (OLD.reminder_id IS NOT NULL AND OLD.explicit_until IS DISTINCT FROM NEW.explicit_until)
+    EXECUTE FUNCTION cancel_access_reminder();
 
 CREATE FUNCTION enqueue_app_logout() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -1797,13 +1916,155 @@ CREATE TRIGGER tg_pero_personal_tenant AFTER INSERT ON users
 -- Admission history is recorded before downstream notification triggers.
 -- Plan for the supplied scope so row-level triggers can use the lookup indexes.
 
+-- Scope-specific checks validate the target tenant themselves. Sync triggers also
+-- need to see an activated organization source just after its last membership ends.
+CREATE VIEW app_access_terms AS
+SELECT user_id,app_id,require_mfa,token_version,created_at,updated_at,direct_granted_at,reminder_id,
+       CASE WHEN direct_expires_at IS NULL OR direct_expires_at>statement_timestamp()
+            THEN direct_source END AS direct_source,
+       CASE WHEN direct_expires_at>statement_timestamp() THEN direct_expires_at END AS direct_expires_at,
+       organization_activated,access_revision,
+       CASE WHEN explicit_until>statement_timestamp() THEN explicit_until END AS explicit_until,
+       CASE WHEN explicit_until<=statement_timestamp() AND NOT organization_activated
+            THEN 'disabled'::common_status ELSE status END AS status,
+       CASE WHEN explicit_until<=statement_timestamp()
+            THEN CASE WHEN organization_activated THEN 'organization' ELSE 'none' END
+            ELSE admission_origin END AS admission_origin
+FROM user_app_access;
+
+CREATE FUNCTION pero_organization_eligible(p_user uuid, p_app uuid) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM apps a
+        JOIN tenant_members m ON m.user_id=p_user AND m.status='active'
+        JOIN tenants t ON t.id=m.tenant_id AND t.kind='organization' AND t.status='active'
+        WHERE a.id=p_app AND a.status='active' AND a.organization_auto_access
+          AND a.tenant_mode IN ('organization','both')
+          AND (a.organization_access='open' OR EXISTS (
+              SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=a.id))
+    )
+$$;
+
+-- Activation survives a temporary loss of eligibility, but does not grant access on its own.
+CREATE VIEW effective_user_app_access AS
+SELECT v.user_id,v.app_id,v.require_mfa,v.token_version,v.created_at,v.updated_at,
+       v.direct_source,v.direct_granted_at,v.direct_expires_at,v.reminder_id,
+       v.organization_activated,v.access_revision,v.explicit_until,o.eligible AS organization_eligible,
+       CASE WHEN v.admission_origin='organization' AND NOT o.eligible
+            THEN 'disabled'::common_status ELSE v.status END AS status,
+       CASE WHEN v.admission_origin='organization' AND NOT o.eligible
+            THEN 'none' ELSE v.admission_origin END AS admission_origin
+FROM app_access_terms v
+CROSS JOIN LATERAL (
+    SELECT v.organization_activated AND pero_organization_eligible(v.user_id,v.app_id) AS eligible
+) o;
+
+CREATE VIEW access_group_sources AS
+SELECT m.user_id, a.app_id, g.id AS group_id, g.name,
+       LEAST(COALESCE(m.expires_at,'infinity'),COALESCE(a.expires_at,'infinity')) AS deadline
+FROM access_group_members m JOIN access_group_apps a USING(group_id)
+JOIN access_groups g ON g.id=m.group_id
+WHERE g.status='active' AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())
+    AND (a.expires_at IS NULL OR a.expires_at>statement_timestamp());
+
+-- Reuse the caller's live grant. STRICT skips applications with no matching row.
+-- Only super administrators can see group names.
+CREATE FUNCTION pero_access_summary(v effective_user_app_access,show_groups boolean)
+RETURNS jsonb LANGUAGE sql STABLE STRICT AS $$
+    SELECT jsonb_build_object(
+        'revision',v.access_revision,
+        'origin',CASE WHEN v.status='disabled' AND v.admission_origin='explicit'
+                      THEN 'blocked' ELSE v.admission_origin END,
+        'until',v.explicit_until,
+        'organization',v.organization_eligible,
+        'direct',v.direct_source,
+        'direct_until',v.direct_expires_at,
+        'groups',COALESCE((SELECT jsonb_agg(jsonb_build_object('name',CASE WHEN show_groups THEN name END,
+                        'until',NULLIF(deadline,'infinity')) ORDER BY deadline,group_id)
+            FROM access_group_sources g WHERE g.user_id=v.user_id AND g.app_id=v.app_id),'[]'))
+$$;
+
+-- Called under the policy lock, in app/user order. Only writes traverse the source graph.
+-- A disabled explicit row is a veto. A disabled 'none' row may be granted again.
+CREATE FUNCTION pero_reconcile_access(p_user uuid, p_app uuid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    prev user_app_access%ROWTYPE;
+    deadline timestamptz;
+    org boolean;
+    lost boolean;
+    partial_loss boolean;
+BEGIN
+    SELECT * INTO prev FROM user_app_access WHERE user_id=p_user AND app_id=p_app FOR UPDATE;
+    IF prev.status='disabled' AND prev.admission_origin='explicit' THEN
+        -- Group changes affect what an unblock would restore, even while the veto holds.
+        UPDATE user_app_access SET access_revision=access_revision+1, updated_at=clock_timestamp()
+        WHERE user_id=p_user AND app_id=p_app;
+        RETURN;
+    END IF;
+    SELECT max(s.deadline) INTO deadline FROM access_group_sources s
+      WHERE s.user_id=p_user AND s.app_id=p_app;
+    IF prev.direct_source IS NOT NULL
+       AND (prev.direct_expires_at IS NULL OR prev.direct_expires_at>statement_timestamp()) THEN
+        deadline := GREATEST(deadline,COALESCE(prev.direct_expires_at,'infinity'));
+    END IF;
+    IF prev.user_id IS NULL THEN
+        IF deadline IS NOT NULL THEN
+            INSERT INTO user_app_access(user_id,app_id,direct_source,direct_granted_at,explicit_until)
+            VALUES(p_user,p_app,NULL,NULL,NULLIF(deadline,'infinity'));
+        END IF;
+        RETURN;
+    END IF;
+    org := prev.organization_activated;
+    -- A grant can arrive before the expiry worker. Persist the gap so the
+    -- membership and tenant sync triggers observe both transitions.
+    IF prev.explicit_until <= statement_timestamp() THEN
+        INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status,details)
+        VALUES ('00000000-0000-0000-0000-000000000000','system/access-expiry','app.access.expired',
+                p_app::text||'/'||p_user::text,'success',200,jsonb_build_object('until',prev.explicit_until));
+        IF deadline IS NOT NULL THEN
+            UPDATE user_app_access SET
+                status=CASE WHEN org THEN 'active' ELSE 'disabled' END::common_status,
+                admission_origin=CASE WHEN org THEN 'organization' ELSE 'none' END,
+                explicit_until=NULL
+            WHERE user_id=p_user AND app_id=p_app;
+        END IF;
+    END IF;
+    lost := prev.status='active' AND prev.admission_origin='explicit'
+        AND (deadline IS NULL OR COALESCE(prev.explicit_until<=statement_timestamp(),false));
+    partial_loss := lost AND org AND pero_organization_eligible(p_user,p_app);
+    UPDATE user_app_access SET
+        status=CASE WHEN deadline IS NOT NULL OR org THEN 'active' ELSE 'disabled' END::common_status,
+        admission_origin=CASE WHEN deadline IS NOT NULL THEN 'explicit' WHEN org THEN 'organization' ELSE 'none' END,
+        organization_activated=org, explicit_until=NULLIF(deadline,'infinity'),
+        token_version=token_version+(lost AND NOT partial_loss)::int,
+        access_revision=access_revision+1, updated_at=clock_timestamp()
+    WHERE user_id=p_user AND app_id=p_app;
+    IF NOT lost THEN RETURN; END IF;
+
+    -- Full loss already retires every device via app_backchannel_logout. On fallback
+    -- keep other spaces on the same browser and retire only personal client sessions.
+    IF partial_loss THEN
+        PERFORM id FROM app_sessions WHERE user_id=p_user AND app_id=p_app AND revoked_at IS NULL
+            ORDER BY id FOR UPDATE;
+        UPDATE client_sessions c SET revoked_at=clock_timestamp(),revoke_reason='personal_access_ended'
+        FROM app_sessions d, tenants t WHERE d.id=c.app_session_id AND d.user_id=p_user AND d.app_id=p_app
+            AND t.id=c.tenant_id AND t.kind='personal' AND c.revoked_at IS NULL;
+        UPDATE app_sessions d SET revoked_at=clock_timestamp(),revoke_reason='personal_access_ended'
+        WHERE d.user_id=p_user AND d.app_id=p_app AND d.revoked_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM client_sessions c WHERE c.app_session_id=d.id AND c.revoked_at IS NULL);
+    END IF;
+    DELETE FROM authorization_codes WHERE user_id=p_user AND app_id=p_app
+        AND (NOT partial_loss OR tenant_id IN (SELECT id FROM tenants WHERE owner_user_id=p_user AND kind='personal'));
+END $$;
+
 CREATE FUNCTION pero_record_tenant_app_history(
     p_app uuid DEFAULT NULL, p_user uuid DEFAULT NULL, p_tenant uuid DEFAULT NULL
 ) RETURNS void LANGUAGE plpgsql SET plan_cache_mode = force_custom_plan AS $$
 BEGIN
     INSERT INTO tenant_app_history(app_id,tenant_id,user_id)
     SELECT a.app_id,t.id,a.user_id
-    FROM user_app_access a
+    FROM app_access_terms a
     JOIN apps app ON app.id=a.app_id
     JOIN users u ON u.id=a.user_id
     JOIN tenant_members m ON m.user_id=a.user_id
@@ -1827,7 +2088,10 @@ CREATE FUNCTION pero_track_tenant_app_history() RETURNS trigger LANGUAGE plpgsql
 BEGIN
     CASE TG_TABLE_NAME
         WHEN 'user_app_access' THEN
-            PERFORM pero_record_tenant_app_history(NEW.app_id, NEW.user_id, NULL);
+            IF TG_OP='INSERT' OR (OLD.status,OLD.admission_origin)
+                    IS DISTINCT FROM (NEW.status,NEW.admission_origin) THEN
+                PERFORM pero_record_tenant_app_history(NEW.app_id, NEW.user_id, NULL);
+            END IF;
         WHEN 'tenant_members' THEN
             PERFORM pero_record_tenant_app_history(NULL, NEW.user_id, NEW.tenant_id);
         WHEN 'tenants' THEN
@@ -1997,7 +2261,7 @@ BEGIN
         SELECT c.id,h.user_id,'sync.requested',c.account_sync_uri
         FROM tenant_app_history h
         JOIN tenants t ON t.id=h.tenant_id
-        JOIN user_app_access a ON a.app_id=h.app_id AND a.user_id=h.user_id
+        JOIN app_access_terms a ON a.app_id=h.app_id AND a.user_id=h.user_id
         JOIN apps app ON app.id=a.app_id
         JOIN oauth_clients c ON c.app_id=a.app_id
         WHERE h.user_id=NEW.user_id AND h.tenant_id=NEW.tenant_id
@@ -2060,7 +2324,7 @@ BEGIN
         INSERT INTO account_sync_deliveries(client_id,user_id,kind,endpoint)
         SELECT c.id,h.user_id,'sync.requested',c.account_sync_uri
         FROM tenant_app_history h
-        JOIN user_app_access a ON a.app_id=h.app_id AND a.user_id=h.user_id
+        JOIN app_access_terms a ON a.app_id=h.app_id AND a.user_id=h.user_id
         JOIN apps app ON app.id=a.app_id
         JOIN oauth_clients c ON c.app_id=a.app_id
         WHERE h.tenant_id=NEW.id AND a.admission_origin='organization'

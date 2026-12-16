@@ -11,6 +11,7 @@ import {
   FactCheckOutlined,
   FingerprintOutlined,
   GroupOutlined,
+  GroupsOutlined,
   HistoryOutlined,
   HomeOutlined,
   InboxOutlined,
@@ -127,6 +128,7 @@ const adminGroups: readonly NavGroup[] = [
     "平台",
     [
       ["/dashboard/users", "用户管理", <GroupOutlined />],
+      ["/dashboard/groups", "用户组", <GroupsOutlined />],
       ["/dashboard/tenants", "租户管理", <ApartmentOutlined />],
       ["/dashboard/admins", "管理员", <AdminPanelSettingsOutlined />],
       ["/dashboard/providers", "身份提供方", <FingerprintOutlined />],

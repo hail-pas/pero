@@ -68,15 +68,7 @@ fn account_select(access: &str) -> String {
 SELECT a.user_id AS id, u.username::text, u.email::text, u.email_verified_at, u.phone::text,
        u.phone_verified_at, u.nickname, u.avatar_url, u.status, u.created_at, u.updated_at,
        u.deleted_at, a.status::text AS membership_status, c.scopes,
-       (u.deleted_at IS NULL AND u.status='active' AND a.status='active' AND app.status='active'
-        AND (a.admission_origin='explicit' OR (app.organization_auto_access AND EXISTS (
-            SELECT 1 FROM tenant_members m JOIN tenants t ON t.id=m.tenant_id
-            WHERE m.user_id=u.id AND m.status='active' AND t.kind='organization'
-              AND t.status='active' AND app.tenant_mode IN ('organization','both')
-              AND (app.organization_access='open' OR EXISTS (
-                  SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=app.id
-              ))
-        )))) AS active
+       (u.deleted_at IS NULL AND u.status='active' AND a.status='active' AND app.status='active') AS active
 FROM users u
 JOIN {access} a ON a.user_id=u.id
 JOIN apps app ON app.id=a.app_id
@@ -114,7 +106,10 @@ pub async fn snapshot<C: ConnectionTrait>(
 ) -> Result<Option<serde_json::Value>, DbErr> {
     db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        format!("{} AND u.id=$2", account_select("user_app_access")),
+        format!(
+            "{} AND u.id=$2",
+            account_select("effective_user_app_access")
+        ),
         [client.into(), user.into()],
     ))
     .await?
@@ -134,7 +129,7 @@ pub(crate) async fn snapshot_by_username<C: ConnectionTrait>(
         format!(
             "SELECT * FROM ({} AND u.username=$2::citext) account
              WHERE active AND 'profile'=ANY(scopes)",
-            account_select("user_app_access"),
+            account_select("effective_user_app_access"),
         ),
         [client.into(), username.into()],
     ))
@@ -175,8 +170,8 @@ pub(crate) async fn page<C: ConnectionTrait>(
     };
     let select = account_select("account_access");
     let mut sql = format!(
-        "WITH account_access AS (SELECT user_id, app_id, status, admission_origin
-            FROM user_app_access WHERE app_id=$2 {access_cursor} {access_limit})
+        "WITH account_access AS (SELECT user_id, app_id, status
+            FROM effective_user_app_access WHERE app_id=$2 {access_cursor} {access_limit})
          SELECT * FROM ({select} {user_cursor}) account WHERE true"
     );
     if let Some(active) = active {

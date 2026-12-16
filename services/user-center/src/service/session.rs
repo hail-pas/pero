@@ -348,14 +348,14 @@ impl<'a> SessionService<'a> {
             None => codes,
         };
         codes.exec(db).await?;
-        let requests = requests::Entity::delete_many()
-            .filter(requests::Column::AppId.eq(app_id))
-            .filter(requests::Column::CompletedAt.is_null());
-        let requests = match user_id {
-            Some(user) => requests.filter(requests::Column::AuthorizedUserId.eq(user)),
-            None => requests,
-        };
-        requests.exec(db).await?;
+        // Pending requests have no authorized user until completion.
+        if user_id.is_none() {
+            requests::Entity::delete_many()
+                .filter(requests::Column::AppId.eq(app_id))
+                .filter(requests::Column::CompletedAt.is_null())
+                .exec(db)
+                .await?;
+        }
         Ok(())
     }
 

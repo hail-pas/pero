@@ -210,6 +210,10 @@ pub struct UserFormData {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UserAccessRow {
+    pub access_revision: i64,
+    pub direct: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub until: Option<time::OffsetDateTime>,
     pub app_id: uuid::Uuid,
     pub app_code: String,
     pub app_name: String,
@@ -225,7 +229,7 @@ pub struct UserDetailView {
     pub user: UserSummary,
     pub identities: Vec<crate::db::helper::admin::UserIdentityRow>,
     pub access_list: Vec<UserAccessRow>,
-    pub all_apps: Vec<(uuid::Uuid, String, String)>,
+    pub all_apps: Vec<(uuid::Uuid, String, String, bool)>,
     pub error: String,
 }
 
@@ -245,6 +249,9 @@ pub struct ResetPasswordForm {
 
 #[derive(Debug, Deserialize, serde::Serialize)]
 pub struct GrantAppForm {
+    pub access_revision: Option<i64>,
+    #[serde(default)]
+    pub expires_at: String,
     #[serde(default)]
     pub csrf_token: String,
     pub app_id: String,
@@ -254,6 +261,7 @@ pub struct GrantAppForm {
 
 #[derive(Debug, Deserialize, serde::Serialize)]
 pub struct RevokeAppForm {
+    pub access_revision: i64,
     #[serde(default)]
     pub csrf_token: String,
     pub app_id: String,

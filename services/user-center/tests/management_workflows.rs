@@ -102,11 +102,13 @@ async fn contact_updates_and_login_use_the_same_canonical_values() {
     .await
     .unwrap();
     let login = LoginService::new(db, &f.state.cache);
+    // Keep repeated login tests out of the shared unknown-IP rate limit.
+    let source = std::net::IpAddr::V6(std::net::Ipv6Addr::from(f.user.as_u128().rotate_left(64)));
     for identifier in invalid.into_iter().chain([canonical]) {
         let result = login
             .password_login(
                 &f.state.session_service(),
-                None,
+                Some(source.into()),
                 "phone",
                 identifier,
                 password,
@@ -118,7 +120,7 @@ async fn contact_updates_and_login_use_the_same_canonical_values() {
     let result = login
         .password_login(
             &f.state.session_service(),
-            None,
+            Some(source.into()),
             "email",
             email_login,
             password,
@@ -318,7 +320,7 @@ async fn contact_mutations_revalidate_the_authenticated_session() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn delegated_user_invitations_follow_current_permissions() {
-    use user_center::service::enrollment::{self, InvitationDelivery::*};
+    use user_center::service::enrollment::{self, InvitationDelivery::*, InvitationTarget::*};
 
     let f = Fixture::new().await;
     let actor = database::management_actor(&f.state.db).await;
@@ -331,14 +333,18 @@ async fn delegated_user_invitations_follow_current_permissions() {
 
     // UsersCreate permits email delivery for platform invitations only.
     let address = format!("delegated-{}@example.test", Uuid::now_v7().simple());
-    for (address, app, exception, reason, delivery) in [
-        (address.as_str(), Some(f.app), false, "", Email),
-        (address.as_str(), None, true, "exception", Email),
-        (address.as_str(), None, false, "", Manual),
-        ("", None, false, "", AccountLink),
+    for (address, target, exception, reason, delivery) in [
+        (address.as_str(), App(f.app), false, "", Email),
+        (address.as_str(), Group(Uuid::now_v7()), false, "", Email),
+        (address.as_str(), Platform, true, "exception", Email),
+        (address.as_str(), Platform, false, "", Manual),
+        ("", Platform, false, "", AccountLink),
     ] {
         assert!(matches!(
-            enrollment::invite(&f.state, address, app, &actor, exception, reason, delivery).await,
+            enrollment::invite(
+                &f.state, address, target, &actor, exception, reason, delivery
+            )
+            .await,
             Err(user_center::service::ManagementError::Invalid("forbidden"))
         ));
     }
@@ -350,8 +356,16 @@ async fn delegated_user_invitations_follow_current_permissions() {
                 Default::default();
             for _ in 0..3 {
                 assert!(matches!(
-                    enrollment::invite(&without_delivery, &address, None, &actor, false, "", Email)
-                        .await,
+                    enrollment::invite(
+                        &without_delivery,
+                        &address,
+                        Platform,
+                        &actor,
+                        false,
+                        "",
+                        Email
+                    )
+                    .await,
                     Err(user_center::service::ManagementError::Invalid(
                         "notification_disabled"
                     ))
@@ -389,13 +403,14 @@ async fn delegated_user_invitations_follow_current_permissions() {
                 ))
             ));
         }
-        enrollment::invite(&f.state, &address, None, &actor, false, "", Email)
+        enrollment::invite(&f.state, &address, Platform, &actor, false, "", Email)
             .await
             .unwrap();
         if complete {
             for _ in 0..3 {
                 assert!(matches!(
-                    enrollment::invite(&f.state, &address, None, &actor, false, "", Email).await,
+                    enrollment::invite(&f.state, &address, Platform, &actor, false, "", Email)
+                        .await,
                     Err(user_center::service::ManagementError::Invalid(
                         "enrollment_invitation_exists"
                     ))
@@ -493,7 +508,7 @@ async fn administrator_authorization_does_not_block_own_token_issuance() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
-async fn organization_invitation_creates_account_and_membership_once() {
+async fn organization_invitation_targets_an_existing_account_and_accepts_once() {
     use user_center::service::tenant;
 
     let f = Fixture::new().await;
@@ -547,24 +562,62 @@ async fn organization_invitation_creates_account_and_membership_once() {
         "Invite Org"
     );
     f.sql(
-        "UPDATE oauth_clients SET login_uri='https://client.example.test/login' WHERE id=$1",
+        "UPDATE oauth_clients SET login_uri='https://client.example.test/login',
+         scopes=ARRAY['openid','tenant.manage']::text[] WHERE id=$1",
         vec![f.client.into()],
     )
     .await;
+    f.sql(
+        "UPDATE apps SET tenant_mode='both' WHERE id=$1",
+        vec![f.app.into()],
+    )
+    .await;
+    f.sql(
+        "INSERT INTO user_app_access(user_id,app_id) VALUES($1,$2)",
+        vec![f.user.into(), f.app.into()],
+    )
+    .await;
     let email = format!("invite-{}@example.test", organization.simple());
-    let mixed_case_email = email.to_ascii_uppercase();
     let session = database::account_session(&f.state, f.user).await;
     let account = tenant::Actor::Account(&session, &f.state.config.sso);
-    tenant::invite_from_client(
-        &f.state,
-        account,
-        organization,
-        &mixed_case_email,
-        "member",
-        Some(f.client),
+    let recipient = Uuid::now_v7();
+    f.sql(
+        "INSERT INTO users(id,username,email,email_verified_at,phone,phone_verified_at)
+         VALUES($1,'invitee',$2,now(),'+8613800000000',now())",
+        vec![recipient.into(), email.clone().into()],
     )
-    .await
-    .unwrap();
+    .await;
+    let token = f
+        .token_for_workspace(
+            session.id,
+            &f.client.to_string(),
+            Some(organization),
+            "tenant.manage",
+        )
+        .await;
+    let router = user_center::router::build(f.state.clone());
+    let invite = async |body: Value| {
+        router
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/tenants/{organization}/invitations"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(
+        invite(json!({"username":"invitee","role":"admin"})).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        invite(json!({"user_id":recipient,"role":"admin"})).await,
+        StatusCode::OK
+    );
     let invitation = f.state.db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT n.id, pgp_sym_decrypt(n.payload_enc,current_setting('app.encrypt_key')) AS payload
@@ -582,52 +635,66 @@ async fn organization_invitation_creates_account_and_membership_once() {
         .unwrap()
         .1
         .into_owned();
-    // The platform can change its registration policy after the invitation was sent.
-    f.sql(
-        "UPDATE registration_policies SET domains=ARRAY['elsewhere.test'] WHERE app_id IS NULL",
-        vec![],
+    let invitation_cookie = format!("pero_tenant_invitation={token}");
+    let (_, view, _) = call(&router, &invitation_cookie, "/sso/register", None).await;
+    assert!(view["data"]["tenant_role"].is_null());
+    let (cookies, _, _, _) = f.login(recipient).await;
+    let (_, view, _) = call(
+        &router,
+        &format!("{cookies}; {invitation_cookie}"),
+        "/sso/register",
+        None,
     )
     .await;
-    assert!(matches!(
-        tenant::finalize_invitation(
-            &f.state,
-            &token,
-            "invited_user",
-            "Invited-Password-123!",
-            None,
-            None
-        )
-        .await,
-        Err(user_center::service::ManagementError::Invalid(
-            "email_domain_not_allowed"
+    assert_eq!(view["data"]["tenant_role"], "admin");
+    assert!(view["data"]["expires_at"].is_string());
+    assert!(
+        tenant::finalize_invitation(&f.state, &token, &session)
+            .await
+            .is_err()
+    );
+    f.sql(
+        "UPDATE users SET email=NULL,email_verified_at=NULL WHERE id=$1",
+        vec![recipient.into()],
+    )
+    .await;
+    // A queued link must not be sent to the old address. An already delivered
+    // link still requires the original account, regardless of its new contacts.
+    let delivery = f
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT status FROM notification_deliveries WHERE id=$1",
+            [notification.into()],
         ))
-    ));
-    f.sql(
-        "UPDATE registration_policies SET domains=ARRAY['example.test'] WHERE app_id IS NULL",
-        vec![],
-    )
-    .await;
-    let result = tenant::finalize_invitation(
-        &f.state,
-        &token,
-        "invited_user",
-        "Invited-Password-123!",
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delivery.try_get::<String>("", "status").unwrap(),
+        "cancelled"
+    );
+    let member = database::account_session(&f.state, recipient).await;
+    let result = tenant::finalize_invitation(&f.state, &token, &member)
+        .await
+        .unwrap();
+    assert_eq!(result.user_id, recipient);
     assert_eq!(result.client_id, Some(f.client));
     assert_eq!(result.tenant_id, Some(organization));
-    assert!(result.identity.is_some());
-    let row = f.state.db.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT (SELECT count(*) FROM tenant_members WHERE tenant_id=$1 AND user_id=$2 AND status='active') AS members,(SELECT count(*) FROM tenants WHERE owner_user_id=$2 AND kind='personal') AS personal,(SELECT count(*) FROM tenant_invitations WHERE tenant_id=$1 AND accepted_user_id=$2 AND status='accepted') AS accepted",
-        [organization.into(), result.user_id.into()],
-    )).await.unwrap().unwrap();
-    for column in ["members", "personal", "accepted"] {
-        assert_eq!(row.try_get::<i64>("", column).unwrap(), 1);
-    }
+    assert!(result.identity.is_none());
+    assert_eq!(
+        tenant::get(&f.state.db, recipient, organization)
+            .await
+            .unwrap()
+            .role,
+        "admin"
+    );
+    let org_admin = tenant::Actor::Account(&member, &f.state.config.sso);
+    assert!(matches!(
+        tenant::invite(&f.state, org_admin, organization, f.admin, "admin").await,
+        Err(user_center::service::ManagementError::Invalid("forbidden"))
+    ));
     assert!(
         f.state
             .db
@@ -641,52 +708,143 @@ async fn organization_invitation_creates_account_and_membership_once() {
             .is_none()
     );
     assert!(
-        tenant::finalize_invitation(
-            &f.state,
-            &token,
-            "duplicate",
-            "Invited-Password-123!",
-            None,
-            None
-        )
-        .await
-        .is_err()
+        tenant::finalize_invitation(&f.state, &token, &member)
+            .await
+            .is_err()
     );
+    assert!(matches!(
+        tenant::invite(&f.state, account, organization, recipient, "member").await,
+        Err(user_center::service::ManagementError::Invalid(
+            "tenant_already_member"
+        ))
+    ));
+    tenant::update_member(&f.state.db, account, organization, recipient, "remove")
+        .await
+        .unwrap();
+    tenant::invite(&f.state, account, organization, recipient, "member")
+        .await
+        .unwrap();
+    let delivery = f.state.db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT d.channel FROM tenant_invitations i JOIN notification_deliveries d ON d.id=i.notification_id
+         WHERE i.invitee_id=$1 AND i.status='pending'",
+        [recipient.into()],
+    )).await.unwrap().unwrap();
+    assert_eq!(delivery.try_get::<String>("", "channel").unwrap(), "phone");
+    f.cleanup().await;
+}
 
-    let variant_token = pero_utils::crypto::generate_token();
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn tenant_invitation_without_delivery_is_accepted_from_the_inbox() {
+    let mut f = Fixture::new().await;
+    std::sync::Arc::make_mut(&mut f.state.config).notification = Default::default();
+    let tenant = Uuid::now_v7();
     f.sql(
-        "INSERT INTO tenant_invitations(tenant_id,email,role,invited_by,token_hash,expires_at)
-         VALUES($1,$2,'member',$3,$4,now()+interval '1 day')",
-        vec![
-            organization.into(),
-            mixed_case_email.clone().into(),
-            f.user.into(),
-            pero_utils::crypto::sha256_hex(&variant_token).into(),
-        ],
+        "INSERT INTO tenants(id,kind,name,slug) VALUES($1,'organization','No mail','no-mail')",
+        vec![tenant.into()],
     )
     .await;
-    let member = database::account_session(&f.state, result.user_id).await;
-    let accepted =
-        tenant::finalize_invitation(&f.state, &variant_token, "", "", Some(&member), None)
-            .await
-            .unwrap();
-    assert_eq!(accepted.user_id, result.user_id);
-    assert!(accepted.identity.is_none());
-
-    tenant::invite(&f.state, account, organization, &mixed_case_email, "member")
+    f.sql(
+        "INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,'owner')",
+        vec![tenant.into(), f.admin.into()],
+    )
+    .await;
+    f.sql(
+        "UPDATE users SET email=NULL,email_verified_at=NULL WHERE id=$1",
+        vec![f.user.into()],
+    )
+    .await;
+    let (owner, csrf, _, _) = f.login(f.admin).await;
+    let (member, member_csrf, _, _) = f.login(f.user).await;
+    let router = user_center::router::build(f.state.clone());
+    let search = format!("/account/tenants/{tenant}/invitees");
+    let (_, found, _) = call(
+        &router,
+        &owner,
+        &search,
+        Some(&[("csrf_token", &csrf), ("q", "WORK")]),
+    )
+    .await;
+    assert_eq!(
+        found["data"]["users"],
+        json!([{"id":f.user,"username":"workflow_user"}])
+    );
+    let (_, denied, _) = call(
+        &router,
+        &member,
+        &search,
+        Some(&[("csrf_token", &member_csrf), ("q", "WORK")]),
+    )
+    .await;
+    assert_eq!(denied["error"], "not_found");
+    // The selected account keeps its invitation even if its old name is reused.
+    f.sql(
+        "UPDATE users SET username='renamed_user' WHERE id=$1",
+        vec![f.user.into()],
+    )
+    .await;
+    let disabled = Uuid::now_v7();
+    f.sql(
+        "INSERT INTO users(id,username,status) VALUES($1,'workflow_user','active'),($2,'unavailable','disabled')",
+        vec![Uuid::now_v7().into(), disabled.into()],
+    )
+    .await;
+    let send = async |id: Uuid| {
+        call(
+            &router,
+            &owner,
+            &format!("/account/tenants/{tenant}/invitations"),
+            Some(&[
+                ("csrf_token", &csrf),
+                ("user_id", &id.to_string()),
+                ("role", "member"),
+            ]),
+        )
         .await
-        .unwrap();
-    tenant::update_member(&f.state.db, account, organization, result.user_id, "remove")
+        .1
+    };
+    for id in [Uuid::now_v7(), disabled] {
+        assert_eq!(send(id).await["error"], "tenant_invitee_unavailable");
+    }
+    let sent = send(f.user).await;
+    assert_eq!(sent["code"], 0, "{sent}");
+    let (_, page, _) = call(&router, &member, "/account/requests", None).await;
+    let id = page["data"]["invitations"][0]["id"].as_str().unwrap();
+    let queued = f
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT notification_id IS NOT NULL OR token_hash IS NOT NULL AS queued
+         FROM tenant_invitations WHERE invitee_id=$1",
+            [f.user.into()],
+        ))
         .await
+        .unwrap()
         .unwrap();
-    let reissued = f.state.db.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT i.status, EXISTS(SELECT 1 FROM notification_outbox n WHERE n.id=i.notification_id) AS queued
-         FROM tenant_invitations i WHERE i.tenant_id=$1 AND i.notification_id<>$2",
-        [organization.into(), notification.into()],
-    )).await.unwrap().unwrap();
-    assert_eq!(reissued.try_get::<String>("", "status").unwrap(), "revoked");
-    assert!(!reissued.try_get::<bool>("", "queued").unwrap());
+    assert!(!queued.try_get::<bool>("", "queued").unwrap());
+    let path = format!("/account/invitations/{id}/accept");
+    let (_, denied, _) = call(&router, &owner, &path, Some(&[("csrf_token", &csrf)])).await;
+    assert_eq!(denied["error"], "invalid_invitation");
+    let (_, accepted, _) = call(
+        &router,
+        &member,
+        &path,
+        Some(&[("csrf_token", &member_csrf)]),
+    )
+    .await;
+    assert_eq!(accepted["code"], 0, "{accepted}");
+    let (_, repeated, _) = call(
+        &router,
+        &member,
+        &path,
+        Some(&[("csrf_token", &member_csrf)]),
+    )
+    .await;
+    assert_eq!(repeated["error"], "invalid_invitation");
+    let (_, page, _) = call(&router, &member, "/account/requests", None).await;
+    assert_eq!(page["data"]["invitations"][0]["status"], "accepted");
     f.cleanup().await;
 }
 
@@ -904,7 +1062,9 @@ async fn explicit_app_revocation_prevents_first_organization_auto_admission() {
         vec![],
     )
     .await;
-    access::revoke_app(db, &actor, f.user, f.app).await.unwrap();
+    access::manage_grant(db, &actor, f.user, f.app, "revoke", Default::default())
+        .await
+        .unwrap();
     assert!(
         !access::ensure_oauth_app_access(db, &session, f.app, 3600)
             .await
@@ -912,9 +1072,19 @@ async fn explicit_app_revocation_prevents_first_organization_auto_admission() {
     );
 
     assert!(access::grant_app(db, &actor, f.user, f.app).await.is_err());
-    access::restore_app(db, &actor, f.user, f.app)
-        .await
-        .unwrap();
+    access::manage_grant(
+        db,
+        &actor,
+        f.user,
+        f.app,
+        "restore",
+        access::Change {
+            revision: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert!(
         access::ensure_oauth_app_access(db, &session, f.app, 3600)
             .await
@@ -949,7 +1119,7 @@ async fn organization_auto_admission_changes_resync_account_projection() {
     )
     .await;
     f.sql(
-        "INSERT INTO user_app_access(user_id,app_id,admission_origin) VALUES($1,$2,'organization')",
+        "INSERT INTO user_app_access(user_id,app_id,admission_origin,direct_source,organization_activated) VALUES($1,$2,'organization',NULL,true)",
         vec![f.user.into(), f.app.into()],
     )
     .await;
@@ -1024,6 +1194,24 @@ async fn organization_auto_admission_changes_resync_account_projection() {
             .unwrap();
         assert_eq!(snapshot["active"], active);
         assert_eq!(
+            snapshot["membership_status"],
+            if active { "active" } else { "disabled" }
+        );
+        assert_eq!(
+            user_center::service::access::active_app_access(&f.state.db, f.user, f.app)
+                .await
+                .unwrap()
+                .is_some(),
+            active
+        );
+        assert_eq!(
+            user_center::service::access::lock_grant_access(&f.state.db, f.user, f.app)
+                .await
+                .unwrap()
+                .is_some(),
+            active
+        );
+        assert_eq!(
             user_center::service::access::ensure_oauth_app_access(
                 &f.state.db,
                 &session,
@@ -1041,6 +1229,23 @@ async fn organization_auto_admission_changes_resync_account_projection() {
         )).await.unwrap().unwrap();
         assert_eq!(row.try_get::<i64>("", "count").unwrap(), 1);
     }
+    // A previous activation cannot preserve credentials after the last organization loses access.
+    f.sql(
+        "UPDATE user_app_access SET admission_origin='explicit', direct_source='admin',
+            direct_granted_at=now()-interval '1 day', direct_expires_at=now(), explicit_until=now()
+         WHERE user_id=$1 AND app_id=$2",
+        vec![f.user.into(), f.app.into()],
+    )
+    .await;
+    user_center::task::access_expiry::run(&f.state)
+        .await
+        .unwrap();
+    let grant = user_center::db::entity::user_app_access::Entity::find_by_id((f.user, f.app))
+        .one(&f.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.token_version, 1);
     f.cleanup().await;
 }
 
@@ -1315,6 +1520,7 @@ impl Fixture {
         .unwrap();
         pero_utils::oauth::jwt::sign_access_token_with_key(
             &pero_utils::oauth::jwt::AccessTokenParams {
+                issued_at: time::OffsetDateTime::now_utc().unix_timestamp(),
                 issuer: &self.state.config.oidc.issuer,
                 user_id: &self.user.to_string(),
                 client_identifier,
@@ -1380,7 +1586,7 @@ async fn call(
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
-async fn account_links_create_users_and_grant_only_the_invited_app() {
+async fn account_links_create_users_and_grant_only_the_invited_scope() {
     use std::net::{Ipv6Addr, SocketAddr};
 
     let f = Fixture::new().await;
@@ -1413,10 +1619,28 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
         ("reason", "Temporary account"),
     ]);
 
-    for (fields, username, app_scoped) in [
-        (account.as_slice(), "platform_invitee", false),
-        (app_fields.as_slice(), "app_invitee", true),
+    let group = Uuid::now_v7();
+    f.sql(
+        "WITH g AS (INSERT INTO access_groups(id,code,name,status,created_by)
+           VALUES($1,'dev','Engineering','active',$2) RETURNING id)
+           INSERT INTO access_group_apps(group_id,app_id,granted_by,expires_at)
+           SELECT id,$3,$2,now()+interval '1 day' FROM g",
+        vec![group.into(), f.admin.into(), f.app.into()],
+    )
+    .await;
+    let group_path = format!("/dashboard/groups/{group}");
+    let group_id = group.to_string();
+    let mut group_fields = account.to_vec();
+    group_fields.push(("group", &group_id));
+    let (_, detail, _) = call(&router, &admin, &group_path, None).await;
+    assert_eq!(detail["data"]["invitation_domains"], json!([]));
+    for (fields, username) in [
+        (account.as_slice(), "platform_invitee"),
+        (app_fields.as_slice(), "app_invitee"),
+        (group_fields.as_slice(), "group_invitee"),
     ] {
+        let app_scoped = fields.iter().any(|(key, _)| *key == "app");
+        let group_scoped = fields.iter().any(|(key, _)| *key == "group");
         let (_, invitation, headers) =
             call(&router, &admin, "/dashboard/invitations", Some(fields)).await;
         assert_eq!(invitation["data"]["purpose"], "invitation_activation");
@@ -1433,6 +1657,7 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
             .join("; ");
         let (_, page, _) = call(&router, &flow_cookies, "/sso/register", None).await;
         assert_eq!(page["data"]["account_invitation"], true);
+        assert_eq!(page["data"]["group_invitation"], group_scoped);
         assert_eq!(page["data"]["status"], "ready");
         assert_eq!(page["data"]["allowed_methods"], json!(["email", "phone"]));
         let csrf = page["data"]["csrf_token"].as_str().unwrap();
@@ -1474,7 +1699,27 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
         let access = user_center::service::access::active_app_access(&f.state.db, user.id, f.app)
             .await
             .unwrap();
-        assert_eq!(access.is_some(), app_scoped);
+        assert_eq!(access.is_some(), app_scoped || group_scoped);
+        if group_scoped {
+            let grant = access.unwrap();
+            assert!(grant.direct_source.is_none() && grant.explicit_until.is_some());
+            let (_, group, _) = call(&router, &admin, &group_path, None).await;
+            assert_eq!(group["data"]["revision"], 1);
+            assert_eq!(group["data"]["rows"][0]["id"], user.id.to_string());
+            let (_, list, _) = call(
+                &router,
+                &admin,
+                "/dashboard/registration?q=Engineering",
+                None,
+            )
+            .await;
+            assert_eq!(list["data"]["rows"][0]["group_name"], "Engineering");
+            let (cookies, _, _, _) = f.login(user.id).await;
+            let (_, portal, _) = call(&router, &cookies, "/account/requests", None).await;
+            let row = &portal["data"]["progress"]["rows"][0];
+            assert_eq!(row["group_invitation"], true);
+            assert!(row["group_name"].is_null());
+        }
         let (_, replayed, _) = call(&router, &browser, "/sso/register", Some(&finalize)).await;
         assert_eq!(replayed["data"]["status"], "completed");
         if let Some((_, phone)) = contact {
@@ -1585,7 +1830,7 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
         vec![],
     )
     .await;
-    for path in [app_path.as_str(), "/dashboard/users/new"] {
+    for path in [app_path.as_str(), "/dashboard/users/new", &group_path] {
         let (_, page, _) = call(&router, &admin, path, None).await;
         assert_eq!(page["data"].get("invitation_domains"), Some(&Value::Null));
     }
@@ -1597,6 +1842,7 @@ async fn account_links_create_users_and_grant_only_the_invited_app() {
     )
     .await;
     assert_eq!(policy_page["data"]["can_invite"], false);
+    assert_eq!(policy_page["data"]["app_name"], "Before");
     assert!(
         policy_page["data"]["rows"]
             .as_array()
@@ -1993,14 +2239,51 @@ async fn open_app_access_checks_verified_domains_after_oauth_request_expires() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn organization_only_apps_reject_self_service_enrollment_from_the_portal() {
-    use user_center::service::{ManagementError, enrollment};
+    use user_center::service::{ManagementError, app, enrollment};
 
     let f = Fixture::new().await;
-    f.sql(
-        "UPDATE apps SET tenant_mode='organization' WHERE id=$1",
-        vec![f.app.into()],
+    let actor = database::management_actor(&f.state.db).await;
+    enrollment::invite(
+        &f.state,
+        &format!("pending-{}@example.test", f.app),
+        enrollment::InvitationTarget::App(f.app),
+        &actor,
+        false,
+        "",
+        enrollment::InvitationDelivery::Email,
     )
-    .await;
+    .await
+    .unwrap();
+    app::update(
+        &f.state.db,
+        &actor,
+        f.app,
+        app::AppUpdate {
+            name: "Before".into(),
+            description: None,
+            homepage_url: None,
+            logo_url: None,
+            tenant_mode: "organization".into(),
+            organization_access: "open".into(),
+            organization_auto_access: false,
+            max_sessions: 1,
+        },
+        3600,
+    )
+    .await
+    .unwrap();
+    let cancelled = f
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT 1 FROM enrollments e JOIN notification_deliveries d ON d.enrollment_id=e.id
+         WHERE e.app_id=$1 AND e.status='revoked' AND d.status='cancelled'",
+            [f.app.into()],
+        ))
+        .await
+        .unwrap();
+    assert!(cancelled.is_some());
     let token = pero_utils::crypto::generate_token();
     f.sql(
         "INSERT INTO enrollments(id,app_id,email,token_hash,status,verified_at,expires_at) VALUES($1,$2,'member@example.test',$3,'ready',now(),now()+interval '1 day')",
@@ -2016,12 +2299,11 @@ async fn organization_only_apps_reject_self_service_enrollment_from_the_portal()
         .unwrap()
         .unwrap();
     let router = user_center::router::build(f.state.clone());
-    let actor = database::management_actor(&f.state.db).await;
     assert!(matches!(
         enrollment::invite(
             &f.state,
             "new-applicant@example.test",
-            Some(f.app),
+            enrollment::InvitationTarget::App(f.app),
             &actor,
             false,
             "",
@@ -2040,6 +2322,8 @@ async fn organization_only_apps_reject_self_service_enrollment_from_the_portal()
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["data"]["can_invite"], false);
+    assert_eq!(view["data"]["app_name"], "Before");
+    assert_eq!(view["data"]["inherited"], true);
     let (status, joined, _) = call(
         &router,
         &cookies,
@@ -2391,27 +2675,33 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
     )
     .await;
     assert_eq!(withdrawn["code"], 0);
-    let (_, limited, _) = call(
-        &router,
-        &cookies,
-        &portal,
-        Some(&[("csrf_token", &csrf), ("action", "join")]),
-    )
-    .await;
-    assert_eq!(limited["error"], "rate_limited");
+    let reapply = async || {
+        call(
+            &router,
+            &cookies,
+            &portal,
+            Some(&[("csrf_token", &csrf), ("action", "join")]),
+        )
+        .await
+        .1
+    };
+    assert_eq!(reapply().await["error"], "rate_limited");
+    // Expiry starts the same cooldown whether the background job has run or not.
     f.sql(
-        "UPDATE application_access_requests SET updated_at=now()-interval '15 seconds'",
+        "UPDATE application_access_requests SET status='pending',requested_until=now()",
         vec![],
     )
     .await;
-    let (_, resubmitted, _) = call(
-        &router,
-        &cookies,
-        &portal,
-        Some(&[("csrf_token", &csrf), ("action", "join")]),
+    assert_eq!(reapply().await["error"], "rate_limited");
+    f.sql(
+        "UPDATE application_access_requests SET requested_until=now()-interval '15 seconds'",
+        vec![],
     )
     .await;
-    assert_eq!(resubmitted["code"], 0);
+    user_center::task::access_expiry::run(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(reapply().await["code"], 0);
     let (_, stale_withdrawal, _) = call(
         &router,
         &cookies,
@@ -2517,6 +2807,7 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
     )
     .await;
     assert_eq!(granted["error"], "app_access_disabled");
+    let (_, blocked, _) = call(&router, &admin, &members, None).await;
     let (_, restored, _) = call(
         &router,
         &admin,
@@ -2524,6 +2815,10 @@ async fn oauth_and_portal_share_domain_checks_and_review() {
         Some(&[
             ("csrf_token", &admin_csrf),
             ("action", "restore"),
+            (
+                "access_revision",
+                &blocked["data"]["rows"][0]["access"]["revision"].to_string(),
+            ),
             ("user_id", &f.user.to_string()),
         ]),
     )
@@ -2555,10 +2850,9 @@ async fn applicants_can_track_organization_decisions_and_received_invitations() 
     )
     .await;
     f.sql(
-        "INSERT INTO tenant_invitations(tenant_id,email,role,token_hash,expires_at,status) VALUES
-           ($1,'Member@EXAMPLE.test','member','visible',now()+interval '1 day','pending'),
-           ($1,'other@example.test','member','hidden',now()+interval '1 day','pending')",
-        vec![tenant.into()],
+        "INSERT INTO tenant_invitations(tenant_id,invitee_id,role,token_hash,expires_at,status)
+         VALUES ($1,$2,'member','visible',now()+interval '1 day','pending')",
+        vec![tenant.into(), f.user.into()],
     )
     .await;
     let router = user_center::router::build(f.state.clone());
@@ -2832,6 +3126,7 @@ async fn approval_progress_members_and_audit_share_existing_security() {
     )
     .await;
     assert_eq!(page["data"]["pending_count"], 105);
+    assert!(page["data"]["app_name"].is_null());
     assert!(!page["data"]["rows"].as_array().unwrap().is_empty());
     assert!(!page.to_string().contains("token_hash"));
     let (_, progress, _) = call(&router, &owner, "/account/requests", None).await;
@@ -2893,6 +3188,7 @@ async fn approval_progress_members_and_audit_share_existing_security() {
     )
     .await;
     assert_eq!(list["data"]["rows"][0]["user_id"], f.user.to_string());
+    assert_eq!(list["data"]["app_status"], "active");
     assert_eq!(
         call(
             &router,
@@ -2901,6 +3197,10 @@ async fn approval_progress_members_and_audit_share_existing_security() {
             Some(&[
                 ("csrf_token", &csrf),
                 ("action", "revoke"),
+                (
+                    "access_revision",
+                    &list["data"]["rows"][0]["access"]["revision"].to_string()
+                ),
                 ("user_id", &f.user.to_string())
             ])
         )
@@ -4279,7 +4579,7 @@ async fn dynamic_permissions_are_scoped_versioned_and_revoke_sessions() {
             "/dashboard/admins",
             Some(&[
                 ("csrf_token", &super_csrf),
-                ("username", "workflow_user"),
+                ("user_id", &f.user.to_string()),
                 ("role", "admin")
             ])
         )
@@ -4616,7 +4916,7 @@ async fn dynamic_permissions_are_scoped_versioned_and_revoke_sessions() {
             "/dashboard/admins",
             Some(&[
                 ("csrf_token", &super_csrf),
-                ("username", "workflow_user"),
+                ("user_id", &f.user.to_string()),
                 ("role", role),
             ]),
         )
@@ -5315,5 +5615,516 @@ async fn native_introspection_shares_live_roles_only_with_the_same_app_backend()
             .unwrap()
             .is_none()
     );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn groups_and_temporary_access_share_one_membership() {
+    let f = Fixture::new().await;
+    let (admin, csrf) = f.admin_login().await;
+    let app = user_center::router::build(f.state.clone());
+    let post = async |url: &str, body: Value| {
+        let (status, value, _) = call(
+            &app,
+            &admin,
+            url,
+            Some(&[("csrf_token", &csrf), ("change", &body.to_string())]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{url} {value}");
+        value["data"].clone()
+    };
+    let group = post(
+        "/dashboard/groups",
+        json!({"action":"create","code":"eng","name":"Engineering"}),
+    )
+    .await;
+    let url = format!("/dashboard/groups/{}", group["id"].as_str().unwrap());
+    let change = async |revision: i64, action: &str, ids: Vec<Uuid>| {
+        let mut body = json!({"action":action,"revision":revision,"ids":ids});
+        let preview = post(&url, body.clone()).await;
+        if revision < 2 {
+            assert_eq!(preview["after"], json!([]), "disabled group");
+        }
+        body["preview_digest"] = preview["preview_digest"].clone();
+        post(&url, body).await;
+    };
+    change(0, "add_member", vec![f.user]).await;
+    change(1, "add_app", vec![f.app]).await;
+    change(2, "enable", vec![]).await;
+    let group_id = group["id"].as_str().unwrap();
+    let invite = async |email: &str| {
+        call(
+            &app,
+            &admin,
+            "/dashboard/invitations",
+            Some(&[
+                ("csrf_token", &csrf),
+                ("group", group_id),
+                ("email", email),
+                ("delivery", "manual"),
+            ]),
+        )
+        .await
+        .1
+    };
+    assert_eq!(
+        invite("member@example.test").await["error"],
+        "enrollment_existing_group_invitee"
+    );
+    let mut disable = json!({"action":"disable","revision":3});
+    let preview = post(&url, disable.clone()).await;
+    disable["preview_digest"] = preview["preview_digest"].clone();
+    let invitation = invite("new@example.test").await;
+    // A new invitation changes what disabling the group would revoke.
+    let (_, stale, _) = call(
+        &app,
+        &admin,
+        &url,
+        Some(&[("csrf_token", &csrf), ("change", &disable.to_string())]),
+    )
+    .await;
+    assert_eq!(stale["error"], "access_preview_changed");
+    let link = url::Url::parse(invitation["data"]["secret"].as_str().unwrap()).unwrap();
+    let token = link
+        .query_pairs()
+        .find(|(key, _)| key == "token")
+        .unwrap()
+        .1;
+    assert_eq!(
+        invite("new@example.test").await["error"],
+        "enrollment_invitation_exists"
+    );
+    for page in [
+        "/dashboard/groups",
+        &url,
+        &format!("{url}?kind=app"),
+        &format!("{url}/candidates?kind=app"),
+    ] {
+        let (status, data, _) = call(&app, &admin, page, None).await;
+        assert_eq!(status, StatusCode::OK, "{page} {data}");
+    }
+    let members = format!("/dashboard/apps/{}/members", f.app);
+    let (_, page, _) = call(&app, &admin, &members, None).await;
+    assert_eq!(
+        page["data"]["rows"][0]["access"]["groups"][0]["name"], "Engineering",
+        "{page}"
+    );
+    let end = (time::OffsetDateTime::now_utc() + time::Duration::hours(3))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, v, _) = call(
+        &app,
+        &admin,
+        &members,
+        Some(&[
+            ("csrf_token", &csrf),
+            ("action", "grant"),
+            ("username", "workflow_user"),
+            ("expires_at", &end),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let access = async || {
+        user_center::service::access::active_app_access(&f.state.db, f.user, f.app)
+            .await
+            .unwrap()
+    };
+    assert!(access().await.unwrap().explicit_until.is_none());
+    change(3, "remove_member", vec![f.user]).await;
+    let remaining = access().await.unwrap();
+    assert!(remaining.explicit_until.is_some());
+    assert_eq!(remaining.token_version, 0);
+    user_center::task::access_expiry::run(&f.state)
+        .await
+        .unwrap();
+    assert!(access().await.unwrap().reminder_id.is_some());
+    let queued = async || {
+        f.state
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT id FROM notification_outbox WHERE user_id=$1 AND kind='app_access_expiring'",
+                [f.user.into()],
+            ))
+            .await
+            .unwrap()
+            .len()
+    };
+    user_center::task::access_expiry::run(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(queued().await, 1);
+    // A cancelled reminder must not suppress delivery to the new verified address.
+    f.sql(
+        "UPDATE users SET email='replacement@example.test',email_verified_at=now() WHERE id=$1",
+        vec![f.user.into()],
+    )
+    .await;
+    assert_eq!(queued().await, 0);
+    user_center::task::access_expiry::run(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(queued().await, 1);
+    f.sql(
+        "UPDATE user_app_access SET direct_expires_at=now(),explicit_until=now() WHERE user_id=$1",
+        vec![f.user.into()],
+    )
+    .await;
+    assert_eq!(queued().await, 0);
+    assert!(access().await.is_none());
+    let without_source = format!("{members}?status=none");
+    let (_, page, _) = call(&app, &admin, &without_source, None).await;
+    assert_eq!(page["data"]["rows"][0]["access"]["origin"], "none");
+
+    // A retired app's expired binding stays in group history but is not part of this grant.
+    f.sql("WITH retired AS (INSERT INTO apps(code,name,status) VALUES('old','Old','disabled') RETURNING id)
+        INSERT INTO access_group_apps(group_id,app_id,granted_by,granted_at,expires_at)
+        SELECT g.id,r.id,$1,now()-interval '2 days',now()-interval '1 day'
+        FROM retired r CROSS JOIN access_groups g",vec![f.admin.into()]).await;
+    f.sql("UPDATE oauth_clients SET account_sync_enabled=true,account_sync_uri='https://example.test/events' WHERE id=$1",vec![f.client.into()]).await;
+    f.sql("DELETE FROM account_sync_deliveries", vec![]).await;
+    // Regrant before the worker settles expiry. The preview must not enqueue extra events.
+    change(4, "add_member", vec![f.user]).await;
+    user_center::task::access_expiry::run(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(access().await.unwrap().token_version, 1);
+    let events = f
+        .state
+        .db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT array_agg(kind ORDER BY kind) AS kinds,
+           (SELECT count(*) FROM audit_events WHERE action='app.access.expired') AS expiries
+         FROM account_sync_deliveries",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        events.try_get::<Vec<String>>("", "kinds").unwrap(),
+        [
+            "membership.granted",
+            "membership.revoked",
+            "tenant.membership.changed",
+            "tenant.membership.changed"
+        ]
+    );
+    assert_eq!(events.try_get::<i64>("", "expiries").unwrap(), 1);
+    change(5, "remove_member", vec![f.user]).await;
+    let (_, page, _) = call(&app, &admin, &without_source, None).await;
+    assert_eq!(page["data"]["rows"][0]["user_id"], f.user.to_string());
+    let (_, page, _) = call(&app, &admin, &format!("{members}?status=disabled"), None).await;
+    assert_eq!(page["data"]["rows"], json!([]));
+    change(6, "add_member", vec![f.user]).await;
+    let revoke = async |revision: i64| {
+        call(
+            &app,
+            &admin,
+            &members,
+            Some(&[
+                ("csrf_token", &csrf),
+                ("action", "revoke"),
+                ("user_id", &f.user.to_string()),
+                ("access_revision", &revision.to_string()),
+            ]),
+        )
+        .await
+    };
+    let revision = access().await.unwrap().access_revision;
+    assert_eq!(revoke(revision - 1).await.0, StatusCode::CONFLICT);
+    let (status, result, _) = revoke(revision).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (_, page, _) = call(&app, &admin, &members, None).await;
+    assert_eq!(page["data"]["rows"][0]["access"]["origin"], "blocked");
+
+    // A new group grant must not be activated by an unblock from a stale page.
+    change(7, "remove_member", vec![f.user]).await;
+    let (_, page, _) = call(&app, &admin, &members, None).await;
+    let unblock = async |page: &Value| {
+        call(
+            &app,
+            &admin,
+            &members,
+            Some(&[
+                ("csrf_token", &csrf),
+                ("action", "unblock"),
+                ("user_id", &f.user.to_string()),
+                (
+                    "access_revision",
+                    &page["data"]["rows"][0]["access"]["revision"].to_string(),
+                ),
+            ]),
+        )
+        .await
+    };
+    change(8, "add_member", vec![f.user]).await;
+    assert_eq!(unblock(&page).await.1["error"], "access_revision_conflict");
+    assert!(access().await.is_none());
+    let (_, page, _) = call(&app, &admin, &members, None).await;
+    assert_eq!(unblock(&page).await.0, StatusCode::OK);
+    assert!(access().await.unwrap().direct_source.is_none());
+
+    // The disabled application still allows a shorter term, but no extension.
+    f.sql(
+        "UPDATE apps SET status='disabled' WHERE id=$1",
+        vec![f.app.into()],
+    )
+    .await;
+    let mut term = json!({"action":"term_app","revision":9,"ids":[f.app],"reason":"wind down","expires_at":end});
+    let preview = post(&url, term.clone()).await;
+    term["preview_digest"] = preview["preview_digest"].clone();
+    post(&url, term).await;
+    let extend = json!({"action":"term_app","revision":10,"ids":[f.app],"reason":"extend"});
+    let (_, result, _) = call(
+        &app,
+        &admin,
+        &url,
+        Some(&[("csrf_token", &csrf), ("change", &extend.to_string())]),
+    )
+    .await;
+    assert_eq!(result["error"], "group_relation_conflict");
+    // A failed group grant must not create a standalone account or consume the link.
+    use user_center::service::enrollment;
+    let id = enrollment::verify(&f.state, &token).await.unwrap();
+    let input = enrollment::FinalizeInput {
+        username: "group_pending",
+        password: "ValidPass123!",
+        ..Default::default()
+    };
+    assert!(matches!(
+        enrollment::finalize(&f.state, &token, input, None, None).await,
+        Err(user_center::service::ManagementError::Invalid(
+            "invalid_app_id"
+        ))
+    ));
+    assert!(
+        user_center::db::helper::user::find_by_identifier(&f.state.db, "username", "group_pending")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        enrollment::progress(&f.state.db, id).await.unwrap().status,
+        "ready"
+    );
+    let mut disable = json!({"action":"disable","revision":10});
+    let preview = post(&url, disable.clone()).await;
+    assert_eq!(preview["revoked_invitations"], 1);
+    disable["preview_digest"] = preview["preview_digest"].clone();
+    post(&url, disable).await;
+    assert_eq!(
+        enrollment::progress(&f.state.db, id).await.unwrap().status,
+        "revoked"
+    );
+    assert_eq!(
+        invite("new@example.test").await["error"],
+        "enrollment_unavailable"
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn renewal_requires_approval_and_preserves_the_original_deadline_until_approved() {
+    use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+    let f = Fixture::new().await;
+    let (admin, csrf) = f.admin_login().await;
+    let (user, nonce, _, _) = f.login(f.user).await;
+    let app = user_center::router::build(f.state.clone());
+    let members = format!("/dashboard/apps/{}/members", f.app);
+    let portal = format!("/account/applications/{}", f.app);
+    let start = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let end = |hours| (start + Duration::hours(hours)).format(&Rfc3339).unwrap();
+    let grant = async || {
+        let (status, result, _) = call(
+            &app,
+            &admin,
+            &members,
+            Some(&[
+                ("action", "grant"),
+                ("csrf_token", &csrf),
+                ("username", "workflow_user"),
+                ("expires_at", &end(1)),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+    };
+    grant().await;
+    f.sql(
+        "UPDATE registration_policies SET approval_required=true",
+        vec![],
+    )
+    .await;
+    let renew = async |hours| {
+        let (status, result, _) = call(
+            &app,
+            &user,
+            &portal,
+            Some(&[
+                ("action", "renew"),
+                ("csrf_token", &nonce),
+                ("requested_until", &end(hours)),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+    };
+    renew(3).await;
+    grant().await; // Retrying the same grant must leave the renewal actionable.
+    let (_, page, _) = call(&app, &admin, &members, None).await;
+    let pending = &page["data"]["requests"][0];
+    assert_eq!(pending["current_until"], end(1), "{page}");
+    let approve = async |until: String| {
+        call(
+            &app,
+            &admin,
+            &members,
+            Some(&[
+                ("csrf_token", &csrf),
+                ("action", "approve"),
+                ("request_id", pending["id"].as_str().unwrap()),
+                ("expires_at", &until),
+            ]),
+        )
+        .await
+    };
+    assert_eq!(approve(end(4)).await.1["error"], "invalid_expiry");
+    assert_eq!(approve(end(2)).await.0, StatusCode::OK);
+    let (_, requests, _) = call(&app, &user, "/account/requests", None).await;
+    assert_eq!(requests["data"]["applications"][0]["until"], end(2));
+
+    renew(4).await;
+    // A partial extension moves the renewal deadline, a sufficient one closes it.
+    for hours in [3, 5] {
+        let (_, page, _) = call(&app, &admin, &members, None).await;
+        let revision = page["data"]["rows"][0]["access"]["revision"].to_string();
+        let (status, result, _) = call(
+            &app,
+            &admin,
+            &members,
+            Some(&[
+                ("csrf_token", &csrf),
+                ("action", "set_expiry"),
+                ("user_id", &f.user.to_string()),
+                ("access_revision", &revision),
+                ("expires_at", &end(hours)),
+                ("reason", "project extended"),
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let (_, page, _) = call(&app, &admin, &members, None).await;
+        let requests = &page["data"]["requests"];
+        if hours == 3 {
+            assert_eq!(requests[0]["current_until"], end(3));
+        } else {
+            assert_eq!(*requests, json!([]));
+        }
+    }
+    let (_, requests, _) = call(&app, &user, "/account/requests", None).await;
+    assert_eq!(requests["data"]["applications"][0]["status"], "closed");
+
+    // The last grant can expire between opening the page and confirming withdrawal.
+    f.sql(
+        "INSERT INTO user_consents(user_id,client_id,scopes) VALUES($1,$2,ARRAY['openid'])",
+        vec![f.user.into(), f.client.into()],
+    )
+    .await;
+    f.sql(
+        "UPDATE user_app_access SET direct_expires_at=now(),explicit_until=now() WHERE user_id=$1",
+        vec![f.user.into()],
+    )
+    .await;
+    let (status, _, _) = call(
+        &app,
+        &user,
+        &portal,
+        Some(&[("action", "leave"), ("csrf_token", &nonce)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, page, _) = call(&app, &admin, &members, None).await;
+    assert_eq!(page["data"]["rows"][0]["access"]["origin"], "blocked");
+    assert!(
+        f.state
+            .db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT 1 FROM user_consents"
+            ))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn direct_grant_after_expiry_does_not_approve_an_old_renewal() {
+    let f = Fixture::new().await;
+    let (admin, csrf) = f.admin_login().await;
+    let (user, nonce, _, _) = f.login(f.user).await;
+    let request = Uuid::now_v7();
+    let router = user_center::router::build(f.state.clone());
+    f.sql(
+        "WITH expired AS (
+           INSERT INTO user_app_access(user_id,app_id,direct_granted_at,direct_expires_at,explicit_until)
+           VALUES ($1,$2,now()-interval '1 day',now(),now()) RETURNING direct_expires_at
+         )
+         INSERT INTO application_access_requests(id,user_id,app_id,intent,renewal_base,requested_until)
+         SELECT $3,$1,$2,'renew',direct_expires_at,now()+interval '2 days' FROM expired",
+        vec![f.user.into(), f.app.into(), request.into()],
+    ).await;
+    // A stale browser cannot withdraw a lapsed renewal before the worker settles it.
+    let (_, result, _) = call(
+        &router,
+        &user,
+        &format!("/account/applications/{}", f.app),
+        Some(&[
+            ("csrf_token", &nonce),
+            ("action", "withdraw"),
+            ("request_id", &request.to_string()),
+        ]),
+    )
+    .await;
+    assert_eq!(result["error"], "request_not_pending", "{result}");
+    let end = (time::OffsetDateTime::now_utc() + time::Duration::days(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, result, _) = call(
+        &router,
+        &admin,
+        &format!("/dashboard/apps/{}/members", f.app),
+        Some(&[
+            ("csrf_token", &csrf),
+            ("action", "grant"),
+            ("username", "workflow_user"),
+            ("expires_at", &end),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let row = f
+        .state
+        .db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT r.status,r.decided_by IS NULL AND r.approved_until IS NULL AS undecided,
+                r.updated_at=r.renewal_base AS closed_at_expiry,a.direct_source
+         FROM application_access_requests r JOIN user_app_access a USING(user_id,app_id)",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<String>("", "status").unwrap(), "closed");
+    assert!(row.try_get::<bool>("", "undecided").unwrap());
+    assert!(row.try_get::<bool>("", "closed_at_expiry").unwrap());
+    assert_eq!(row.try_get::<String>("", "direct_source").unwrap(), "admin");
     f.cleanup().await;
 }

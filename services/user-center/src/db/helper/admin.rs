@@ -54,7 +54,7 @@ pub async fn list_apps(
         query = query
             .filter(Expr::cust_with_values(
                 format!(
-                    "EXISTS (SELECT 1 FROM application_access_requests r
+                    "EXISTS (SELECT 1 FROM current_app_requests r
                          WHERE r.app_id = apps.id AND {PENDING_REQUESTS})"
                 ),
                 [sea_orm::Value::from(access.super_admin), reviewer.into()],
@@ -177,7 +177,8 @@ pub async fn list_user_access(
     user_id: Uuid,
     access: &Access,
 ) -> Result<Vec<(user_app_access::Model, apps::Model)>, DbErr> {
-    let mut query = user_app_access::Entity::find();
+    let mut query = super::user::effective_app_access()
+        .filter(user_app_access::Column::AdmissionOrigin.ne("none"));
     if !access.super_admin {
         query =
             query.filter(user_app_access::Column::AppId.is_in(access.app_ids(P::AppsMembersRead)));
@@ -196,7 +197,7 @@ pub async fn list_user_access(
 pub async fn list_all_apps_brief(
     db: &DatabaseConnection,
     access: Option<&Access>,
-) -> Result<Vec<(Uuid, String, String)>, DbErr> {
+) -> Result<Vec<(Uuid, String, String, bool)>, DbErr> {
     let mut query = apps::Entity::find();
     if !access.is_some_and(|access| access.super_admin) {
         query = query.filter(apps::Column::System.eq(false));
@@ -209,7 +210,12 @@ pub async fn list_all_apps_brief(
     }
     query
         .select_only()
-        .columns([apps::Column::Id, apps::Column::Code, apps::Column::Name])
+        .columns([
+            apps::Column::Id,
+            apps::Column::Code,
+            apps::Column::Name,
+            apps::Column::System,
+        ])
         .order_by_asc(apps::Column::Name)
         .into_tuple()
         .all(db)

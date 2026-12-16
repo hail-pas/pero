@@ -1,5 +1,4 @@
 use crate::db::entity::authorization_requests;
-use crate::service::contact::ContactChannel;
 use crate::{service::enrollment, state::app::AppState, web::util};
 use axum::{
     Form,
@@ -55,7 +54,9 @@ struct View<'a> {
     social: bool,
     tenant_name: String,
     tenant_invitation: bool,
+    tenant_role: Option<String>,
     account_invitation: bool,
+    group_invitation: bool,
     manual_delivery: bool,
     password_policy: &'a crate::config::PasswordConfig,
     existing_account: bool,
@@ -68,7 +69,8 @@ struct View<'a> {
     can_resend: bool,
     already_admitted: bool,
     error: String,
-    expires_at: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<time::OffsetDateTime>,
 }
 pub(crate) fn clear_flow(jar: CookieJar) -> CookieJar {
     // Requests outside /sso do not carry these cookies. Explicit expiration
@@ -566,15 +568,11 @@ async fn render(
     } else {
         None
     };
-    let blocked = if existing.is_some()
-        && row
-            .as_ref()
-            .is_some_and(|r| r.invitation && r.app_id.is_some())
-    {
-        "enrollment_existing_app_invitee"
-    } else {
-        blocked
-    };
+    let blocked = row
+        .as_ref()
+        .filter(|_| existing.is_some())
+        .and_then(enrollment::Enrollment::existing_invitee_error)
+        .unwrap_or(blocked);
     let matching_account = session.as_ref().is_some_and(|s| {
         existing.as_ref().is_some_and(|user| s.user_id == user.id)
             || row
@@ -640,7 +638,9 @@ async fn render(
             social: social_only || row.as_ref().is_some_and(|r| r.provider_id.is_some()),
             tenant_name: String::new(),
             tenant_invitation: false,
+            tenant_role: None,
             account_invitation,
+            group_invitation: row.as_ref().is_some_and(|r| r.group_id.is_some()),
             manual_delivery: row.as_ref().is_some_and(|row| row.manual_delivery),
             password_policy: &state.config.password,
             existing_account: existing.is_some(),
@@ -659,11 +659,7 @@ async fn render(
                 && blocked.is_empty(),
             already_admitted,
             error: if blocked.is_empty() { error } else { blocked }.to_owned(),
-            expires_at: row.as_ref().and_then(|r| {
-                r.expires_at
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .ok()
-            }),
+            expires_at: row.as_ref().map(|r| r.expires_at),
         },
         jar,
     )
@@ -724,24 +720,13 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
         Ok(v) => v,
         Err(e) => return util::management_response(Err(e)),
     };
-    let existing = match ContactChannel::Email
-        .find_account(&state.db, &invite.email)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return util::dependency_error(e),
-    };
     let session = match registration_session(state, &jar).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let matching_account = session.as_ref().is_some_and(|s| {
-        if invite.status == "accepted" {
-            invite.accepted_user_id == Some(s.user_id)
-        } else {
-            existing.as_ref().is_some_and(|u| s.user_id == u.id)
-        }
-    });
+    let matching_account = session
+        .as_ref()
+        .is_some_and(|s| invite.invitee_id == s.user_id);
     let already_admitted = if let Some(session) = session.as_ref().filter(|_| matching_account) {
         match crate::db::entity::tenant_members::Entity::find_by_id((
             invite.tenant_id,
@@ -756,29 +741,13 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
     } else {
         false
     };
-    let social = social_proof(state, &jar).is_some_and(|p| {
-        p.is_fresh()
-            && p.invitation_hash.as_deref() == Some(pero_utils::crypto::sha256_hex(token).as_str())
-    });
-    let policy_error = policy
-        .check_tenant_invitation(&invite.email, existing.is_some())
-        .err();
-    let closed = policy_error.is_some();
-    let providers =
-        if invite.status == "pending" && !closed && existing.is_none() && session.is_none() {
-            match registration_providers(state, None, None).await {
-                Ok(v) => v,
-                Err(e) => return util::dependency_error(e),
-            }
-        } else {
-            vec![]
-        };
+    let closed = policy.emergency_stop;
     let flow = flow_binding(state, &jar);
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
     let error = if invite.status == "blocked" {
         "tenant_disabled"
     } else if invite.status == "pending" && error.is_empty() {
-        policy_error.unwrap_or("")
+        if closed { "registration_closed" } else { "" }
     } else {
         error
     };
@@ -792,7 +761,7 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
                 "invite_only".into()
             },
             app: invite.app_id,
-            email: invite.email,
+            email: String::new(),
             phone: String::new(),
             app_name: String::new(),
             status: match invite.status.as_str() {
@@ -801,23 +770,25 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
                 _ => invite.status,
             },
             reason: String::new(),
-            social,
+            social: false,
             tenant_name: invite.tenant_name,
             tenant_invitation: true,
+            tenant_role: matching_account.then_some(invite.role),
             account_invitation: false,
+            group_invitation: false,
             manual_delivery: false,
             password_policy: &state.config.password,
-            existing_account: existing.is_some(),
+            existing_account: true,
             signed_in: session.is_some(),
             matching_account,
             allowed_methods: vec![],
-            providers,
+            providers: vec![],
             flow,
             can_act: true,
             can_resend: false,
             already_admitted,
             error: error.to_owned(),
-            expires_at: None,
+            expires_at: matching_account.then_some(invite.expires_at),
         },
         jar,
     )
@@ -959,8 +930,8 @@ async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
         crate::service::tenant::invitation_progress(&state.db, token)
             .await
             .map(|invite| {
-                (invite.status == "accepted" && invite.accepted_user_id == Some(session.user_id))
-                    .then_some(enrollment::EnrollmentResult {
+                (invite.status == "accepted" && invite.invitee_id == session.user_id).then_some(
+                    enrollment::EnrollmentResult {
                         user_id: session.user_id,
                         identity: None,
                         authenticated_at: None,
@@ -968,7 +939,8 @@ async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
                         client_id: invite.client_id,
                         auth_request_id: None,
                         tenant_id: Some(invite.tenant_id),
-                    })
+                    },
+                )
             })
     } else {
         let row = if let Some(claim) = progress_claim(state, &jar) {
@@ -1044,19 +1016,15 @@ pub async fn post(
         match input.action.as_str() {
             "finalize" => {
                 let session = match registration_session(&state, &jar).await {
-                    Ok(session) => session,
+                    Ok(Some(session)) => session,
+                    Ok(None) => {
+                        return render_invitation(&state, jar, "existing_account_login_required")
+                            .await;
+                    }
                     Err(response) => return *response,
                 };
-                let proof = social_proof(&state, &jar);
-                return match crate::service::tenant::finalize_invitation(
-                    &state,
-                    token,
-                    &input.username,
-                    &input.password,
-                    session.as_ref(),
-                    proof.as_ref(),
-                )
-                .await
+                return match crate::service::tenant::finalize_invitation(&state, token, &session)
+                    .await
                 {
                     Ok(result) => {
                         crate::web::login_flow::finish_enrollment(
@@ -1187,7 +1155,7 @@ pub async fn post(
             let proof = social_proof(&state, &jar);
             let previous = claim.as_ref().map(|claim| claim.id);
             let id = if let Some(proof) = &proof {
-                if !proof.is_fresh() || proof.invitation_hash.is_some() || proof.app != app {
+                if !proof.is_fresh() || proof.app != app {
                     return util::management_response(Err(
                         crate::service::ManagementError::Invalid(
                             "social_reauthentication_required",
@@ -1246,13 +1214,17 @@ pub async fn social(
     info: crate::service::social::SocialUserInfo,
     request: Option<&authorization_requests::Model>,
 ) -> Response {
+    if tenant_token(&jar).is_some() {
+        return social_failure(
+            jar,
+            crate::service::ManagementError::Invalid("existing_account_login_required"),
+        );
+    }
     if let Err(e) = enrollment::allow_social(&state.db, provider).await {
         return social_failure(jar, e);
     }
     let app = request.map(|request| request.app_id);
-    let invitation_hash = tenant_token(&jar).map(pero_utils::crypto::sha256_hex);
     let mut proof = SocialProof {
-        invitation_hash,
         provider,
         subject: info.sub.clone(),
         proved_at: time::OffsetDateTime::now_utc().unix_timestamp(),
@@ -1261,11 +1233,7 @@ pub async fn social(
         enrollment_id: None,
     };
     let mut pending_id = None;
-    if let Some(token) = tenant_token(&jar) {
-        if let Err(e) = crate::service::tenant::invitation(&state.db, token).await {
-            return social_failure(jar, e);
-        }
-    } else if let Some(token) = flow_token(&jar) {
+    if let Some(token) = flow_token(&jar) {
         let row = match enrollment::lookup(&state.db, token).await {
             Ok(row) => row,
             Err(e) => return social_failure(jar, e),

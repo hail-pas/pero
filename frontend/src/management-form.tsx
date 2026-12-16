@@ -64,12 +64,18 @@ export function ManagementForm({
     <>
       <Heading
         title={t(managementTitles[kind][data.mode])}
+        description={
+          data.mode === "edit" &&
+          (kind === "users" ? data.form.username : data.form.name)
+        }
         back={`/dashboard/${kind}`}
       />
       <Panel
         title={t(inviting ? "创建邀请" : "基本信息")}
         description={
-          inviting ? undefined : t("带 * 的字段为必填项，保存后立即生效。")
+          inviting
+            ? t("此邀请仅用于创建平台账户。")
+            : t("带 * 的字段为必填项，保存后立即生效。")
         }
       >
         {inviting && invitationDomains === null ? (
@@ -117,6 +123,12 @@ export function ManagementForm({
                   navigate(`/dashboard/${kind}`),
                 );
               } else {
+                // The provider edit form does not expose the logout endpoint.
+                if (kind === "providers" && data.mode === "edit")
+                  values = {
+                    ...values,
+                    end_session_endpoint: data.form.end_session_endpoint,
+                  };
                 await mutate(
                   path,
                   inviting

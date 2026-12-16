@@ -1,10 +1,19 @@
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 
-use crate::db::entity::users;
+use crate::db::entity::{user_app_access, users};
 use crate::db::enums::UserStatus;
 
-pub async fn find_by_identifier(
-    db: &DatabaseConnection,
+/// Read the live grant, preserving the entity alias for joins and pagination.
+pub(crate) fn effective_app_access() -> sea_orm::Select<user_app_access::Entity> {
+    let mut query = user_app_access::Entity::find();
+    sea_orm::QueryTrait::query(&mut query)
+        .from_clear()
+        .from_as("effective_user_app_access", user_app_access::Entity);
+    query
+}
+
+pub async fn find_by_identifier<C: ConnectionTrait>(
+    db: &C,
     identifier_type: &str,
     identifier: &str,
 ) -> Result<Option<users::Model>, sea_orm::DbErr> {

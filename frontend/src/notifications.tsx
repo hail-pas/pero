@@ -72,6 +72,7 @@ export function Notifications({
     enrollment: t("注册与邀请"),
     enrollment_rejected: t("申请已拒绝"),
     tenant_invitation: t("组织邀请"),
+    app_access_expiring: t("应用访问即将到期"),
     sessions_revoked: t("登录会话已撤销"),
     "sync.requested": t("请求同步"),
     "membership.granted": t("已授予应用访问资格"),

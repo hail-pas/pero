@@ -63,6 +63,7 @@ export function Integration({
         title={t("接入向导与诊断")}
         description={d.app.name}
         back={`/dashboard/apps/${d.app.id}`}
+        backLabel={t("返回应用详情")}
       />
       {d.error === "integration_test_expired" && (
         <Button component={RouterLink} to={base} sx={{ mb: 2 }}>

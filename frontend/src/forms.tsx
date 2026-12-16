@@ -30,7 +30,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { RequestError, requestErrorText, type Values } from "./api";
+import { errorText, RequestError, requestErrorText, type Values } from "./api";
 import {
   createPhoneDraft,
   PhoneNumberField,
@@ -88,10 +88,44 @@ export interface FormPreset {
   parameter?: {
     label: string;
     hint: string;
-    pattern: string;
+    pattern: RegExp;
+    invalid: string;
     values: (input: string) => Values;
   };
 }
+
+export const usernameField: Field = {
+  name: "username",
+  label: "用户名",
+  required: true,
+  autoComplete: "username",
+  hint: "使用 3–64 个字符，可包含英文字母、数字、下划线和连字符。",
+  validate: (value) => {
+    const username = String(value ?? "").trim();
+    if (/[^a-zA-Z0-9_-]/.test(username))
+      return () => errorText("username_chars_invalid");
+    if (username.length < 3 || username.length > 64)
+      return () => errorText("username_length_invalid");
+  },
+};
+
+export const exactUsernameField: Field = {
+  ...usernameField,
+  label: "完整用户名",
+  autoComplete: "off",
+  hint: undefined,
+};
+
+export const accessDeadline: Field = {
+  name: "expires_at",
+  label: "截止时间（本地时间）",
+  type: "datetime-local",
+  hint: "留空表示永久有效",
+};
+export const changeReason: Field = {
+  name: "reason",
+  label: "备注（选填）",
+};
 
 function optionsOf(field: Field, values: Values) {
   if (!field.options) return [];
@@ -181,6 +215,8 @@ export function FieldsForm({
   const [presetId, setPresetId] = useState("");
   const [presetParameter, setPresetParameter] = useState("");
   const selectedPreset = presets?.find((preset) => preset.id === presetId);
+  const parameter = selectedPreset?.parameter;
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [submittingState, setBusy] = useState(false),
     [error, setError] = useState<{ value: Message | Error }>(),
     [fieldErrors, setFieldErrors] = useState<Record<string, Message>>({}),
@@ -216,6 +252,12 @@ export function FieldsForm({
     busy || field.disabled || Boolean(field.disabledWhen?.(values));
   function validateField(field: Field) {
     if (field.type === "notice") return "";
+    // A partially entered date also reads as "", which would grant permanent access.
+    if (field.type === "datetime-local") {
+      const control = formRef.current?.elements.namedItem(field.name);
+      if (control instanceof HTMLInputElement && control.validity.badInput)
+        return "请填写完整有效的日期和时间。";
+    }
     const value = values[field.name];
     const input = inputs[field.name];
     if (value === null && isPhoneDraft(input)) return phoneInputError(input);
@@ -247,6 +289,8 @@ export function FieldsForm({
     e.preventDefault();
     if (submitting.current || disabled) return;
     const nextErrors: Record<string, Message> = {};
+    if (parameter && values.enabled && !parameter.pattern.test(presetParameter))
+      nextErrors.presetParameter = parameter.invalid;
     for (const field of visibleFields) {
       const message = validateField(field);
       if (message) nextErrors[field.name] = message;
@@ -254,6 +298,8 @@ export function FieldsForm({
     setFieldErrors(nextErrors);
     const firstInvalid = Object.keys(nextErrors)[0];
     if (firstInvalid) {
+      if (advancedFields.some((field) => field.name === firstInvalid))
+        setAdvancedOpen(true);
       setError({ value: nextErrors[firstInvalid] });
       focusField(firstInvalid);
       return;
@@ -263,7 +309,13 @@ export function FieldsForm({
     onBusyChange?.(true);
     setError(undefined);
     try {
-      await submit(values);
+      const payload = { ...values };
+      for (const field of visibleFields) {
+        const value = payload[field.name];
+        if (field.type === "datetime-local" && !filters && value)
+          payload[field.name] = new Date(String(value)).toISOString();
+      }
+      await submit(payload);
     } catch (e) {
       setError({ value: e instanceof Error ? e : "操作未完成，请重试。" });
     } finally {
@@ -400,6 +452,9 @@ export function FieldsForm({
         }
         onChange={(e) => change(f.name, e.target.value)}
         slotProps={{
+          ...(f.type === "datetime-local"
+            ? { inputLabel: { shrink: true } }
+            : {}),
           ...(f.type === "password"
             ? {
                 input: {
@@ -574,28 +629,29 @@ export function FieldsForm({
                 </MenuItem>
               ))}
             </TextField>
-            {selectedPreset?.parameter && (
+            {parameter && (
               <TextField
                 size="small"
-                label={t(selectedPreset.parameter.label)}
-                helperText={t(selectedPreset.parameter.hint)}
-                required
+                name="presetParameter"
+                label={t(parameter.label)}
+                helperText={t(fieldErrors.presetParameter || parameter.hint)}
+                error={!!fieldErrors.presetParameter}
+                required={Boolean(values.enabled)}
                 disabled={busy}
                 value={presetParameter}
                 slotProps={{
-                  htmlInput: { pattern: selectedPreset.parameter.pattern },
+                  htmlInput: { pattern: parameter.pattern.source },
                 }}
                 onChange={(event) => {
                   const input = event.target.value.trim();
                   setPresetParameter(input);
                   setError(undefined);
-                  const parameter = selectedPreset.parameter!;
-                  const valid = new RegExp(`^(?:${parameter.pattern})$`).test(
-                    input,
-                  );
+                  clearFieldError("presetParameter");
                   setInputs((current) => ({
                     ...current,
-                    ...parameter.values(valid ? input : ""),
+                    ...parameter.values(
+                      parameter.pattern.test(input) ? input : "",
+                    ),
                   }));
                 }}
               />
@@ -621,7 +677,12 @@ export function FieldsForm({
           mainFields.length > 0 && renderGrouped(mainFields)
         )}
         {advancedFields.length > 0 && (
-          <Accordion disableGutters elevation={0}>
+          <Accordion
+            disableGutters
+            elevation={0}
+            expanded={advancedOpen}
+            onChange={(_, open) => setAdvancedOpen(open)}
+          >
             <AccordionSummary expandIcon={<ExpandMoreRounded />}>
               <Typography>{t("可选与高级配置")}</Typography>
             </AccordionSummary>
@@ -884,12 +945,14 @@ export const providerFields: Field[] = [
   {
     ...text("authorization_endpoint", "授权端点"),
     group: "协议配置",
+    requiredWhen: enabledProvider,
     presetAdvanced: true,
     hint: "浏览器跳转到服务商登录和授权的地址；预设已填好，自定义接入请查阅服务商文档。",
   },
   {
     ...text("token_endpoint", "令牌端点"),
     group: "协议配置",
+    requiredWhen: enabledProvider,
     presetAdvanced: true,
     hint: "服务器用授权码换取令牌的地址，由服务商提供。",
   },
@@ -904,12 +967,17 @@ export const providerFields: Field[] = [
     ...text("jwks_uri", "JWKS URI"),
     group: "协议配置",
     visibleWhen: oidcOnly,
+    requiredWhen: enabledProvider,
     presetAdvanced: true,
     hint: "服务商公布 ID Token 验签公钥的地址，仅 OIDC 需要，启用 OIDC 时必填。",
   },
   {
     ...text("scopes", "权限范围"),
     group: "协议配置",
+    validate: (_, values) =>
+      enabledProvider(values) && oidcOnly(values) && !hasOpenid(values)
+        ? "启用 OIDC 时，权限范围必须包含 openid。"
+        : undefined,
     default: "openid,profile,email",
     presetAdvanced: true,
     hint: "申请读取的用户资料权限，以英文逗号分隔。OIDC 必须包含 openid，微信网站扫码登录使用 snsapi_login。",
@@ -1002,6 +1070,7 @@ export const clientFields: Field[] = [
     group: "授权配置",
     type: "checkbox",
     default: true,
+    visibleWhen: (values) => values.client_type !== "public",
   },
   {
     name: "access_token_ttl",

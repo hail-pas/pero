@@ -17,10 +17,14 @@ import {
 } from "react-router-dom";
 import {
   FieldsForm,
+  accessDeadline,
+  changeReason,
   invitationExceptionFields,
   invitationFields,
   invitationValues,
   phoneField,
+  usernameField,
+  exactUsernameField,
   type Field,
 } from "./forms";
 import {
@@ -28,13 +32,19 @@ import {
   PaginationFooter,
   Panel,
   Status,
+  tenantRole,
   type Actions,
 } from "./shared";
 import { DataList, ListIdentity } from "./components/data-list";
 import { Label } from "./components/label";
-import { date, errorText, type Values } from "./api";
-import type { ProgressList, ViewDataMap } from "./contracts";
-import { labelValue, t, useLocale } from "./i18n";
+import { date, dateTimeInput, errorText, type Values } from "./api";
+import type {
+  AccessSummary,
+  AppSummary,
+  ProgressList,
+  ViewDataMap,
+} from "./contracts";
+import { t, useLocale } from "./i18n";
 import { AuthLayout } from "./components/auth-layout";
 
 const emailField: Field = {
@@ -43,21 +53,6 @@ const emailField: Field = {
   type: "email",
   autoComplete: "email",
 };
-const usernameField: Field = {
-  name: "username",
-  label: "用户名",
-  required: true,
-  autoComplete: "username",
-  hint: "使用 3–64 个字符，可包含英文字母、数字、下划线和连字符。",
-  validate: (value) => {
-    const username = String(value ?? "").trim();
-    if (/[^a-zA-Z0-9_-]/.test(username))
-      return () => errorText("username_chars_invalid");
-    if (username.length < 3 || username.length > 64)
-      return () => errorText("username_length_invalid");
-  },
-};
-
 function admissionStatus(status: string) {
   const labels: Record<string, string> = {
     pending_verification: t("待验证联系方式"),
@@ -169,7 +164,7 @@ export function Enrollment({
           : []),
       ]}
       submit={(values) => submit({ ...values, action: "finalize" })}
-      label={data.tenant_invitation ? t("创建账号并加入组织") : t("创建账号")}
+      label={t("创建账号")}
     />
   );
   const approvalNotice = data.phone
@@ -182,8 +177,18 @@ export function Enrollment({
       )}
     </Alert>
   );
+  const title = data.tenant_invitation
+    ? t("组织邀请 · {{name}}", { name: data.tenant_name })
+    : data.group_invitation
+      ? t("用户组邀请")
+      : data.app_name
+        ? t("应用注册 · {{name}}", { name: data.app_name })
+        : t("账户注册");
   let description: string | undefined;
-  if (data.account_invitation) {
+  if (data.tenant_invitation) {
+    if (!data.matching_account && !terminal && !blocked)
+      description = t("请使用受邀账户登录后加入组织。");
+  } else if (data.account_invitation) {
     if (
       methods.length > 0 &&
       data.status === "ready" &&
@@ -194,8 +199,6 @@ export function Enrollment({
       description = t(
         "联系方式为选填项。填写后会收到验证码，开户后可前往个人中心完成验证。",
       );
-  } else if (data.tenant_invitation) {
-    description = data.tenant_name;
   } else if (data.social && !data.status && methods.includes("email")) {
     description = t("请填写邮箱，并打开验证邮件中的链接继续第三方账号注册。");
   } else if (data.app && !terminal && !blocked) {
@@ -206,6 +209,11 @@ export function Enrollment({
       description = t("验证邮箱并完成账户注册。");
     else if (methods.includes("phone"))
       description = t("验证手机号并完成账户注册。");
+  }
+  if (data.group_invitation && !terminal && !blocked) {
+    description = [t("创建账号后，你将自动加入受邀用户组。"), description]
+      .filter(Boolean)
+      .join(" ");
   }
   return (
     <AuthLayout wide>
@@ -231,13 +239,8 @@ export function Enrollment({
           {failure || errorText(data.error || "")}
         </Alert>
       )}
-      <Heading title={t("注册与应用准入")} description={description} />
-      <Panel title={t("注册进度")}>
-        {data.app_name && (
-          <Typography sx={{ mb: 2 }}>
-            {labelValue("注册应用", data.app_name)}
-          </Typography>
-        )}
+      <Heading title={title} description={description} />
+      <Panel title={t(data.tenant_invitation ? "邀请详情" : "注册进度")}>
         {terminal ? (
           <Stack spacing={2}>
             <Alert severity={completed ? "success" : "info"}>
@@ -292,9 +295,12 @@ export function Enrollment({
           (data.existing_account &&
             (data.status === "ready" || data.status === "pending_approval")) ? (
           <Stack spacing={2}>
-            {(data.tenant_name || contact) && (
+            {contact && <Typography>{contact}</Typography>}
+            {data.tenant_role && (
               <Typography>
-                {[data.tenant_name, contact].filter(Boolean).join(" · ")}
+                {t("治理角色")} · {tenantRole(data.tenant_role)}
+                {data.expires_at &&
+                  ` · ${t("到期时间")} ${date(data.expires_at)}`}
               </Typography>
             )}
             {data.already_admitted && (
@@ -320,10 +326,11 @@ export function Enrollment({
                     : "确认并继续",
                 )}
               </Button>
-            ) : data.existing_account ? (
+            ) : (
               <Button
                 component={RouterLink}
                 to={loginHref}
+                disabled={busy}
                 onClick={
                   data.signed_in
                     ? (event) => {
@@ -333,21 +340,8 @@ export function Enrollment({
                     : undefined
                 }
               >
-                {t("登录已有账户")}
+                {t(data.signed_in ? "切换账号" : "登录已有账户")}
               </Button>
-            ) : data.signed_in ? (
-              <Button disabled={busy} onClick={() => perform("sign_out")}>
-                {t("退出当前账户后继续注册")}
-              </Button>
-            ) : (
-              <>
-                {socialNotice}
-                {registrationForm}
-                {socialProviders}
-                <Button component={RouterLink} to={loginHref}>
-                  {t("登录已有账户")}
-                </Button>
-              </>
             )}
           </Stack>
         ) : data.status ? (
@@ -378,7 +372,7 @@ export function Enrollment({
             )}
             {data.status === "ready" && !data.signed_in && (
               <>
-                {!data.account_invitation && (
+                {!data.account_invitation && !data.group_invitation && (
                   <>
                     <Alert severity="info">
                       {t("已有账户？请先登录，再返回此页面继续。")}
@@ -464,7 +458,7 @@ export function Enrollment({
               disabled={busy || formBusy}
               onClick={() => perform("reset")}
             >
-              {t("退出本次注册流程")}
+              {t(data.tenant_invitation ? "退出本次邀请" : "退出本次注册流程")}
             </Button>
           </Stack>
         )}
@@ -491,7 +485,7 @@ export function AccountInvitationButton({
   domains,
 }: {
   editor: Actions["editor"];
-  app?: string;
+  app: AppSummary;
   domains: string[];
 }) {
   return (
@@ -501,12 +495,12 @@ export function AccountInvitationButton({
       color="inherit"
       onClick={() =>
         editor(
-          "邀请开户",
+          () => t("邀请开户 · {{name}}", { name: app.name }),
           "/dashboard/invitations",
           invitationExceptionFields(domains, true),
           {},
           {
-            app,
+            app: app.id,
             delivery: "account_link",
           },
         )
@@ -514,6 +508,33 @@ export function AccountInvitationButton({
     >
       {t("邀请开户")}
     </Button>
+  );
+}
+
+export function InvitationForm({
+  domains,
+  target,
+  mutate,
+  close,
+}: {
+  domains: string[];
+  target: { app: string | null } | { group: string };
+  mutate: Actions["mutate"];
+  close?: () => void;
+}) {
+  return (
+    <FieldsForm
+      fields={invitationFields(domains)}
+      submit={async (values) => {
+        await mutate("/dashboard/invitations", {
+          ...invitationValues(values, domains),
+          ...target,
+        });
+        close?.();
+      }}
+      onCancel={close}
+      label={t("创建邀请")}
+    />
   );
 }
 
@@ -531,11 +552,19 @@ export function EnrollmentAdmin({
   return (
     <>
       <Heading
-        title={t("注册策略与邀请")}
+        title={
+          p.app_id
+            ? t("应用注册与邀请（{{name}}）", { name: data.app_name })
+            : t("平台注册与邀请")
+        }
+        back={p.app_id ? `/dashboard/apps/${p.app_id}` : undefined}
+        backLabel={t("返回应用详情")}
         description={
           p.app_id
             ? t("此应用可继承平台策略或独立配置。")
-            : t("平台默认策略；紧急停止对所有应用生效。")
+            : t(
+                "默认策略适用于平台和继承该策略的应用。紧急停止对所有应用生效。",
+              )
         }
       />
       <Panel title={t("注册策略")}>
@@ -626,28 +655,67 @@ export function EnrollmentAdmin({
         />
       </Panel>
       {data.can_invite && (
-        <Panel title={t("创建邀请")}>
-          <FieldsForm
-            fields={invitationFields(p.domains)}
-            submit={(values) =>
-              mutate("/dashboard/invitations", {
-                ...invitationValues(values, p.domains),
-                app: p.app_id,
-              })
-            }
-            label={t("创建邀请")}
+        <Panel
+          title={t("创建邀请")}
+          description={
+            p.app_id
+              ? t("受邀人开户后将获得「{{name}}」的访问资格。", {
+                  name: data.app_name,
+                })
+              : t("此邀请仅用于创建平台账户。")
+          }
+        >
+          <InvitationForm
+            domains={p.domains}
+            target={{ app: p.app_id }}
+            mutate={mutate}
           />
         </Panel>
       )}
-      <Progress data={data} admin actions={{ mutate, ask, editor }} />
+      <Progress data={data} actions={{ mutate, ask, editor }} />
     </>
+  );
+}
+function Sources({ access: a }: { access?: AccessSummary | null }) {
+  if (!a) return <>—</>;
+  const until = (value: string | null) => (value ? date(value) : t("永久有效"));
+  return (
+    <Stack sx={{ gap: 0.25 }}>
+      {a.origin === "blocked" && (
+        <Typography variant="body2">
+          {a.groups.length ? t("解除禁止后恢复以下组授权") : t("已禁止")}
+        </Typography>
+      )}
+      {a.direct && (
+        <Typography variant="body2">
+          {t("直接授权")} · {until(a.direct_until)}
+        </Typography>
+      )}
+      {a.groups.map((g, i) => (
+        <Typography key={i} variant="body2">
+          {g.name ?? t("用户组")} · {until(g.until)}
+        </Typography>
+      ))}
+      {a.organization && (
+        <Typography variant="caption">{t("组织自动准入")}</Typography>
+      )}
+      {a.origin === "none" && (
+        <Typography variant="caption">{t("无有效来源")}</Typography>
+      )}
+      {a.origin === "explicit" && (a.direct || a.groups.length > 0) && (
+        <Typography variant="caption" color="text.secondary">
+          {t("显式访问期限")} · {until(a.until)}
+        </Typography>
+      )}
+    </Stack>
   );
 }
 export function Admission({
   data,
   mutate,
   ask,
-}: { data: ViewDataMap["AdmissionView"] } & Pick<Actions, "mutate" | "ask">) {
+  editor,
+}: { data: ViewDataMap["AdmissionView"] } & Actions) {
   const { error: failure, busy, run } = useAction();
   const [search, setSearch] = useState("");
   const apps = data.rows.filter(
@@ -697,6 +765,10 @@ export function Admission({
                     avatar={{ src: app.logo_url, variant: "rounded" }}
                   />
                 ),
+              },
+              {
+                label: t("资格来源"),
+                render: (app) => <Sources access={app.access} />,
               },
               {
                 label: "MFA",
@@ -790,8 +862,6 @@ export function Admission({
             {
               label: t("申请"),
               render: (row) => {
-                if (row.status === "active" && !row.organization_admission)
-                  return "—";
                 if (row.request_status === "pending") {
                   return (
                     <Status value="pending_approval" label={t("申请待审批")} />
@@ -823,7 +893,7 @@ export function Admission({
           ]}
           actions={(r) => {
             const explicit = r.status === "active" && !r.organization_admission;
-            const pending = !explicit && r.request_status === "pending";
+            const pending = r.request_status === "pending";
             const canApply =
               !explicit &&
               r.status !== "disabled" &&
@@ -847,6 +917,36 @@ export function Admission({
                         : t("申请访问")}
                   </Button>
                 )}
+                {!pending &&
+                  r.status !== "disabled" &&
+                  !r.organization_only &&
+                  r.self_service_open &&
+                  (!r.access?.direct || r.access.direct_until) && (
+                    <Button
+                      size="small"
+                      onClick={() =>
+                        editor(
+                          r.access?.direct ? t("申请续期") : t("申请临时访问"),
+                          endpoint,
+                          [
+                            {
+                              ...accessDeadline,
+                              name: "requested_until",
+                              required: true,
+                              hint: r.access?.direct_until
+                                ? t("续期必须晚于当前截止时间。")
+                                : t("独立授权不会随退组失效。"),
+                            },
+                            { name: "request_note", label: "申请说明" },
+                          ],
+                          {},
+                          { action: r.access?.direct ? "renew" : "direct" },
+                        )
+                      }
+                    >
+                      {r.access?.direct ? t("申请续期") : t("申请临时访问")}
+                    </Button>
+                  )}
                 {pending && (
                   <Button
                     size="small"
@@ -994,6 +1094,12 @@ export function AccountRequests({
                       row.status === "pending" ? "pending_approval" : row.status
                     }
                   />
+                  {row.until && (
+                    <Typography variant="caption">
+                      {row.intent === "renew" ? t("续期至") : t("截止时间")} ·{" "}
+                      {date(row.until)}
+                    </Typography>
+                  )}
                   {row.reason && (
                     <Typography variant="caption" color="text.secondary">
                       {row.reason}
@@ -1016,23 +1122,41 @@ export function AccountRequests({
           columns={[
             { label: t("组织"), render: (row) => row.tenant_name },
             {
+              label: t("角色"),
+              render: (row) => tenantRole(row.role),
+            },
+            {
               label: t("状态"),
               render: (row) => (
-                <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
-                  <Status
-                    value={row.status}
-                    label={row.status === "pending" ? t("待接受") : undefined}
-                  />
-                  {row.status === "pending" && (
-                    <Typography variant="caption" color="text.secondary">
-                      {t("请打开邀请邮件中的链接继续办理。")}
-                    </Typography>
-                  )}
-                </Stack>
+                <Status
+                  value={row.status}
+                  label={row.status === "pending" ? t("待接受") : undefined}
+                />
               ),
             },
             { label: t("到期时间"), render: (row) => date(row.expires_at) },
           ]}
+          actions={(row) =>
+            row.status === "pending" && (
+              <Button
+                size="small"
+                onClick={() =>
+                  actions.ask(
+                    "接受邀请",
+                    `/account/invitations/${row.id}/accept`,
+                    {},
+                    () =>
+                      t("确认以{{role}}身份加入「{{name}}」？", {
+                        name: row.tenant_name,
+                        role: tenantRole(row.role),
+                      }),
+                  )
+                }
+              >
+                {t("接受邀请")}
+              </Button>
+            )
+          }
         />
       </Panel>
     </>
@@ -1041,18 +1165,20 @@ export function AccountRequests({
 
 function Progress({
   data,
-  admin = false,
   actions,
 }: {
-  data: ProgressList;
-  admin?: boolean;
+  data: ProgressList | ViewDataMap["EnrollmentAdminView"];
   actions: Actions;
 }) {
   const [params] = useSearchParams();
   const { hash } = useLocation();
   const navigate = useNavigate();
   const { error: failure, busy, run } = useAction();
+  const admin = "policy" in data;
   const title = t(admin ? "最近申请与邀请" : "开户申请与邀请");
+  const allApps = params.has("all_apps")
+    ? params.get("all_apps") === "true"
+    : !admin || !data.policy.app_id;
   const showProgress = (next: URLSearchParams) =>
     navigate({ search: next.toString(), hash }, { flushSync: true });
   const update = (values: Record<string, unknown>) => {
@@ -1065,19 +1191,29 @@ function Progress({
     return Promise.resolve();
   };
   return (
-    <Panel id={admin ? "pending-approvals" : undefined} title={title}>
+    <Panel
+      id={admin ? "pending-approvals" : undefined}
+      title={title}
+      description={
+        admin &&
+        [
+          allApps ? t("平台、应用和用户组") : data.app_name || t("平台账户"),
+          t("待审批 {{0}} 项", { "0": data.pending_count || 0 }),
+        ].join(" · ")
+      }
+    >
       {failure && <Alert severity="error">{failure}</Alert>}
-      {admin && (
-        <Typography sx={{ mb: 2 }}>
-          {t("待审批 {{0}} 项", { "0": data.pending_count || 0 })}
-        </Typography>
-      )}
       <FieldsForm
         filters
         submitSize="small"
         key={params.toString()}
         fields={[
-          { name: "q", label: t("搜索邮箱或应用") },
+          {
+            name: "q",
+            label: admin
+              ? t("搜索邮箱、手机号、应用或用户组")
+              : t("搜索邮箱、手机号或应用"),
+          },
           {
             name: "status",
             label: t("状态"),
@@ -1095,15 +1231,13 @@ function Progress({
             ],
           },
           ...(admin
-            ? [{ name: "all_apps", label: t("跨应用查询"), type: "checkbox" }]
+            ? [{ name: "all_apps", label: t("查询全部范围"), type: "checkbox" }]
             : []),
         ]}
         initial={{
           q: params.get("q") || "",
           status: params.get("status") || "",
-          all_apps: params.has("all_apps")
-            ? params.get("all_apps") === "true"
-            : !params.has("app"),
+          all_apps: allApps,
         }}
         submit={update}
         label={t("查询")}
@@ -1121,8 +1255,13 @@ function Progress({
               ),
             },
             {
-              label: t("应用"),
-              render: (row) => row.app_name || t("平台账户"),
+              label: t("范围"),
+              render: (row) =>
+                row.group_invitation
+                  ? row.group_name
+                    ? t("用户组 · {{name}}", { name: row.group_name })
+                    : t("用户组")
+                  : row.app_name || t("平台账户"),
             },
             {
               label: t("类型"),
@@ -1225,9 +1364,14 @@ function Progress({
                       size="small"
                       onClick={() =>
                         actions.ask(
-                          "重发邮件",
+                          "重发办理链接",
                           `${admin ? "/dashboard" : "/account"}/enrollments/${r.id}`,
                           { action: "resend" },
+                          () =>
+                            t(
+                              "新链接将发送至 {{contact}}，旧链接会立即失效。",
+                              { contact: r.email },
+                            ),
                         )
                       }
                     >
@@ -1273,6 +1417,7 @@ export function AppMembers({
   const endpoint = `/dashboard/apps/${data.app_id}/members`;
   const canManage =
     !data.system && can(data.layout, "apps.members.manage", data.app_id);
+  const disabled = data.app_status === "disabled";
   const requestsPage = data.requests_page || 1;
   function showRequestsPage(page: number) {
     const next = new URLSearchParams(params);
@@ -1285,8 +1430,14 @@ export function AppMembers({
         title={t("应用成员")}
         description={data.app_name}
         back={`/dashboard/apps/${data.app_id}`}
+        backLabel={t("返回应用详情")}
       />
-      {canManage && (
+      {disabled && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          {t("应用已停用，重新启用后才能添加成员或恢复访问。")}
+        </Alert>
+      )}
+      {canManage && !disabled && (
         <Panel id="pending-approvals" title={t("待审访问申请")}>
           <DataList
             label={t("待审访问申请")}
@@ -1296,12 +1447,31 @@ export function AppMembers({
               {
                 label: t("申请人"),
                 render: (request) => (
-                  <ListIdentity name={request.username} avatar={{}} />
+                  <ListIdentity
+                    name={request.username}
+                    secondary={request.request_note}
+                    avatar={{}}
+                  />
                 ),
               },
               {
                 label: t("状态"),
-                render: () => <Status value="pending_approval" />,
+                render: (r) => (
+                  <Stack>
+                    <Status value="pending_approval" />
+                    {r.current_until && (
+                      <span>
+                        {t("当前截止")} · {date(r.current_until)}
+                      </span>
+                    )}
+                    {r.requested_until && (
+                      <span>
+                        {r.intent === "renew" ? t("续期至") : t("截止时间")} ·{" "}
+                        {date(r.requested_until)}
+                      </span>
+                    )}
+                  </Stack>
+                ),
               },
             ]}
             actions={(request) => (
@@ -1309,10 +1479,41 @@ export function AppMembers({
                 <Button
                   size="small"
                   onClick={() =>
-                    ask("批准", endpoint, {
-                      action: "approve",
-                      request_id: request.id,
-                    })
+                    editor(
+                      t("限期批准"),
+                      endpoint,
+                      [
+                        {
+                          ...accessDeadline,
+                          required: true,
+                          hint: request.requested_until
+                            ? date(request.requested_until)
+                            : undefined,
+                        },
+                      ],
+                      {},
+                      { action: "approve", request_id: request.id },
+                    )
+                  }
+                >
+                  {t("限期批准")}
+                </Button>
+                <Button
+                  size="small"
+                  onClick={() =>
+                    ask(
+                      "批准",
+                      endpoint,
+                      {
+                        action: "approve",
+                        request_id: request.id,
+                      },
+                      () =>
+                        t("允许 {{user}} 访问「{{app}}」？", {
+                          user: request.username,
+                          app: data.app_name,
+                        }),
+                    )
                   }
                 >
                   {t("批准")}
@@ -1322,7 +1523,11 @@ export function AppMembers({
                   color="error"
                   onClick={() =>
                     editor(
-                      "拒绝",
+                      () =>
+                        t("拒绝 {{user}} 对「{{app}}」的访问申请", {
+                          user: request.username,
+                          app: data.app_name,
+                        }),
                       endpoint,
                       [{ name: "reason", label: t("拒绝原因") }],
                       {},
@@ -1369,12 +1574,10 @@ export function AppMembers({
           )}
         </Panel>
       )}
-      {canManage && (
+      {canManage && !disabled && (
         <Panel title={t("添加成员")}>
           <FieldsForm
-            fields={[
-              { name: "username", label: t("完整用户名"), required: true },
-            ]}
+            fields={[exactUsernameField, accessDeadline]}
             submit={(v) => mutate(endpoint, { ...v, action: "grant" })}
             label={t("授予访问资格")}
           />
@@ -1395,6 +1598,9 @@ export function AppMembers({
                   ["", t("全部")],
                   ["active", t("已启用")],
                   ["disabled", t("已停用")],
+                  ["expiring", t("七天内到期")],
+                  ["none", t("无有效来源")],
+                  ["group", t("用户组")],
                 ],
               },
             ]}
@@ -1435,39 +1641,151 @@ export function AppMembers({
               ),
             },
             {
+              label: t("资格来源"),
+              render: (r) => <Sources access={r.access} />,
+            },
+            {
               label: t("状态"),
               render: (row) => (
                 <Status
                   value={row.status}
-                  label={admissionStatus(row.status)}
+                  label={
+                    row.access?.origin === "none"
+                      ? t("无有效来源")
+                      : admissionStatus(row.status)
+                  }
                 />
               ),
             },
           ]}
           actions={
             canManage
-              ? (row) => (
-                  <Button
-                    size="small"
-                    color={row.status === "active" ? "error" : "primary"}
-                    onClick={() =>
-                      ask(
-                        row.status === "active"
-                          ? t("撤销应用访问")
-                          : t("授予访问资格"),
-                        endpoint,
-                        {
-                          action:
-                            row.status === "active" ? "revoke" : "restore",
-                          user_id: row.user_id,
-                        },
-                        () => `${t("用户名")} · ${row.username}`,
-                      )
-                    }
-                  >
-                    {row.status === "active" ? t("撤销") : t("恢复访问")}
-                  </Button>
-                )
+              ? (row) => {
+                  const expired = row.access?.origin === "none";
+                  const blocked = row.status === "disabled" && !expired;
+                  if (disabled && blocked) return null;
+                  return (
+                    <>
+                      {row.access?.direct && (
+                        <>
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              editor(
+                                t("调整期限"),
+                                endpoint,
+                                [accessDeadline, changeReason],
+                                {
+                                  expires_at: row.access.direct_until
+                                    ? dateTimeInput(row.access.direct_until)
+                                    : "",
+                                },
+                                {
+                                  action: "set_expiry",
+                                  user_id: row.user_id,
+                                  access_revision: row.access.revision,
+                                },
+                              )
+                            }
+                          >
+                            {t("调整期限")}
+                          </Button>
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              editor(
+                                t("移除直接授权"),
+                                endpoint,
+                                [
+                                  {
+                                    ...changeReason,
+                                    hint: t("其他有效来源将继续生效。"),
+                                  },
+                                ],
+                                {},
+                                {
+                                  action: "remove_direct",
+                                  user_id: row.user_id,
+                                  access_revision: row.access.revision,
+                                },
+                              )
+                            }
+                          >
+                            {t("移除直接授权")}
+                          </Button>
+                        </>
+                      )}
+                      {blocked && row.access && (
+                        <Button
+                          size="small"
+                          onClick={() =>
+                            editor(
+                              t("仅解除禁止"),
+                              endpoint,
+                              [
+                                {
+                                  ...changeReason,
+                                  hint: t("仅恢复仍然有效的用户组资格。"),
+                                },
+                              ],
+                              {},
+                              {
+                                action: "unblock",
+                                user_id: row.user_id,
+                                access_revision: row.access.revision,
+                              },
+                            )
+                          }
+                        >
+                          {t("仅解除禁止")}
+                        </Button>
+                      )}
+                      {expired && !disabled && (
+                        <Button
+                          size="small"
+                          onClick={() =>
+                            editor(
+                              t("重新授予"),
+                              endpoint,
+                              [accessDeadline],
+                              {},
+                              {
+                                action: "grant",
+                                user_id: row.user_id,
+                                access_revision: row.access.revision,
+                              },
+                            )
+                          }
+                        >
+                          {t("重新授予")}
+                        </Button>
+                      )}
+                      <Button
+                        size="small"
+                        color={blocked ? "primary" : "error"}
+                        onClick={() =>
+                          ask(
+                            blocked ? t("授予访问资格") : t("撤销应用访问"),
+                            endpoint,
+                            {
+                              action: blocked ? "restore" : "revoke",
+                              user_id: row.user_id,
+                              access_revision: row.access.revision,
+                            },
+                            () =>
+                              `${t("用户名")} · ${row.username} · ${blocked ? t("恢复并授予永久直接资格。") : t("禁止所有来源访问此应用。")}`,
+                          )
+                        }
+                      >
+                        {blocked
+                          ? t("恢复访问")
+                          : expired
+                            ? t("禁止访问")
+                            : t("撤销")}
+                      </Button>
+                    </>
+                  );
+                }
               : undefined
           }
         />
