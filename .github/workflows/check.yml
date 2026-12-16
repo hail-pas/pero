@@ -191,6 +191,7 @@ jobs:
           path: audit.json
 
   linux-musl:
+    if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -218,12 +219,16 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [frontend, rust, integration, audit, linux-musl]
+    needs: [frontend, rust, integration, audit]
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: ${{ runner.temp }}/pero-ui/frontend/dist
       - uses: docker/setup-buildx-action@v3
       - uses: actions/cache@v4
         with:
@@ -232,6 +237,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-buildx-
       - name: Build and package the Linux amd64 image
+        env:
+          PERO_FRONTEND_CONTEXT: ${{ runner.temp }}/pero-ui
         run: |
           mkdir -p /tmp/.buildx-cache
           rm -rf /tmp/.buildx-cache-new

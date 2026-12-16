@@ -19,6 +19,11 @@ BUILD_ARGS=(
     --pull
     --build-arg "CARGO_BUILD_JOBS=${PERO_BUILD_JOBS:-2}"
 )
+if [[ -n "${PERO_FRONTEND_CONTEXT:-}" ]]; then
+    # Override the Dockerfile's frontend stage with the dist already built by CI.
+    [[ -s "$PERO_FRONTEND_CONTEXT/frontend/dist/index.html" ]] || { echo 'Missing frontend artifact index.html' >&2; exit 1; }
+    BUILD_ARGS+=(--build-context "frontend=$PERO_FRONTEND_CONTEXT")
+fi
 if [[ -n "${PERO_BUILDX_CACHE_FROM:-}" ]]; then
     BUILD_ARGS+=(--cache-from "${PERO_BUILDX_CACHE_FROM}")
 fi
