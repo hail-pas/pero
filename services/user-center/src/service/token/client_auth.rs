@@ -6,12 +6,13 @@ use crate::db::entity::oauth_clients as oc;
 use crate::db::enums::{CommonStatus, OauthClientType};
 
 impl TokenService<'_> {
-    pub(crate) async fn revalidate_client<C: ConnectionTrait>(
+    pub(crate) async fn revalidate_grant<C: ConnectionTrait>(
         &self,
         db: &C,
-        authenticated: &oc::Model,
+        client: &oc::Model,
+        secret: Option<&str>,
     ) -> Result<(), TokenEndpointError> {
-        let current = oc::Entity::find_by_id(authenticated.id)
+        let current = oc::Entity::find_by_id(client.id)
             .lock_shared()
             .one(db)
             .await
@@ -22,10 +23,20 @@ impl TokenService<'_> {
                     "Client policy check unavailable",
                 )
             })?;
-        if current.as_ref() != Some(authenticated) {
-            return Err(TokenEndpointError::unauthorized(
-                "Client policy changed; authenticate again",
-            ));
+        if current.as_ref() != Some(client) {
+            return Err(TokenEndpointError::Unauthorized);
+        }
+        // A request can wait for a policy lock across the old secret's deadline.
+        if client
+            .previous_secret_expires_at
+            .is_some_and(|end| end <= time::OffsetDateTime::now_utc())
+            && !pero_utils::crypto::verify_secret(
+                secret.unwrap_or_default(),
+                client.secret_hash.as_deref().unwrap_or_default(),
+            )
+            .unwrap_or(false)
+        {
+            return Err(TokenEndpointError::Unauthorized);
         }
         Ok(())
     }
@@ -46,10 +57,10 @@ impl TokenService<'_> {
                     "OAuth client lookup unavailable",
                 )
             })?
-            .ok_or_else(|| TokenEndpointError::unauthorized("Client not found"))?;
+            .ok_or(TokenEndpointError::Unauthorized)?;
 
         if client.status != CommonStatus::Active {
-            return Err(TokenEndpointError::unauthorized("Client is disabled"));
+            return Err(TokenEndpointError::Unauthorized);
         }
 
         match client.r#type {
@@ -81,14 +92,12 @@ impl TokenService<'_> {
                     valid = verify(previous).await?;
                 }
                 if !valid {
-                    return Err(TokenEndpointError::unauthorized("Invalid client secret"));
+                    return Err(TokenEndpointError::Unauthorized);
                 }
             }
             OauthClientType::Public => {
                 if form.client_secret.is_some() {
-                    return Err(TokenEndpointError::unauthorized(
-                        "Public client must not send secret",
-                    ));
+                    return Err(TokenEndpointError::Unauthorized);
                 }
             }
         }

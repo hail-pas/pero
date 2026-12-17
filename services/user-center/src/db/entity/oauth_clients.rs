@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
+    pub purpose: String,
+    pub service_introspection_enabled: bool,
     pub app_id: Uuid,
     #[sea_orm(column_type = "Text", unique)]
     pub identifier: String,

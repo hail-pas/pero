@@ -1,6 +1,8 @@
+import { DeviceAuthorization } from "./device-authorization";
+import { AuthorizationScopes } from "./components/authorization-scopes";
+import { PasskeyLogin } from "./passkeys";
 import { ProviderIcon } from "./components/provider-icon";
 import {
-  CheckCircleRounded,
   MailOutlineRounded,
   PersonOutlineRounded,
   SmartphoneRounded,
@@ -81,7 +83,10 @@ export function Auth({
                       ? t("你已安全退出")
                       : t("暂时无法访问");
   let content: React.ReactNode;
-  if (view === "AppAccessDeniedView") {
+  if (view === "DeviceView") {
+    title = t("设备登录");
+    content = <DeviceAuthorization data={data} mutate={mutate} />;
+  } else if (view === "AppAccessDeniedView") {
     const recover = (action: string, request_id?: string) =>
       runAction(
         { action, token: data.token, request_id },
@@ -299,6 +304,7 @@ export function Auth({
             {
               name: "new_password",
               label: t("新密码"),
+              hint: t("重置密码会移除该账户的所有通行密钥。"),
               type: "password",
               required: true,
             },
@@ -395,6 +401,19 @@ export function Auth({
             }
           />
         )}
+        {login && data.passkey_enabled && (
+          <PasskeyLogin
+            disabled={actionBusy || formBusy}
+            mutate={mutate}
+            values={{
+              csrf_token: data.csrf_token,
+              redirect: loginRedirect,
+              auth_request_id: authorizationRequestId,
+              flow: registrationFlow,
+              mfa_recovery: view === "AccountLoginView" && data.mfa_recovery,
+            }}
+          />
+        )}
         <Stack
           direction="row"
           sx={{ justifyContent: "center", alignItems: "center", mt: 1 }}
@@ -467,15 +486,15 @@ export function Auth({
       </>
     );
   } else if (view === "ConsentView") {
-    const scopeLabels = new Map([
-      ["openid", t("确认你的身份")],
-      ["profile", t("读取基本资料")],
-      ["email", t("读取邮箱信息")],
-      ["phone", t("读取手机号")],
-      ["tenant.manage", t("代表你管理组织和成员")],
-    ]);
     content = (
       <>
+        {data.first_login && (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            {t("同意后将为当前账号开通「{{0}}」，本次使用个人空间登录。", {
+              "0": data.app_name,
+            })}
+          </Alert>
+        )}
         {data.session_takeover && (
           <Typography color="warning.main" sx={{ mb: 2 }}>
             {t(
@@ -487,18 +506,19 @@ export function Auth({
           <strong>{data.client_name}</strong> {t("请求以下权限。你当前以")}{" "}
           {data.user_name} {t("登录。")}
         </Typography>
-        <Stack spacing={1} sx={{ mb: 3 }}>
-          {data.scopes?.map((scope) => (
-            <Stack direction="row" spacing={1} key={scope}>
-              <CheckCircleRounded color="primary" fontSize="small" />
-              <Typography>{scopeLabels.get(scope) ?? scope}</Typography>
-            </Stack>
-          ))}
-        </Stack>
+        <Box sx={{ mb: 3 }}>
+          <AuthorizationScopes scopes={data.scopes} />
+        </Box>
         <FieldsForm
           fullWidthSubmit
           fields={[]}
-          label={data.session_takeover ? t("确认并继续登录") : t("允许访问")}
+          label={
+            data.session_takeover
+              ? t("确认并继续登录")
+              : data.first_login
+                ? t("开通并同意")
+                : t("允许访问")
+          }
           disabled={actionBusy}
           onBusyChange={(busy) => {
             setFormBusy(busy);

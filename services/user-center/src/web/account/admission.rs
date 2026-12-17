@@ -34,6 +34,9 @@ struct AppRow {
     description: Option<String>,
     homepage_url: Option<String>,
     logo_url: Option<String>,
+    favorite: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_opened_at: Option<time::OffsetDateTime>,
     require_mfa: bool,
 }
 pub async fn get(
@@ -50,6 +53,8 @@ pub async fn get(
             admission.mode='open' AS opens_immediately,
             COALESCE(p.domains, platform.domains) AS domains,
             request.id AS request_id, request.status AS request_status, request.reason AS request_reason,
+            pref.favorited_at IS NOT NULL AS favorite,
+            CASE WHEN pref.last_opened_at > now()-interval '30 days' THEN pref.last_opened_at END AS last_opened_at,
             COALESCE(u.require_mfa,false) AS require_mfa,
             COALESCE(u.admission_origin='organization',false) AS organization_admission,
             CASE WHEN u.admission_origin<>'none' THEN u.status::text END AS status
@@ -58,6 +63,7 @@ pub async fn get(
             LEFT JOIN registration_policies p ON p.app_id=a.id
             CROSS JOIN LATERAL (SELECT {access_mode} AS mode) admission
             LEFT JOIN effective_user_app_access u ON u.app_id=a.id AND u.user_id=$1
+            LEFT JOIN user_portal_apps pref ON pref.user_id=$1 AND pref.app_id=a.id AND u.status='active'
             LEFT JOIN current_app_requests request ON request.user_id=$1 AND request.app_id=a.id
             WHERE NOT a.system AND a.status='active' ORDER BY a.name"),
         [account.user.id.into()],
@@ -244,4 +250,60 @@ pub async fn mfa(
     util::management_response(
         crate::service::account_security::set_app_mfa(&state, &account.session, id, required).await,
     )
+}
+
+pub async fn preferences(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    account: AccountContext,
+    Path(id): Path<Uuid>,
+    Form(f): Form<Action>,
+) -> Response {
+    use sea_orm::ConnectionTrait;
+    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
+        return e;
+    }
+    if !matches!(f.action.as_str(), "favorite" | "unfavorite" | "open") {
+        return util::management_response(Err(crate::service::ManagementError::Invalid(
+            "invalid_request",
+        )));
+    }
+    // Keep unfavorite idempotent without inserting an empty preference.
+    let change = if f.action == "unfavorite" {
+        "MERGE INTO user_portal_apps p USING eligible e
+         ON p.user_id=e.user_id AND p.app_id=e.app_id
+         WHEN MATCHED AND p.last_opened_at IS NULL THEN DELETE
+         WHEN MATCHED THEN UPDATE SET favorited_at=NULL"
+    } else {
+        "INSERT INTO user_portal_apps(user_id,app_id,favorited_at,last_opened_at)
+         SELECT user_id,app_id,CASE WHEN $3='favorite' THEN now() END,CASE WHEN $3='open' THEN now() END
+         FROM eligible
+         ON CONFLICT (user_id,app_id) DO UPDATE SET
+           favorited_at=COALESCE(excluded.favorited_at,user_portal_apps.favorited_at),
+           last_opened_at=COALESCE(excluded.last_opened_at,user_portal_apps.last_opened_at)"
+    };
+    let sql = format!(
+        "WITH eligible AS (
+         SELECT u.user_id,a.id AS app_id
+         FROM apps a JOIN effective_user_app_access u ON a.id=u.app_id
+         WHERE u.user_id=$1 AND a.id=$2 AND NOT a.system AND a.status='active' AND u.status='active'
+            AND ($3<>'open' OR a.homepage_url IS NOT NULL)
+         FOR SHARE OF a,u
+         ), changed AS ({change}) SELECT 1 FROM eligible"
+    );
+    let result = state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [account.user.id.into(), id.into(), f.action.into()],
+        ))
+        .await;
+    match result {
+        Ok(None) => {
+            util::management_response(Err(crate::service::ManagementError::Invalid("not_found")))
+        }
+        Ok(_) => pero_api_axum::json_ok(),
+        Err(e) => util::dependency_error(e),
+    }
 }

@@ -96,6 +96,7 @@ pub fn management_response(result: Result<(), crate::service::ManagementError>) 
                 | "access_preview_changed"
                 | "permission_revision_conflict"
                 | "policy_conflict"
+                | "authorization_flow_changed"
                 | "enrollment_flow_changed" => axum::http::StatusCode::CONFLICT,
                 "notification_disabled" => {
                     tracing::error!("Notification delivery is disabled");

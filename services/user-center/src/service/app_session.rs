@@ -78,10 +78,18 @@ pub async fn needs_confirmation<C: ConnectionTrait>(
         .map(|v| v.unwrap_or(true))
 }
 
-pub async fn admit<C: ConnectionTrait>(
+pub(crate) struct Admission {
+    pub client_id: Uuid,
+    pub tenant_id: Option<Uuid>,
+    pub admission_session_id: Option<Uuid>,
+    pub admission_revoked: bool,
+    pub takeover_allowed: bool,
+}
+
+pub(crate) async fn admit<C: ConnectionTrait>(
     db: &C,
     access: &super::access::GrantAccess,
-    code: &crate::db::entity::authorization_codes::Model,
+    code: &Admission,
     sso: Uuid,
     idle_ttl: u64,
 ) -> Result<Option<Uuid>, DbErr> {
@@ -245,6 +253,7 @@ pub struct DeviceRow {
     pub app_id: Uuid,
     pub sso_session_id: Uuid,
     pub app_name: String,
+    pub session_kind: String,
     pub max_sessions: i32,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -261,8 +270,8 @@ pub async fn devices<C: ConnectionTrait>(
     }
     DeviceRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT d.id,d.app_id,d.sso_session_id,a.name AS app_name,a.max_sessions,d.created_at
-         FROM app_sessions d JOIN apps a ON a.id=d.app_id
+        "SELECT d.id,d.app_id,d.sso_session_id,a.name AS app_name,a.max_sessions,d.created_at,s.session_kind
+         FROM app_sessions d JOIN apps a ON a.id=d.app_id JOIN sso_sessions s ON s.id=d.sso_session_id
          WHERE d.user_id=$1 AND d.sso_session_id=ANY($2::uuid[]) AND d.revoked_at IS NULL
          ORDER BY d.created_at DESC,d.id DESC",
         [user.into(), sessions.into()],

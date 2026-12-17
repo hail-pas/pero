@@ -13,7 +13,8 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import type { ViewDataMap } from "./contracts";
-import { FieldsForm, clientFields } from "./forms";
+import { FieldsForm, clientFieldsFor } from "./forms";
+import { isSuper } from "./permissions";
 import { Copyable, Heading, Panel, type Actions } from "./shared";
 import { errorText } from "./api";
 import { t, useLocale } from "./i18n";
@@ -44,6 +45,7 @@ export function Integration({
   const c = d.clients.find((c) => c.id === d.selected_client);
   const base = `/dashboard/apps/${d.app.id}/integration`;
   const issuer = d.issuer.replace(/\/$/, "");
+  const browser = c?.grant_types?.includes("authorization_code") ?? true;
   const configuration = c
     ? {
         issuer: d.issuer,
@@ -51,10 +53,32 @@ export function Integration({
         client_id: c.identifier,
         token_endpoint_auth_method:
           c.type === "public" ? "none" : "client_secret_basic",
-        redirect_uris: c.redirect_uris.filter((u) => u !== d.callback_uri),
         scope: c.scopes.join(" "),
-        response_type: "code",
-        code_challenge_method: "S256",
+        grant_types: c.grant_types,
+        token_endpoint: issuer + "/api/oauth2/token",
+        ...(c.purpose === "service"
+          ? {
+              audience: "urn:pero:app:" + d.app.id,
+              expires_in: c.access_token_ttl_seconds,
+            }
+          : {}),
+        ...(c.grant_types?.includes(
+          "urn:ietf:params:oauth:grant-type:device_code",
+        )
+          ? {
+              device_authorization_endpoint:
+                issuer + "/api/oauth2/device_authorization",
+            }
+          : {}),
+        ...(browser
+          ? {
+              redirect_uris: c.redirect_uris.filter(
+                (u) => u !== d.callback_uri,
+              ),
+              response_type: "code",
+              code_challenge_method: "S256",
+            }
+          : {}),
       }
     : null;
   return (
@@ -116,7 +140,7 @@ export function Integration({
                 editor(
                   "新建 OAuth 客户端",
                   "/dashboard/clients/new",
-                  clientFields,
+                  clientFieldsFor(isSuper(d.layout), d.app.system),
                   {
                     client_type: type,
                     require_pkce: true,
@@ -175,22 +199,26 @@ export function Integration({
               {checkText(check.code)}
             </Alert>
           ))}
-          <Typography variant="body2">
-            {t(
-              "回调必须与登记地址完全一致。state、nonce 和 PKCE verifier 应由接入应用逐次生成并绑定本次登录。",
-            )}
-          </Typography>
-          <Typography variant="body2">
-            {t(
-              "缺少访问资格时，请先在应用成员页面授予测试账号资格；授权不会自动添加成员。",
-            )}
-          </Typography>
+          {browser && (
+            <>
+              <Typography variant="body2">
+                {t(
+                  "回调必须与登记地址完全一致。state、nonce 和 PKCE verifier 应由接入应用逐次生成并绑定本次登录。",
+                )}
+              </Typography>
+              <Typography variant="body2">
+                {t(
+                  "缺少访问资格时，请先在应用成员页面授予测试账号资格；授权不会自动添加成员。",
+                )}
+              </Typography>
+            </>
+          )}
           <Button component={RouterLink} to={`/dashboard/apps/${d.app.id}`}>
             {t("返回应用修改配置")}
           </Button>
         </Stack>
       </Panel>
-      {c && (
+      {c && browser && (
         <Panel title={t("3. 运行授权与令牌诊断")}>
           <Stack spacing={2}>
             <Alert severity="info">

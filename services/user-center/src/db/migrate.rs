@@ -74,7 +74,43 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires dedicated PERO_TEST_DATABASE_URL"]
-    async fn failed_upgrade_and_verification_roll_back_schema_and_history() {
+    async fn upgrade_preserves_existing_oauth_grants_and_sessions() {
+        let (admin, db, schema) = isolated_schema().await;
+        apply(&db, &MIGRATIONS[..1], "SELECT 1").await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO users(username) VALUES ('existing');
+             INSERT INTO apps(name,code) VALUES ('Existing','existing');
+             INSERT INTO sso_sessions(user_id,token_hash,expires_at)
+             SELECT id,'existing',now()+interval '1 day' FROM users;
+             INSERT INTO user_app_access(user_id,app_id,explicit_until)
+             SELECT u.id,a.id,now()+interval '1 hour' FROM users u CROSS JOIN apps a;
+             INSERT INTO oauth_clients(app_id,identifier,type,redirect_uris,grant_types)
+             SELECT id,identifier,'public','{https://example.org/cb}',grants::citext[]
+             FROM apps CROSS JOIN (VALUES ('refresh','{refresh_token}'),('empty','{}'),
+                ('browser','{authorization_code,refresh_token}')) v(identifier,grants);",
+        )
+        .await
+        .unwrap();
+        migrate(&db).await.unwrap();
+        migrate(&db).await.unwrap();
+        let row = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
+            "SELECT count(*)=3 AND bool_and(purpose='user' AND NOT service_introspection_enabled
+                    AND grant_types::text[]=CASE identifier WHEN 'refresh' THEN '{refresh_token}'::text[]
+                      WHEN 'empty' THEN '{}'::text[] ELSE '{authorization_code,refresh_token}'::text[] END)
+                AND (SELECT session_kind='browser' FROM sso_sessions)
+                AND (SELECT NOT first_login_auto_access FROM registration_policies WHERE app_id IS NULL)
+                AND (SELECT explicit_until>now() AND inbox_reminded_until IS NULL FROM effective_user_app_access)
+             AS preserved FROM oauth_clients",
+        )).await.unwrap().unwrap();
+        assert!(row.try_get::<bool>("", "preserved").unwrap());
+        db.close().await.unwrap();
+        admin
+            .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+
+    async fn isolated_schema() -> (DatabaseConnection, DatabaseConnection, String) {
         let mut url = url::Url::parse(&std::env::var("PERO_TEST_DATABASE_URL").unwrap()).unwrap();
         assert_eq!(url.host_str(), Some("127.0.0.1"));
         assert_eq!(url.path(), "/pero_security_test");
@@ -87,6 +123,13 @@ mod tests {
         url.query_pairs_mut()
             .append_pair("options", &format!("-csearch_path={schema},public"));
         let db = sea_orm::Database::connect(url.as_str()).await.unwrap();
+        (admin, db, schema)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated PERO_TEST_DATABASE_URL"]
+    async fn failed_upgrade_and_verification_roll_back_schema_and_history() {
+        let (admin, db, schema) = isolated_schema().await;
         let initial = (
             "001_test.sql",
             "CREATE TABLE example(id integer PRIMARY KEY)",

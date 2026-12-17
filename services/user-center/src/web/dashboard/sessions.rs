@@ -1,6 +1,5 @@
 use super::guard::{AdminContext, AdminPage};
 use crate::{
-    db::entity::sso_sessions,
     state::app::AppState,
     web::{
         account::security::{SessionRow, session_rows},
@@ -13,7 +12,7 @@ use axum::{
     response::Response,
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::PaginatorTrait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,13 +53,10 @@ pub async fn get(
             && id != admin.user.id
             && user.status == crate::db::enums::UserStatus::Active;
         let page = crate::config::page_number(query.page);
-        let pages = crate::db::helper::session::valid_query(
-            time::OffsetDateTime::now_utc(),
+        let pages = crate::db::helper::session::listed_for_user(
+            id,
             state.config.sso.session_idle_ttl_seconds,
         )
-        .filter(sso_sessions::Column::UserId.eq(id))
-        .order_by_desc(sso_sessions::Column::CreatedAt)
-        .order_by_desc(sso_sessions::Column::Id)
         .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
         let total_pages = pages.num_pages().await?;
         let rows = session_rows(

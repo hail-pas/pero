@@ -536,7 +536,7 @@ impl<'a> ContactVerificationService<'a> {
                 ContactChangeType::Email => recipient.phone_verified_at = None,
                 ContactChangeType::Phone => recipient.email_verified_at = None,
             }
-            super::security::notify(&txn, &recipient, "contact_changed")
+            super::security::notify_contacts(&txn, &recipient, "contact_changed")
                 .await
                 .map_err(|_| ContactError::ServiceUnavailable)?;
         }

@@ -11,7 +11,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Start Rust separately. Requests go to `http://127.0.0.1:8080`; override with `PERO_API_ORIGIN`. Open `http://127.0.0.1:3039`. OAuth callbacks and cookies remain owned by Rust. For a full OAuth flow, build once with `bash scripts/build-frontend.sh` from the repository root so protocol-driven navigation can also load the built application from Rust.
+Start Rust separately. Requests go to `http://127.0.0.1:8080`; override with `PERO_API_ORIGIN`. Open `http://127.0.0.1:3039`. For passkeys, open the built app at the exact origin configured in `sso.base_url` (by default `http://localhost:8080`). OAuth callbacks and cookies remain owned by Rust. For a full OAuth flow, build once with `bash scripts/build-frontend.sh` from the repository root so protocol-driven navigation can also load the built application from Rust.
 
 ## Production
 

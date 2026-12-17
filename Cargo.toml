@@ -17,7 +17,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 
 [profile.release]
@@ -59,7 +59,7 @@ validator = { version = "0.21", features = ["derive"] }
 url = "2.5.9"
 cookie = "0.18.3"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v7", "v4", "serde"] }
 time = { version = "0.3.55", features = ["serde-well-known"] }
 ipnetwork = { version = "0.21", features = ["serde"] }
 

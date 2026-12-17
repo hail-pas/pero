@@ -144,6 +144,7 @@ async fn render(
     state
         .web_security()
         .view_with_csrf(jar, "AccountLoginView", |csrf_token| AccountLoginView {
+            passkey_enabled: state.webauthn.is_some(),
             error: error.to_owned(),
             providers,
             csrf_token,

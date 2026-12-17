@@ -18,6 +18,7 @@ pub struct Model {
     pub direct_granted_at: Option<TimeDateTimeWithTimeZone>,
     pub direct_expires_at: Option<TimeDateTimeWithTimeZone>,
     pub explicit_until: Option<TimeDateTimeWithTimeZone>,
+    pub inbox_reminded_until: Option<TimeDateTimeWithTimeZone>,
     pub reminder_id: Option<Uuid>,
     pub access_revision: i64,
     pub organization_activated: bool,

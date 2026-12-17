@@ -1,3 +1,4 @@
+import { StarOutlineRounded, StarRounded } from "@mui/icons-material";
 import { useAction } from "./use-action";
 import { can } from "./permissions";
 import { useState } from "react";
@@ -7,6 +8,7 @@ import {
   Stack,
   Typography,
   TextField,
+  IconButton,
   Box,
 } from "@mui/material";
 import {
@@ -37,7 +39,7 @@ import {
 } from "./shared";
 import { DataList, ListIdentity } from "./components/data-list";
 import { Label } from "./components/label";
-import { date, dateTimeInput, errorText, type Values } from "./api";
+import { date, dateTimeInput, errorText, request, type Values } from "./api";
 import type {
   AccessSummary,
   AppSummary,
@@ -628,6 +630,21 @@ export function EnrollmentAdmin({
                 ? undefined
                 : t("也适用于继承平台策略的应用访问申请。"),
             },
+            ...(p.app_id && data.supports_personal_enrollment
+              ? [
+                  {
+                    name: "first_login_auto_access",
+                    label: t("首次登录自动开通"),
+                    group: "准入规则",
+                    type: "checkbox",
+                    visibleWhen: (values: Values) =>
+                      selfService(values) && !values.approval_required,
+                    hint: t(
+                      "首次在个人空间同意授权时开通，曾经退出、被禁止或资格到期的账号仍按原流程处理。",
+                    ),
+                  },
+                ]
+              : []),
             ...(!p.app_id
               ? [
                   {
@@ -648,6 +665,11 @@ export function EnrollmentAdmin({
           submit={(v) =>
             mutate("/dashboard/registration", {
               ...v,
+              first_login_auto_access:
+                !!p.app_id &&
+                selfService(v) &&
+                !v.approval_required &&
+                !!v.first_login_auto_access,
               app: p.app_id,
               version: p.version,
             })
@@ -718,13 +740,31 @@ export function Admission({
 }: { data: ViewDataMap["AdmissionView"] } & Actions) {
   const { error: failure, busy, run } = useAction();
   const [search, setSearch] = useState("");
-  const apps = data.rows.filter(
-    (r) =>
-      r.status === "active" &&
-      `${r.name} ${r.code} ${r.description || ""}`
-        .toLocaleLowerCase()
-        .includes(search.trim().toLocaleLowerCase()),
+  const [tab, setTab] = useState("all");
+  const [opened, setOpened] = useState<Record<string, number>>({});
+  const matches = data.rows.filter((r) =>
+    `${r.name} ${r.code} ${r.description || ""}`
+      .toLocaleLowerCase()
+      .includes(search.trim().toLocaleLowerCase()),
   );
+  const active = matches.filter((r) => r.status === "active");
+  const last = (r: (typeof active)[number]) =>
+    opened[r.id] ?? (r.last_opened_at ? Date.parse(r.last_opened_at) : 0);
+  const apps =
+    tab === "favorites"
+      ? active.filter((r) => r.favorite)
+      : tab === "recent"
+        ? active.filter(last).sort((a, b) => last(b) - last(a))
+        : active;
+  const openedApp = (id: string) => {
+    setOpened((prev) => ({ ...prev, [id]: Date.now() }));
+    void request(`/account/applications/${id}/preferences`, {
+      csrf_token: data.csrf_token,
+      action: "open",
+    }).catch(() => {
+      /* Keep navigation independent of history. */
+    });
+  };
   return (
     <>
       {failure && <Alert severity="error">{failure}</Alert>}
@@ -741,15 +781,34 @@ export function Admission({
           </Button>
         }
       />
+      <TextField
+        fullWidth
+        label={t("搜索应用")}
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        sx={{ mb: 3 }}
+      />
       {data.rows.some((row) => row.status === "active") && (
         <Panel title={t("已开通的应用")}>
-          <TextField
-            fullWidth
-            label={t("搜索应用")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            sx={{ mb: 3 }}
-          />
+          <Stack direction="row" sx={{ gap: 1, mb: 2, flexWrap: "wrap" }}>
+            {["all", "favorites", "recent"].map((v) => (
+              <Button
+                key={v}
+                size="small"
+                variant={tab === v ? "contained" : "outlined"}
+                aria-pressed={tab === v}
+                onClick={() => setTab(v)}
+              >
+                {t(
+                  v === "all"
+                    ? "全部"
+                    : v === "favorites"
+                      ? "我的收藏"
+                      : "最近打开",
+                )}
+              </Button>
+            ))}
+          </Stack>
           <DataList
             label={t("我的应用")}
             rows={apps}
@@ -759,11 +818,33 @@ export function Admission({
               {
                 label: t("应用"),
                 render: (app) => (
-                  <ListIdentity
-                    name={app.name}
-                    secondary={app.description}
-                    avatar={{ src: app.logo_url, variant: "rounded" }}
-                  />
+                  <Stack direction="row" sx={{ gap: 1, alignItems: "center" }}>
+                    <IconButton
+                      aria-label={t(app.favorite ? "取消收藏" : "收藏应用")}
+                      disabled={busy}
+                      onClick={() =>
+                        run(() =>
+                          mutate(
+                            `/account/applications/${app.id}/preferences`,
+                            {
+                              action: app.favorite ? "unfavorite" : "favorite",
+                            },
+                          ),
+                        )
+                      }
+                    >
+                      {app.favorite ? (
+                        <StarRounded color="warning" />
+                      ) : (
+                        <StarOutlineRounded />
+                      )}
+                    </IconButton>
+                    <ListIdentity
+                      name={app.name}
+                      secondary={app.description}
+                      avatar={{ src: app.logo_url, variant: "rounded" }}
+                    />
+                  </Stack>
                 ),
               },
               {
@@ -816,6 +897,7 @@ export function Admission({
                     size="small"
                     component="a"
                     href={app.homepage_url}
+                    onClick={() => openedApp(app.id)}
                     target="_blank"
                     rel="noopener noreferrer"
                     variant="contained"
@@ -835,7 +917,7 @@ export function Admission({
       <Panel title={t("应用访问资格")}>
         <DataList
           label={t("应用访问资格")}
-          rows={data.rows}
+          rows={matches}
           rowKey={(row) => row.id}
           columns={[
             {

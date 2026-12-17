@@ -36,6 +36,7 @@ import { PageContent } from "./page-content";
 import { usePendingApprovals } from "./pending-approvals";
 import { canReviewAppRequests } from "./permissions";
 import { isStandaloneSecurity } from "./security-center";
+import type { Actions } from "./shared";
 
 function documentNavigation(url: URL) {
   return (
@@ -238,11 +239,7 @@ export function App() {
       } as ViewEnvelope);
     }
   }
-  async function mutate(
-    endpoint: string,
-    values: Values = {},
-    after?: () => void,
-  ) {
+  const mutate: Actions["mutate"] = async (endpoint, values = {}, after) => {
     const sourceRoute = activeRoute.current;
     setNotice("");
     setPendingNotice(undefined);
@@ -328,14 +325,15 @@ export function App() {
       return;
     }
     setModal(null);
-    if (after) {
+    if (typeof after === "function") {
       await after();
       setPendingNotice({ sourceKey: sourceRoute.key, text: "操作已完成" });
     } else {
-      setNotice("操作已完成");
+      if (!after) setNotice("操作已完成");
       await refresh();
+      if (activeRoute.current === sourceRoute) after?.onRefreshed();
     }
-  }
+  };
   function ask(
     title: Message,
     endpoint: string,

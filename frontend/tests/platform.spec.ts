@@ -421,6 +421,33 @@ test("client creation displays generated secret once", async ({ page }) => {
   await page.getByRole("button", { name: "已保存，关闭" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
 });
+test("passkey sign-in sits between password sign-in and registration", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mock(page, {
+    "/account/login": {
+      view: "AccountLoginView",
+      data: { passkey_enabled: true, csrf_token: "csrf-test", providers: [] },
+    },
+  });
+  await page.goto("/account/login");
+  const login = page.getByRole("button", { name: "登录", exact: true });
+  const passkey = page.getByRole("button", { name: "使用通行密钥登录" });
+  const signup = page.getByRole("link", { name: "创建账户" });
+  await expect(passkey).toBeEnabled();
+  for (const width of [1440, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const [main, key, link] = await Promise.all([
+      login.boundingBox(),
+      passkey.boundingBox(),
+      signup.boundingBox(),
+    ]);
+    expect(key!.y - main!.y - main!.height).toBe(12);
+    expect(key!.width).toBe(main!.width);
+    expect(key!.y + key!.height).toBeLessThanOrEqual(link!.y);
+  }
+});
 test("phone login keeps its identifier separate and submits the full number", async ({
   page,
 }) => {
@@ -1200,52 +1227,58 @@ test("social login shows provider names and keeps wrapped links clickable", asyn
   );
 });
 
-test("editing a client keeps its identifier immutable", async ({ page }) => {
-  await mock(page, {
-    "/dashboard/apps/app-1": {
-      view: "AppDetailView",
-      data: {
-        layout,
-        csrf_token: "csrf-test",
-        app,
-        invitation_domains: [],
-        clients: [
-          {
-            id: "client-1",
-            identifier: "fixed-client",
-            name: "Test client",
-            type: "confidential",
-            redirect_uris: ["https://example.com/callback"],
-            post_logout_redirect_uris: [],
-            scopes: ["openid"],
-            grant_types: ["authorization_code"],
-            require_pkce: true,
-            access_token_ttl_seconds: 7200,
-            refresh_token_ttl_seconds: 86400,
-            id_token_ttl_seconds: 7200,
-            status: "active",
-          },
-        ],
+for (const grant of ["authorization_code", ""]) {
+  test(`editing a client preserves its identifier and grants (${grant || "none"})`, async ({
+    page,
+  }) => {
+    await mock(page, {
+      "/dashboard/apps/app-1": {
+        view: "AppDetailView",
+        data: {
+          layout,
+          csrf_token: "csrf-test",
+          app,
+          invitation_domains: [],
+          clients: [
+            {
+              id: "client-1",
+              identifier: "fixed-client",
+              name: "Test client",
+              type: "confidential",
+              redirect_uris: ["https://example.com/callback"],
+              post_logout_redirect_uris: [],
+              scopes: ["openid"],
+              grant_types: grant ? [grant] : [],
+              require_pkce: true,
+              access_token_ttl_seconds: 7200,
+              refresh_token_ttl_seconds: 86400,
+              id_token_ttl_seconds: 7200,
+              status: "active",
+            },
+          ],
+        },
       },
-    },
+    });
+    await page.goto("/dashboard/apps/app-1");
+    await page.getByRole("button", { name: "编辑配置" }).click();
+    await expect(
+      page.getByRole("dialog").locator('[name="identifier"]'),
+    ).toHaveCount(0);
+    if (grant)
+      await page.getByRole("checkbox", { name: "要求 PKCE" }).uncheck();
+    const request = page.waitForRequest((req) => req.method() === "POST");
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "保存更改" })
+      .click();
+    const form = new URLSearchParams((await request).postData()!);
+    expect(form.has("identifier")).toBe(false);
+    expect(form.get("grant_types")).toBe(grant);
+    expect(form.get("require_pkce")).toBe(String(!grant));
+    expect(form.get("csrf_token")).toBe("csrf-test");
+    await expect(page.getByRole("dialog")).not.toBeVisible();
   });
-  await page.goto("/dashboard/apps/app-1");
-  await page.getByRole("button", { name: "编辑配置" }).click();
-  await expect(
-    page.getByRole("dialog").locator('[name="identifier"]'),
-  ).toHaveCount(0);
-  await page.getByRole("checkbox", { name: "要求 PKCE" }).uncheck();
-  const request = page.waitForRequest((req) => req.method() === "POST");
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "保存更改" })
-    .click();
-  const form = new URLSearchParams((await request).postData()!);
-  expect(form.has("identifier")).toBe(false);
-  expect(form.get("require_pkce")).toBe("false");
-  expect(form.get("csrf_token")).toBe("csrf-test");
-  await expect(page.getByRole("dialog")).not.toBeVisible();
-});
+}
 
 test("malformed successful responses cannot report a saved profile", async ({
   page,
@@ -1553,6 +1586,19 @@ test("security pages preserve confirmations, ownership contracts and event filte
 test("MFA challenge offers recovery without exposing enrollment secrets", async ({
   page,
 }) => {
+  async function expectAlignedActions(backLabel: string, logoutLabel: string) {
+    const back = page.getByRole("link", { name: backLabel, exact: true });
+    const logout = page.getByRole("button", { name: logoutLabel, exact: true });
+    await expect(back).toBeVisible();
+    await expect(logout).toBeVisible();
+    const [left, right] = await Promise.all([
+      back.boundingBox(),
+      logout.boundingBox(),
+    ]);
+    expect(right!.y).toBe(left!.y);
+    expect(right!.height).toBe(left!.height);
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await mock(page, {
     "/sso/mfa": {
       view: "SecurityView",
@@ -1584,6 +1630,7 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
   ).toBeVisible();
   await expect(page.getByLabel("验证器验证码")).toBeVisible();
   await expect(page.getByAltText("验证器二维码")).toHaveCount(0);
+  await expectAlignedActions("返回个人中心", "退出登录");
   await page.evaluate(() => localStorage.setItem("pero.lang", "en"));
   await page.reload();
   await expect(
@@ -1591,6 +1638,9 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
       exact: true,
     }),
   ).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectAlignedActions("Back to Profile", "Sign Out");
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.evaluate(() => localStorage.setItem("pero.lang", "zh-CN"));
   await page.reload();
   await page.screenshot({ path: "test-results/mfa.png", fullPage: true });
@@ -2836,6 +2886,8 @@ test("consent errors from a previous action do not duplicate the next form error
       data: {
         csrf_token: "csrf-test",
         request_token: "request-test",
+        first_login: true,
+        app_name: "团队笔记",
         client_name: "示例应用",
         user_name: "lin",
         scopes: ["openid", "tenant.manage"],
@@ -2847,11 +2899,12 @@ test("consent errors from a previous action do not duplicate the next form error
     return route.abort("failed");
   });
   await page.goto("/sso/consent");
+  await expect(page.getByText(/开通「团队笔记」/)).toBeVisible();
   await expect(page.getByText("代表你管理组织和成员")).toBeVisible();
   await page.getByRole("button", { name: "拒绝授权" }).click();
   const errors = page.getByRole("alert").filter({ hasText: "网络连接失败" });
   await expect(errors).toHaveCount(1);
-  await page.getByRole("button", { name: "允许访问" }).click();
+  await page.getByRole("button", { name: "开通并同意" }).click();
   await expect(page.locator("form").getByRole("alert")).toHaveCount(1);
   await expect(errors).toHaveCount(1);
 });

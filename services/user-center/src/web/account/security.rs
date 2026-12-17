@@ -170,13 +170,10 @@ pub async fn sessions(
     Query(query): Query<ListQuery>,
 ) -> Response {
     let page = crate::config::page_number(query.page);
-    let paginator = crate::db::helper::session::valid_query(
-        time::OffsetDateTime::now_utc(),
+    let paginator = crate::db::helper::session::listed_for_user(
+        account.user.id,
         state.config.sso.session_idle_ttl_seconds,
     )
-    .filter(sso_sessions::Column::UserId.eq(account.user.id))
-    .order_by_desc(sso_sessions::Column::CreatedAt)
-    .order_by_desc(sso_sessions::Column::Id)
     .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
     let result = async {
         Ok::<_, sea_orm::DbErr>((
@@ -386,6 +383,7 @@ async fn activity_page(
                     .iter()
                     .find(|provider| Some(provider.id) == event.provider_id)
                     .map(|provider| provider.name.clone())
+                    .or_else(|| (event.detail["method"] == "passkey").then(|| "Passkey".to_owned()))
                     .unwrap_or_default(),
                 event_type: event.event_type.to_string(),
                 ip: event.ip.map(|ip| ip.to_string()),

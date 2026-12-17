@@ -473,7 +473,7 @@ export type Actions = {
   mutate: (
     endpoint: string,
     values?: Values,
-    after?: () => void,
+    after?: (() => void) | { onRefreshed: () => void },
   ) => Promise<void>;
   ask: (
     title: Message,

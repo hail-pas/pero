@@ -109,6 +109,8 @@ export interface ClientSummary {
   account_sync_enabled: boolean;
   account_sync_uri: string | null;
   scopes: string[];
+  purpose?: "service" | "user";
+  service_introspection_enabled?: boolean;
   grant_types: string[];
   require_pkce: boolean;
   access_token_ttl_seconds: number;
@@ -148,6 +150,7 @@ interface AccountPage extends CsrfPage {
   layout: UserLayout;
 }
 interface LoginPage extends CsrfPage {
+  passkey_enabled?: boolean;
   error: string;
   providers: { key: string; name: string; icon: string }[];
 }
@@ -202,6 +205,13 @@ export interface ViewDataMap {
   };
   ApprovalQueueView: ApprovalQueueData;
   SecurityView: {
+    passkey_enabled?: boolean;
+    passkeys?: {
+      id: string;
+      name: string;
+      created_at: string;
+      last_used_at: string | null;
+    }[];
     current_device?: { user_agent: string | null; last_seen_at: string };
     layout?: UserLayout;
     csrf_token: string;
@@ -276,6 +286,7 @@ export interface ViewDataMap {
       id: string;
       app_id: string;
       sso_session_id: string;
+      session_kind?: "device" | "browser";
       app_name: string;
       max_sessions: number;
       created_at: string;
@@ -438,13 +449,30 @@ export interface ViewDataMap {
         app_id: string | null;
         mode: string;
         domains: string[];
+        first_login_auto_access?: boolean;
         approval_required: boolean;
         emergency_stop: boolean;
         version: number;
       };
       inherited: boolean;
+      supports_personal_enrollment: boolean;
       can_invite: boolean;
     };
+  AccountMessagesView: AccountPage & {
+    archived: boolean;
+    unread: boolean;
+    more: boolean;
+    rows: {
+      id: string;
+      kind: string;
+      app_name: string | null;
+      tenant_name: string | null;
+      current: boolean;
+      unread: boolean;
+      created_at: string;
+      deadline: string | null;
+    }[];
+  };
   AccountRequestsView: AccountPage & {
     progress: ProgressList;
     applications: {
@@ -479,6 +507,8 @@ export interface ViewDataMap {
       logo_url: string | null;
       status: string | null;
       access: AccessSummary | null;
+      favorite?: boolean;
+      last_opened_at?: string | null;
       organization_admission: boolean;
       organization_only: boolean;
       self_service_open?: boolean;
@@ -501,7 +531,27 @@ export interface ViewDataMap {
     success: string;
     registration?: boolean;
   };
+  DeviceView: CsrfPage & {
+    signed_in: boolean;
+    username?: string;
+    result?: string;
+    preview?: {
+      code: string;
+      token: string;
+      app: string;
+      client: string | null;
+      identifier: string;
+      allows_refresh: boolean;
+      scopes: string[];
+      choices: { id: string; kind: string; name: string }[];
+      first_login: boolean;
+      evict?: string;
+      expires_at: number;
+    };
+  };
   ConsentView: CsrfPage & {
+    app_name: string;
+    first_login?: boolean;
     session_takeover: boolean;
     request_token: string;
     client_name: string;
@@ -725,6 +775,7 @@ export type AuthView =
   | "AccountLoginView"
   | "ForgotPasswordView"
   | "ResetPasswordView"
+  | "DeviceView"
   | "ConsentView"
   | "SocialLinkView"
   | "ConfirmLogoutView"
@@ -740,6 +791,11 @@ export type ActionResponse = {
   error?: string;
   code?: number;
   data?: Partial<Approvals> & {
+    ceremony_id?: string;
+    publicKey?:
+      | PublicKeyCredentialCreationOptionsJSON
+      | PublicKeyCredentialRequestOptionsJSON;
+    unread_count?: number;
     users?: UserOption[];
     options?: GroupItem[];
     before?: GroupImpact[];

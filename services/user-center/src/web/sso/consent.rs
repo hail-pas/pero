@@ -5,11 +5,18 @@ use sea_orm::EntityTrait;
 
 use crate::db::entity::{authorization_requests, oauth_clients, users};
 use crate::db::enums::UserStatus;
-use crate::service::oauth::OAuthError;
+use crate::service::{access::FirstLogin, oauth::OAuthError};
 use crate::state::app::AppState;
 use crate::state::session::SsoSession;
 use crate::web::session::extract_session;
 use crate::web::sso::dto::{ConsentForm, ConsentView};
+
+struct ConsentContext {
+    request: authorization_requests::Model,
+    client: oauth_clients::Model,
+    app_name: String,
+    first: Option<FirstLogin>,
+}
 
 /// Verify the signed request against the session and current client policy.
 async fn resolve_consent_context(
@@ -17,7 +24,7 @@ async fn resolve_consent_context(
     jar: &CookieJar,
     session: &SsoSession,
     request_token: &str,
-) -> Result<(authorization_requests::Model, oauth_clients::Model), Box<Response>> {
+) -> Result<ConsentContext, Box<Response>> {
     let invalid_request =
         || Box::new(Redirect::to("/sso/error?code=invalid_request").into_response());
     let cookie_value = state
@@ -41,7 +48,7 @@ async fn resolve_consent_context(
         return Err(invalid_request());
     }
 
-    let client = state
+    let (client, app) = state
         .oauth_service()
         .validate_pending_authorization(&auth_request)
         .await
@@ -59,7 +66,12 @@ async fn resolve_consent_context(
         ));
     }
 
-    Ok((auth_request, client))
+    Ok(ConsentContext {
+        request: auth_request,
+        client,
+        app_name: app.name,
+        first: cookie_value.first,
+    })
 }
 
 fn clear_matching_request_cookie(state: &AppState, jar: CookieJar, token: &str) -> CookieJar {
@@ -88,11 +100,15 @@ pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
         return Redirect::to("/sso/error?code=missing_request").into_response();
     };
     let request_token = cookie.value().to_owned();
-    let (request, client) =
-        match resolve_consent_context(&state, &jar, &session, &request_token).await {
-            Ok(context) => context,
-            Err(r) => return *r,
-        };
+    let ConsentContext {
+        request,
+        client,
+        app_name,
+        first,
+    } = match resolve_consent_context(&state, &jar, &session, &request_token).await {
+        Ok(context) => context,
+        Err(r) => return *r,
+    };
 
     let user = match users::Entity::find_by_id(session.user_id)
         .one(&state.db)
@@ -118,6 +134,8 @@ pub async fn get(State(state): State<AppState>, jar: CookieJar) -> Response {
         Err(error) => return crate::web::util::dependency_error(error),
     };
     let tpl = ConsentView {
+        app_name,
+        first_login: first.is_some(),
         session_takeover,
         csrf_token,
         request_token,
@@ -149,7 +167,7 @@ pub async fn post(
         Err(status) => return status.into_response(),
     };
 
-    let (request, _) =
+    let ConsentContext { request, first, .. } =
         match resolve_consent_context(&state, &jar, &session, &form.request_token).await {
             Ok(context) => context,
             Err(r) => return *r,
@@ -181,7 +199,13 @@ pub async fn post(
     }
 
     let raw_code = match oauth
-        .issue_auth_code_with_consent(request.id, &session, true, form.action == "allow_takeover")
+        .issue_confirmed_code(
+            request.id,
+            &session,
+            true,
+            form.action == "allow_takeover",
+            first,
+        )
         .await
     {
         Ok(code) => code,

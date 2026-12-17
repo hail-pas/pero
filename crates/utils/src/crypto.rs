@@ -26,6 +26,14 @@ pub fn generate_client_secret() -> (String, String) {
     (secret, hash)
 }
 
+pub const DEVICE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
+
+pub fn device_user_code() -> String {
+    (0..8)
+        .map(|_| char::from(DEVICE_ALPHABET[rand::random_range(0..DEVICE_ALPHABET.len())]))
+        .collect()
+}
+
 pub fn generate_code() -> String {
     let n: u32 = rand::random_range(0..1_000_000);
     format!("{n:06}")

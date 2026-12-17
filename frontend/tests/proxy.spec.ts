@@ -38,7 +38,12 @@ test("development proxy executes a social callback once and keeps protocol reque
     await expect(page).toHaveURL(`${origin}/sso/error?code=callback_complete`);
     await expect(page.getByRole("alert")).toContainText("callback_complete");
     expect(callbacks).toBe(1);
+    const inbox = await fetch(origin + "/account/messages?unread=true", {
+      headers: { Accept: "text/html" },
+    });
+    expect(inbox.headers.get("content-type")).toContain("text/html");
     for (const pathname of [
+      "/account/messages/summary",
       "/sso/social/google/login",
       "/api/providers",
       "/.well-known/openid-configuration",

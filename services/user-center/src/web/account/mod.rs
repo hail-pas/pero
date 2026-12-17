@@ -2,6 +2,7 @@ pub mod admission;
 pub mod change_password;
 pub mod contact;
 pub mod dto;
+pub mod inbox;
 pub mod login;
 pub mod logout;
 pub mod mfa;
@@ -16,6 +17,17 @@ use crate::state::app::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/account/passkeys",
+            post(super::sso::passkey::manage)
+                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route("/account/messages", get(inbox::list).post(inbox::update))
+        .route("/account/messages/summary", get(inbox::summary))
+        .route(
+            "/account/applications/{id}/preferences",
+            post(admission::preferences),
+        )
         .route("/account/tenants", get(tenant::list).post(tenant::create))
         .route("/account/tenants/{id}", get(tenant::detail))
         .route("/account/tenants/{id}/edit", post(tenant::rename))

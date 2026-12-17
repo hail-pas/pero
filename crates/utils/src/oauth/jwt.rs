@@ -389,3 +389,44 @@ mod tests {
         assert!(verify_access_token(&malformed, "issuer", "client", PUBLIC).is_err());
     }
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceAccessTokenClaims {
+    pub iss: String,
+    pub aud: String,
+    pub sub: String,
+    pub client_id: String,
+    pub principal_type: String,
+    pub scope: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+    pub client_version: i64,
+    pub app_version: i64,
+}
+
+pub fn sign_service_token(
+    claims: &ServiceAccessTokenClaims,
+    kid: &str,
+    key: &EncodingKey,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    let mut header = Header::new(Algorithm::RS256);
+    header.typ = Some("at+jwt".into());
+    header.kid = Some(kid.to_owned());
+    encode(&header, claims, key)
+}
+
+pub fn verify_service_token(
+    token: &str,
+    issuer: &str,
+    audience: &str,
+    pem: &str,
+) -> Result<ServiceAccessTokenClaims, jsonwebtoken::errors::Error> {
+    decode_rsa_claims(
+        token,
+        &DecodingKey::from_rsa_pem(pem.as_bytes())?,
+        &rsa_validation(issuer, audience),
+        TokenPurpose::Access,
+    )
+}

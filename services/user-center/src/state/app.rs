@@ -8,6 +8,7 @@ use crate::config::AppConfig;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub webauthn: Option<Arc<webauthn_rs::prelude::Webauthn>>,
     pub config: Arc<AppConfig>,
     pub db: DatabaseConnection,
     pub cache: Arc<RedisCacheStore>,
@@ -24,6 +25,7 @@ impl AppState {
         http_client: impl HttpClient + 'static,
     ) -> Self {
         Self {
+            webauthn: crate::service::passkey::relying_party(&config.sso).map(Arc::new),
             config: Arc::new(config),
             db,
             cache: Arc::new(cache),

@@ -67,7 +67,15 @@ export function SessionList({
             columns={[
               {
                 label: t("应用"),
-                render: (app) => <ListIdentity name={app.app_name} />,
+                render: (app) => (
+                  <ListIdentity
+                    name={
+                      app.session_kind === "device"
+                        ? app.app_name + " · " + t("设备登录")
+                        : app.app_name
+                    }
+                  />
+                ),
               },
               {
                 label: t("最大登录设备数"),

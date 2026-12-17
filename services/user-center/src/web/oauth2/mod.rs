@@ -1,5 +1,6 @@
 pub mod access;
 pub mod authorize;
+pub mod device;
 pub mod end_session;
 pub mod select_account;
 pub mod tenant;

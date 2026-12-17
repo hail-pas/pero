@@ -14,7 +14,7 @@ pub(super) struct TokenIssuer<'a> {
 pub(super) struct AuthorizationCodeClaims<'a> {
     pub nonce: Option<&'a str>,
     pub access_token: &'a str,
-    pub authorization_code: &'a str,
+    pub authorization_code: Option<&'a str>,
 }
 
 impl<'a> TokenIssuer<'a> {
@@ -101,7 +101,9 @@ impl<'a> TokenIssuer<'a> {
         let tenant_id = self.tenant.map(|c| c.tenant_id.to_string());
         let id_user = crate::service::scope::user_claims(user, scopes);
         let access_hash = pero_utils::oauth::jwt::oidc_hash(claims.access_token);
-        let code_hash = pero_utils::oauth::jwt::oidc_hash(claims.authorization_code);
+        let code_hash = claims
+            .authorization_code
+            .map(pero_utils::oauth::jwt::oidc_hash);
         pero_utils::oauth::jwt::sign_id_token_with_key(
             &pero_utils::oauth::jwt::IdTokenParams {
                 issuer: &self.state.config.oidc.issuer,
@@ -113,7 +115,7 @@ impl<'a> TokenIssuer<'a> {
                     .reauthenticated_at
                     .map(time::OffsetDateTime::unix_timestamp),
                 at_hash: Some(&access_hash),
-                c_hash: Some(&code_hash),
+                c_hash: code_hash.as_deref(),
                 user: &id_user,
                 issued_at: self.issued.unix_timestamp(),
                 ttl_seconds: self.ttl(self.client.id_token_ttl_seconds),

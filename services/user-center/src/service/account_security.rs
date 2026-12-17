@@ -410,6 +410,13 @@ pub async fn close_account(
     )
     .await?;
     super::security::execute(&txn,"INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status) VALUES($1,$2,'account_closed','/account/close','success',200)",vec![user.id.into(),user.username.clone().into()]).await?;
+    for sql in [
+        "DELETE FROM device_authorizations WHERE user_id=$1",
+        "DELETE FROM inbox_messages WHERE user_id=$1",
+        "DELETE FROM passkey_users WHERE user_id=$1",
+    ] {
+        super::security::execute(&txn, sql, vec![user.id.into()]).await?;
+    }
     super::security::execute(&txn,"UPDATE users SET status='disabled',deleted_at=now(),updated_at=now(),username=$2,email=NULL,email_verified_at=NULL,phone=NULL,phone_verified_at=NULL,nickname=NULL,avatar_url=NULL WHERE id=$1",vec![user.id.into(),format!("deleted_{}",user.id.simple()).into()]).await?;
     txn.commit().await?;
     Ok(())

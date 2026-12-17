@@ -91,13 +91,21 @@ async fn load(
     Ok((session, req))
 }
 
-async fn first_access<C: ConnectionTrait>(
+async fn choices<C: ConnectionTrait>(
     db: &C,
     session: &SsoSession,
     req: &authorization_requests::Model,
-) -> Result<bool, sea_orm::DbErr> {
-    Ok(req.diagnostic_session_id.is_none()
-        && access::can_open_super_admin_access(db, session.user_id, req.app_id).await?)
+) -> Result<Vec<tenant_context::TenantChoice>, sea_orm::DbErr> {
+    let user = session.user_id;
+    if req.diagnostic_session_id.is_some() {
+        return tenant_context::choices(db, user, req.app_id).await;
+    }
+    let admin = access::can_open_super_admin_access(db, user, req.app_id).await?;
+    let personal = !admin
+        && access::first_login_policy(db, user, req.app_id)
+            .await?
+            .is_some();
+    tenant_context::interactive_choices(db, user, req.app_id, admin, personal).await
 }
 
 pub async fn get(State(s): State<AppState>, jar: CookieJar, Query(p): Query<Params>) -> Response {
@@ -105,18 +113,7 @@ pub async fn get(State(s): State<AppState>, jar: CookieJar, Query(p): Query<Para
         Ok(v) => v,
         Err(e) => return *e,
     };
-    let first_access = match first_access(&s.db, &session, &req).await {
-        Ok(value) => value,
-        Err(e) => return util::dependency_error(e),
-    };
-    let choices = match tenant_context::authorization_choices(
-        &s.db,
-        session.user_id,
-        req.app_id,
-        first_access,
-    )
-    .await
-    {
+    let choices = match choices(&s.db, &session, &req).await {
         Ok(v) => v,
         Err(e) => return util::dependency_error(e),
     };
@@ -141,15 +138,12 @@ pub async fn post(State(s): State<AppState>, jar: CookieJar, Form(p): Form<Choic
             .begin_authorization_choice(&req, session.id, session.user_id)
             .await
             .map_err(super::authorize::pending_form_error)?;
-        let context = if first_access(&txn, &session, &req)
+        if !choices(&txn, &session, &req)
             .await
             .map_err(util::dependency_error)?
+            .iter()
+            .any(|choice| choice.id == p.tenant_id)
         {
-            tenant_context::eligible(&txn, session.user_id, req.app_id, p.tenant_id).await
-        } else {
-            tenant_context::active(&txn, session.user_id, req.app_id, p.tenant_id).await
-        };
-        if context.map_err(util::dependency_error)?.is_none() {
             return Err(Box::new(pero_api_axum::json_error("forbidden")));
         }
         let updated = crate::db::helper::auth_request::bind_tenant(&txn, req.id, p.tenant_id)

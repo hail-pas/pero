@@ -20,6 +20,8 @@ pub struct PolicyForm {
     #[serde(default)]
     domains: String,
     #[serde(default)]
+    first_login_auto_access: bool,
+    #[serde(default)]
     approval_required: bool,
     #[serde(default)]
     emergency_stop: bool,
@@ -50,6 +52,7 @@ pub async fn get(
                 serde_json::json!({
                     "layout": page.layout, "csrf_token": page.csrf_token,
                     "policy": policy, "app_name": scoped.app_name, "inherited": inherited,
+                    "supports_personal_enrollment": scoped.supports_personal_enrollment,
                     "can_invite": policy.invitations_open() && scoped.supports_personal_enrollment,
                     "rows": list.rows, "page": list.page, "total_pages": list.total_pages,
                     "pending_count": list.pending_count,
@@ -78,6 +81,7 @@ pub async fn save(
                 app_id: f.app,
                 mode: f.mode,
                 domains: util::parse_comma_list(&f.domains),
+                first_login_auto_access: f.first_login_auto_access,
                 approval_required: f.approval_required,
                 emergency_stop: f.emergency_stop,
                 version: f.version,

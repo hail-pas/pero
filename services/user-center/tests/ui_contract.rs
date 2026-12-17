@@ -9,6 +9,8 @@ fn browser_dtos_never_serialize_backend_credential_material() {
     let id = uuid::Uuid::now_v7();
     let now = serde_json::to_value(time::OffsetDateTime::UNIX_EPOCH).unwrap();
     let client = oauth_clients::Model {
+        purpose: "user".into(),
+        service_introspection_enabled: false,
         id,
         app_id: id,
         identifier: "test-client".into(),

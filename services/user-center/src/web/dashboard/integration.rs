@@ -106,11 +106,20 @@ async fn page(
     ];
     let callback_uri = callback_uri(state);
     if let Some(c) = selected {
+        checks.push(Check {
+            code: "client_active",
+            passed: c.status == CommonStatus::Active,
+        });
+    }
+    if let Some(c) = selected.filter(|c| {
+        c.purpose == "user"
+            && (!c
+                .grant_types
+                .iter()
+                .any(|s| s == crate::service::client::DEVICE_GRANT)
+                || c.grant_types.iter().any(|s| s == "authorization_code"))
+    }) {
         checks.extend([
-            Check {
-                code: "client_active",
-                passed: c.status == CommonStatus::Active,
-            },
             Check {
                 code: "openid",
                 passed: c.scopes.iter().any(|s| s == "openid"),

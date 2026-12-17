@@ -47,6 +47,10 @@ pub fn routes(state: crate::state::app::AppState) -> Router<crate::state::app::A
     let directory = state.config.frontend.static_dir.clone();
     let pages = Router::new()
         .route("/", axum::routing::get(home::home))
+        .route(
+            "/device",
+            axum::routing::get(oauth2::device::get).post(oauth2::device::post),
+        )
         .merge(sso::routes().layer(middleware::from_fn(notification_language)))
         .merge(account::routes().layer(middleware::from_fn(notification_language)))
         .merge(dashboard::routes(state.clone()))

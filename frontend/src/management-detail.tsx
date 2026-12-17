@@ -13,7 +13,7 @@ import { Link as RouterLink } from "react-router-dom";
 import { date, lower, errorText } from "./api";
 import { DataList, ListIdentity } from "./components/data-list";
 import type { ViewEnvelope, DetailView, ViewDataMap } from "./contracts";
-import { accessDeadline, clientFields, keyFields } from "./forms";
+import { accessDeadline, clientFieldsFor, keyFields } from "./forms";
 import { AccountInvitationButton } from "./enrollment";
 import { labelValue, t, useLocale } from "./i18n";
 import { appRequestsLink } from "./pending-approvals";
@@ -275,7 +275,7 @@ export function ManagementDetail({
                 editor(
                   "新建 OAuth 客户端",
                   "/dashboard/clients/new",
-                  clientFields,
+                  clientFieldsFor(superAdmin, system),
                   {},
                   { app_id: row.id },
                 )
@@ -700,6 +700,7 @@ export function ManagementDetail({
                   {
                     name: "new_password",
                     label: "新密码",
+                    hint: "重置密码会移除该账户的所有通行密钥。",
                     type: "password",
                     required: true,
                   },
@@ -757,6 +758,10 @@ function ClientActions({
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const close = () => setAnchor(null);
   const confidential = lower(client.type) === "confidential";
+  const superAdmin = isSuper(data.layout);
+  const service = client.purpose === "service";
+  if (!superAdmin && (service || client.service_introspection_enabled))
+    return null;
   const canManage = allowed("clients.manage");
   const canRotate =
     canRotateSecret(client.account_sync_enabled) && confidential;
@@ -765,7 +770,7 @@ function ClientActions({
     canManage &&
     (!client.account_sync_enabled || enabled || isSuper(data.layout));
   const secondary = [
-    canManage
+    canManage && !service
       ? {
           key: "backchannel",
           label: t("应用注销通知"),
@@ -784,7 +789,7 @@ function ClientActions({
             ),
         }
       : null,
-    !system && isSuper(data.layout) && confidential
+    !system && !service && superAdmin && confidential
       ? {
           key: "sync",
           label: t("账户生命周期同步"),
@@ -885,7 +890,7 @@ function ClientActions({
             editor(
               "编辑 OAuth 客户端",
               `/dashboard/clients/${client.id}/edit`,
-              clientFields
+              clientFieldsFor(superAdmin, system, client)
                 .filter(
                   (field) =>
                     field.name !== "identifier" && field.name !== "secret",
@@ -909,6 +914,8 @@ function ClientActions({
                 post_logout_redirect_uris:
                   client.post_logout_redirect_uris?.join("\n"),
                 scopes: client.scopes?.join(","),
+                service_introspection_enabled:
+                  client.service_introspection_enabled,
                 grant_types: client.grant_types?.join(","),
                 require_pkce: client.require_pkce,
                 access_token_ttl: client.access_token_ttl_seconds,

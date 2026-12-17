@@ -71,11 +71,16 @@ pub(super) fn render(message: &Payload) -> (String, String) {
             language.select("Registration request declined", "注册申请未获批准")
         }
         "tenant_invitation" => language.select("Organization invitation", "组织邀请"),
+        "passkey_added" => language.select("A passkey was added", "已添加通行密钥"),
+        "passkey_removed" => language.select("A passkey was removed", "已移除通行密钥"),
         "password_changed" => language.select("Your password changed", "你的密码已变更"),
-        "password_reset_completed" => language.select("Your password was reset", "你的密码已重置"),
+        "password_reset_completed" => language.select(
+            "Your password was reset and all previous passkeys were removed",
+            "你的密码已重置，原有通行密钥已清除",
+        ),
         "admin_password_reset" => language.select(
-            "An administrator reset your password",
-            "管理员已重置你的密码",
+            "An administrator reset your password and all previous passkeys were removed",
+            "管理员已重置你的密码，原有通行密钥已清除",
         ),
         "contact_changed" => language.select("Your contact details changed", "你的联系方式已变更"),
         "mfa_enabled" => language.select("Two-factor authentication enabled", "已启用双重验证"),

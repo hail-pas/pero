@@ -76,10 +76,10 @@ impl<'a> OAuthService<'a> {
     pub(crate) async fn validate_pending_authorization(
         &self,
         request: &authorization_requests::Model,
-    ) -> Result<oauth_clients::Model, OAuthError> {
+    ) -> Result<(oauth_clients::Model, apps::Model), OAuthError> {
         let client = pending_client(self.db, request, false).await?;
-        self.validate_app(&client).await?;
-        Ok(client)
+        let app = self.validate_app(&client).await?;
+        Ok((client, app))
     }
 
     /// Keep the callback and application policy stable until the request mutation commits.
@@ -231,6 +231,24 @@ impl<'a> OAuthService<'a> {
         grant_consent: bool,
         confirm_takeover: bool,
     ) -> Result<String, OAuthError> {
+        self.issue_confirmed_code(
+            auth_request_id,
+            session,
+            grant_consent,
+            confirm_takeover,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn issue_confirmed_code(
+        &self,
+        auth_request_id: Uuid,
+        session: &SsoSession,
+        grant_consent: bool,
+        confirm_takeover: bool,
+        first: Option<super::access::FirstLogin>,
+    ) -> Result<String, OAuthError> {
         let raw_code = pero_utils::crypto::generate_token();
         let code_hash = pero_utils::crypto::sha256_hex(&raw_code);
         let expires_at = OffsetDateTime::now_utc()
@@ -256,13 +274,29 @@ impl<'a> OAuthService<'a> {
             && super::access::can_open_super_admin_access(&txn, session.user_id, request.app_id)
                 .await
                 .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?;
-        if open_access {
+        if open_access || first.is_some() {
             // Keep role and policy changes serialized ahead of client/app locks.
             super::admin::read_lock_policy(&txn)
                 .await
                 .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?;
         }
         let client = pending_client(&txn, &request, true).await?;
+        if let Some(proof) = first
+            && (!grant_consent
+                || open_access
+                || request.diagnostic_session_id.is_some()
+                || has_prompt(request.prompt.as_deref(), "none")
+                || proof.request != request.id
+                || proof.session != session.id
+                || proof.client != client.id
+                || proof.client_version != client.token_version
+                || Some(proof.tenant) != request.tenant_id
+                || !super::access::open_first(&txn, session.user_id, request.app_id, &proof)
+                    .await
+                    .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?)
+        {
+            return Err(OAuthError::AccessDenied);
+        }
         let opened_access = open_access
             && super::access::open_super_admin_access(&txn, session.user_id, request.app_id)
                 .await

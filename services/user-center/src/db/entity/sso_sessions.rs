@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
+    pub session_kind: String,
     #[sea_orm(column_type = "Text", unique)]
     pub token_hash: String,
     pub user_id: Uuid,

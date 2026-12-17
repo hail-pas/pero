@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 cache_key_specs! {
     error = pero_error::AppError;
 
+    pub passkey_login: PasskeyLoginKey => crate::web::sso::passkey::Login {
+        pattern: "passkey:login:{hash}", ttl: 120, args: (hash: &str),
+    }
+    pub passkey_attempt: PasskeyAttemptKey => u32 {
+        pattern: "passkey:attempt:{user}", ttl: 300, args: (user: &str),
+    }
+    pub passkey_registration: PasskeyRegistrationKey => crate::service::passkey::Registration {
+        pattern: "passkey:register:{hash}", ttl: 120, args: (hash: &str),
+    }
+
     pub integration_test: IntegrationTestKey => IntegrationTestValue {
         pattern: "integration_test:{hash}", ttl: 600, args: (hash: &str),
     }

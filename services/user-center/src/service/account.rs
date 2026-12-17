@@ -286,6 +286,9 @@ impl<'a> AccountService<'a> {
             return Err(PasswordResetError::Internal);
         }
 
+        super::passkey::reset(&txn, user.id)
+            .await
+            .map_err(|_| PasswordResetError::Internal)?;
         super::security::notify(&txn, &user, "password_reset_completed")
             .await
             .map_err(|_| PasswordResetError::Internal)?;

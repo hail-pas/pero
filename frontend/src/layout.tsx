@@ -1,3 +1,4 @@
+import { InboxBell } from "./inbox";
 import { FilingLink } from "./components/filing-link";
 import {
   AdminPanelSettingsOutlined,
@@ -666,6 +667,7 @@ export function Layout({
               gap: { xs: 0, sm: 0.75 },
             }}
           >
+            <InboxBell key={layout.user_username} />
             <ThemeSwitcher />
             <LanguageSwitcher />
             <Button

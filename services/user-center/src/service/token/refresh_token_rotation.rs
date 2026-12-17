@@ -38,7 +38,8 @@ impl TokenService<'_> {
             }
         };
 
-        self.revalidate_client(&txn, client).await?;
+        self.revalidate_grant(&txn, client, form.client_secret.as_deref())
+            .await?;
 
         let owner = rt::Entity::find()
             .filter(rt::Column::TokenHash.eq(&rt_hash))
@@ -64,7 +65,7 @@ impl TokenService<'_> {
 
         // Lock the session before the grant row: logout updates the session first,
         // then revokes refresh tokens and queues backchannel notifications.
-        let _active_session = match crate::db::helper::session::app_query(
+        let active_session = match crate::db::helper::session::app_query(
             time::OffsetDateTime::now_utc(),
             self.state.config.sso.session_idle_ttl_seconds,
             client.app_id,
@@ -209,7 +210,7 @@ impl TokenService<'_> {
         }
 
         let user = &access.user;
-        let tenant = if let Some(id) = existing.tenant_id {
+        let mut tenant = if let Some(id) = existing.tenant_id {
             let ctx = match crate::service::tenant_context::active(&txn, user.id, client.app_id, id)
                 .await
             {
@@ -240,6 +241,19 @@ impl TokenService<'_> {
             Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
         };
 
+        if active_session.session_kind == "device" {
+            if let Some(t) = tenant.as_mut() {
+                t.access_until = Some(t.access_until.map_or(active_session.expires_at, |at| {
+                    at.min(active_session.expires_at)
+                }));
+            }
+            crate::db::helper::session::touch_last_seen_after(
+                &txn,
+                active_session.id,
+                self.state.config.sso.session_touch_interval_seconds,
+            )
+            .await?;
+        }
         let issuer = TokenIssuer::new(self.state, client, &signing, tenant.as_ref())?;
         let access_token = match issuer.issue_access_token(
             user.id,

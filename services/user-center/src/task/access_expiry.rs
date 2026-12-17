@@ -44,11 +44,35 @@ pub async fn run(state: &AppState) -> Result<bool, DbErr> {
 async fn send_reminders(state: &AppState) -> Result<bool, DbErr> {
     let email = state.config.notification.available("email");
     let phone = state.config.notification.available("phone");
-    if !email && !phone {
-        return Ok(false);
-    }
     let txn = state.db.begin().await?;
     admin::read_lock_policy(&txn).await?;
+    // Claim even a previously notified deadline restored after a policy edit.
+    // Count claims so a full batch of conflicts still drains the queue.
+    let claimed = txn
+        .execute_unprepared(
+            "WITH due AS (
+            SELECT a.user_id,a.app_id,a.explicit_until
+            FROM user_app_access a JOIN users u ON u.id=a.user_id JOIN apps p ON p.id=a.app_id
+            WHERE NULLIF(a.explicit_until,a.inbox_reminded_until)>statement_timestamp()
+              AND NULLIF(a.explicit_until,a.inbox_reminded_until)<=statement_timestamp()+interval '24 hours'
+              AND a.status='active' AND u.status='active' AND u.deleted_at IS NULL
+              AND p.status='active' AND NOT p.system
+            ORDER BY NULLIF(a.explicit_until,a.inbox_reminded_until),a.app_id,a.user_id LIMIT 50
+            FOR UPDATE OF a SKIP LOCKED FOR SHARE OF u,p SKIP LOCKED
+         ), published AS (
+            INSERT INTO inbox_messages(user_id,kind,app_id,deadline)
+            SELECT user_id,'app_access_expiring',app_id,explicit_until FROM due
+            ON CONFLICT (app_id,user_id,deadline) WHERE deadline IS NOT NULL DO NOTHING
+         )
+         UPDATE user_app_access a SET inbox_reminded_until=due.explicit_until
+         FROM due WHERE a.user_id=due.user_id AND a.app_id=due.app_id",
+        )
+        .await?
+        .rows_affected();
+    if !email && !phone {
+        txn.commit().await?;
+        return Ok(claimed == 50);
+    }
     // Claim and enqueue atomically. A cancelled message can be replaced after a
     // contact change or reactivation. Queued, retrying and delivered jobs stay unique.
     let reminders = txn
@@ -103,5 +127,5 @@ async fn send_reminders(state: &AppState) -> Result<bool, DbErr> {
         .await?;
     }
     txn.commit().await?;
-    Ok(reminders.len() == 50)
+    Ok(claimed == 50 || reminders.len() == 50)
 }

@@ -85,6 +85,8 @@ impl<'a> SsoCookieFactory<'a> {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthReqCookieValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first: Option<crate::service::access::FirstLogin>,
     pub auth_request_id: uuid::Uuid,
     pub user_id: uuid::Uuid,
     pub session_id: uuid::Uuid,

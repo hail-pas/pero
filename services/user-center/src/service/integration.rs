@@ -158,6 +158,7 @@ pub async fn finish(
         .clone()
         .ok_or(ManagementError::Invalid("integration_test_expired"))?;
     let request = TokenRequest {
+        device_code: None,
         grant_type: "authorization_code".into(),
         code: Some(code.clone()),
         redirect_uri: Some(callback_uri(state)),
@@ -173,7 +174,7 @@ pub async fn finish(
     };
     let token = match TokenService::new(state).token(&request, source).await {
         Ok(token) => token,
-        Err(TokenEndpointError::Unauthorized(_)) => {
+        Err(TokenEndpointError::Unauthorized) => {
             // Client authentication failed before any authorization code was used.
             state.cache.set(ticket_key, &value).await?;
             return Err(ManagementError::Invalid("integration_invalid_secret"));

@@ -15,6 +15,7 @@ export default defineConfig(({ command }) => ({
               test: /node_modules\/(react|react-dom|react-router)(\/|$)/,
             },
             { name: "mui", test: /node_modules\/@mui\// },
+            { name: "phone", test: /node_modules\/libphonenumber-js\// },
           ],
         },
       },
@@ -25,6 +26,7 @@ export default defineConfig(({ command }) => ({
     proxy: Object.fromEntries(
       [
         "^/($|\\?)",
+        "/device",
         "/static",
         "/account",
         "/dashboard",
@@ -45,6 +47,7 @@ export default defineConfig(({ command }) => ({
             const page =
               [
                 "/",
+                "/device",
                 "/login",
                 "/account/security",
                 "/account/reauth",
@@ -54,6 +57,7 @@ export default defineConfig(({ command }) => ({
                 "/dashboard/registration",
                 "/account/applications",
                 "/account/requests",
+                "/account/messages",
                 "/sso/select-account",
                 "/oauth2/authorize/access",
                 "/account/login",

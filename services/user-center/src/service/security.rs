@@ -260,6 +260,20 @@ pub async fn notify<C: ConnectionTrait>(
     user: &crate::db::entity::users::Model,
     kind: &str,
 ) -> Result<(), DbErr> {
+    execute(
+        db,
+        "INSERT INTO inbox_messages(user_id,kind) VALUES($1,$2)",
+        vec![user.id.into(), kind.into()],
+    )
+    .await?;
+    notify_contacts(db, user, kind).await
+}
+
+pub(super) async fn notify_contacts<C: ConnectionTrait>(
+    db: &C,
+    user: &crate::db::entity::users::Model,
+    kind: &str,
+) -> Result<(), DbErr> {
     for (channel, to, verified) in [
         (
             "email",

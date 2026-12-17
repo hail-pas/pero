@@ -30,36 +30,59 @@ const TENANT_ADMISSION: &str = "FROM tenants t
       AND m.status='active' AND t.status='active' AND a.status='active'
       AND (a.tenant_mode='both' OR a.tenant_mode=t.kind)
       AND (t.kind='personal' OR a.organization_access='open'
-           OR EXISTS (SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=a.id))
-      AND ($3 OR (ua.status='active'
-             AND (ua.admission_origin='explicit' OR (ua.admission_origin='organization'
-                  AND a.organization_auto_access AND t.kind='organization'))))";
+           OR EXISTS (SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=a.id))";
+
+const ACTIVE_ACCESS: &str = "ua.status='active' AND (ua.admission_origin='explicit'
+    OR (ua.admission_origin='organization' AND a.organization_auto_access AND t.kind='organization'))";
 
 pub async fn choices<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
     app: Uuid,
 ) -> Result<Vec<TenantChoice>, DbErr> {
-    authorization_choices(db, user, app, false).await
+    load_choices(db, user, app, "false").await
 }
 
-pub(crate) async fn authorization_choices<C: ConnectionTrait>(
+async fn load_choices<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
     app: Uuid,
-    allow_first_access: bool,
+    first_access: &'static str,
 ) -> Result<Vec<TenantChoice>, DbErr> {
     TenantChoice::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
             "SELECT t.id,t.kind,t.name,m.role {TENANT_ADMISSION}
+                 AND (({ACTIVE_ACCESS}) OR ({first_access}))
                  ORDER BY (t.kind='personal') DESC,t.name,t.id"
         ),
-        [user.into(), app.into(), allow_first_access.into()],
+        [user.into(), app.into()],
     ))
     .all(db)
     .await
 }
+
+/// Preview only the first-access paths actually available in this space.
+pub(crate) async fn interactive_choices<C: ConnectionTrait>(
+    db: &C,
+    user: Uuid,
+    app: Uuid,
+    super_admin: bool,
+    personal: bool,
+) -> Result<Vec<TenantChoice>, DbErr> {
+    let first_access = if super_admin {
+        "true"
+    } else if personal {
+        // first_login_policy already excludes past grants, denials and emergency stops.
+        "t.kind='personal' OR a.organization_auto_access"
+    } else {
+        "t.kind='organization' AND a.organization_auto_access
+         AND (ua.user_id IS NULL OR ua.admission_origin='none')
+         AND EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)"
+    };
+    load_choices(db, user, app, first_access).await
+}
+
 pub async fn active<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
@@ -93,7 +116,7 @@ async fn context<C: ConnectionTrait>(
                         t.auth_version AS tenant_version,m.auth_version AS tenant_member_version,
                         CASE WHEN t.kind='organization' AND a.organization_auto_access AND ua.organization_activated
                              THEN NULL ELSE ua.explicit_until END AS access_until
-                 {TENANT_ADMISSION} AND t.id=$4"
+                 {TENANT_ADMISSION} AND ($3 OR ({ACTIVE_ACCESS})) AND t.id=$4"
         ),
         [
             user.into(),

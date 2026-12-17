@@ -14,6 +14,7 @@ pub struct ActiveAccess {
     pub user: users::Model,
     pub client: oauth_clients::Model,
     pub mfa_verified_at: Option<time::OffsetDateTime>,
+    pub device_session: bool,
     pub sso_session_id: uuid::Uuid,
     pub client_session_id: uuid::Uuid,
     pub tenant: Option<super::tenant_context::TenantContext>,
@@ -23,7 +24,16 @@ pub async fn active_access(
     state: &AppState,
     token: &str,
 ) -> Result<Option<ActiveAccess>, sea_orm::DbErr> {
-    active_access_in(&state.db, &state.config, token).await
+    let result = active_access_in(&state.db, &state.config, token).await?;
+    if let Some(access) = result.as_ref().filter(|a| a.device_session) {
+        crate::db::helper::session::touch_last_seen_after(
+            &state.db,
+            access.sso_session_id,
+            state.config.sso.session_touch_interval_seconds,
+        )
+        .await?;
+    }
+    Ok(result)
 }
 
 pub(crate) async fn active_access_in<C: ConnectionTrait>(
@@ -143,6 +153,7 @@ pub(crate) async fn active_access_in<C: ConnectionTrait>(
         user,
         client,
         mfa_verified_at: session.mfa_verified_at,
+        device_session: session.session_kind == "device",
         sso_session_id: session.id,
         client_session_id: sid,
         tenant,

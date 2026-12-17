@@ -14,6 +14,7 @@ use crate::web::util::{self, CsrfOnly};
 
 fn client_input(form: ClientSettingsForm) -> Result<ClientInput, ManagementError> {
     Ok(ClientInput {
+        service_introspection_enabled: form.service_introspection_enabled,
         client_type: OauthClientType::try_from_str(&form.client_type)
             .map_err(|_| ManagementError::Invalid("invalid_client_type"))?,
         secret: form.secret.trim().to_owned(),

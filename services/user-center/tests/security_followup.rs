@@ -154,7 +154,8 @@ async fn authorization_and_recovery_regressions() {
     sql(&db, "UPDATE oauth_clients SET type='public',grant_types=ARRAY['authorization_code']::citext[] WHERE id=$1", vec![client_b.into()]).await;
     for (grant, expected) in [
         ("refresh_token", "unauthorized_client"),
-        ("client_credentials", "unsupported_grant_type"),
+        ("client_credentials", "unauthorized_client"),
+        ("unknown", "unsupported_grant_type"),
     ] {
         let response = app
             .clone()

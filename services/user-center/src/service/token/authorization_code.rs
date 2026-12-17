@@ -12,6 +12,12 @@ use crate::service::access::GrantAccess;
 
 use crate::db::helper::signing_key::require_active_signing_key;
 
+pub(super) struct UserGrant<'a> {
+    pub tenant: Option<&'a crate::service::tenant_context::TenantContext>,
+    pub scopes: &'a [String],
+    pub code: Option<(&'a crate::db::entity::authorization_codes::Model, &'a str)>,
+    pub admission: crate::service::app_session::Admission,
+}
 impl TokenService<'_> {
     pub(super) async fn handle_authorization_code(
         &self,
@@ -48,7 +54,8 @@ impl TokenService<'_> {
             }
         };
 
-        self.revalidate_client(&txn, client).await?;
+        self.revalidate_grant(&txn, client, form.client_secret.as_deref())
+            .await?;
 
         let owner = ac::Entity::find()
             .filter(ac::Column::CodeHash.eq(&code_hash))
@@ -235,7 +242,6 @@ impl TokenService<'_> {
         C: ConnectionTrait,
     {
         let user = &access.user;
-        let sso_session_id = active_session.id;
 
         let tenant = if let Some(id) = auth_code.tenant_id {
             let ctx = crate::service::tenant_context::active(db, user.id, client.app_id, id)
@@ -262,7 +268,34 @@ impl TokenService<'_> {
                 "Authorization policy changed",
             ));
         }
-        let openid = crate::service::scope::contains(&auth_code.scopes, "openid");
+        let grant = UserGrant {
+            tenant: tenant.as_ref(),
+            scopes: &auth_code.scopes,
+            code: Some((auth_code, raw_code)),
+            admission: crate::service::app_session::Admission {
+                client_id: client.id,
+                tenant_id: auth_code.tenant_id,
+                admission_session_id: auth_code.admission_session_id,
+                admission_revoked: auth_code.admission_revoked,
+                takeover_allowed: auth_code.takeover_allowed,
+            },
+        };
+        self.issue_user_tokens(db, client, grant, access, active_session)
+            .await
+            .map(|(tokens, _)| tokens)
+    }
+
+    pub(super) async fn issue_user_tokens<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        client: &oc::Model,
+        grant: UserGrant<'_>,
+        access: &GrantAccess,
+        active_session: &crate::db::entity::sso_sessions::Model,
+    ) -> Result<(TokenSuccessBody, uuid::Uuid), TokenEndpointError> {
+        let user = &access.user;
+        let sso_session_id = active_session.id;
+        let openid = crate::service::scope::contains(grant.scopes, "openid");
         let ttl = if openid {
             client
                 .access_token_ttl_seconds
@@ -272,26 +305,30 @@ impl TokenService<'_> {
         };
         let signing = match require_active_signing_key(db).await {
             Ok(k) => k,
-            Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
+            Err(_) => {
+                return Err(TokenEndpointError::error(
+                    OAuth2ErrorCode::TemporarilyUnavailable,
+                ));
+            }
         };
         let session_id = crate::service::app_session::admit(
             db,
             access,
-            auth_code,
+            &grant.admission,
             sso_session_id,
             self.state.config.sso.session_idle_ttl_seconds,
         )
         .await
         .map_err(|error| {
             tracing::error!(%error, "Application session admission failed");
-            TokenEndpointError::error(OAuth2ErrorCode::ServerError)
+            TokenEndpointError::error(OAuth2ErrorCode::TemporarilyUnavailable)
         })?
         .ok_or(TokenEndpointError::error_desc(
             OAuth2ErrorCode::InvalidGrant,
             "Application session changed; authorize again",
         ))?;
-        let scopes_str = auth_code.scopes.join(" ");
-        let issuer = TokenIssuer::new(self.state, client, &signing, tenant.as_ref())?;
+        let scopes_str = grant.scopes.join(" ");
+        let issuer = TokenIssuer::new(self.state, client, &signing, grant.tenant)?;
         let access_token = match issuer.issue_access_token(
             user.id,
             &scopes_str,
@@ -301,7 +338,9 @@ impl TokenService<'_> {
             Ok(t) => t,
             Err(e) => {
                 tracing::error!("AT sign: {e}");
-                return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
+                return Err(TokenEndpointError::error(
+                    OAuth2ErrorCode::TemporarilyUnavailable,
+                ));
             }
         };
 
@@ -309,19 +348,21 @@ impl TokenService<'_> {
         if openid {
             id_token = match issuer.issue_id_token(
                 user,
-                &auth_code.scopes,
+                grant.scopes,
                 active_session,
                 session_id,
                 super::token_issuer::AuthorizationCodeClaims {
-                    nonce: auth_code.nonce.as_deref(),
+                    nonce: grant.code.map(|(a, _)| a).and_then(|a| a.nonce.as_deref()),
                     access_token: &access_token,
-                    authorization_code: raw_code,
+                    authorization_code: grant.code.map(|(_, raw)| raw),
                 },
             ) {
                 Ok(t) => Some(t),
                 Err(e) => {
                     tracing::error!("ID sign: {e}");
-                    return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
+                    return Err(TokenEndpointError::error(
+                        OAuth2ErrorCode::TemporarilyUnavailable,
+                    ));
                 }
             };
         }
@@ -341,14 +382,14 @@ impl TokenService<'_> {
                 id: Set(uuid::Uuid::now_v7()),
                 token_hash: Set(rt_hash),
                 user_id: Set(user.id),
-                app_id: Set(auth_code.app_id),
-                tenant_id: Set(tenant.as_ref().map(|c| c.tenant_id)),
-                tenant_version: Set(tenant.as_ref().map(|c| c.tenant_version)),
-                tenant_member_version: Set(tenant.as_ref().map(|c| c.tenant_member_version)),
+                app_id: Set(client.app_id),
+                tenant_id: Set(grant.tenant.map(|c| c.tenant_id)),
+                tenant_version: Set(grant.tenant.map(|c| c.tenant_version)),
+                tenant_member_version: Set(grant.tenant.map(|c| c.tenant_member_version)),
                 client_id: Set(client.id),
                 session_id: Set(sso_session_id),
                 client_session_id: Set(Some(session_id)),
-                scopes: Set(auth_code.scopes.clone()),
+                scopes: Set(grant.scopes.to_vec()),
                 created_at: Set(now),
                 expires_at: Set(issuer.refresh_expires_at()),
                 revoked_at: Set(None),
@@ -358,30 +399,31 @@ impl TokenService<'_> {
             refresh_token = Some(rt_raw);
         }
 
-        let now = time::OffsetDateTime::now_utc();
-        match crate::db::helper::auth_code::consume_if_valid(
-            db,
-            auth_code.id,
-            client.id,
-            &auth_code.redirect_uri,
-            now,
-            session_id,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::InvalidGrant,
-                    "Authorization code already used",
-                ));
-            }
-            Err(e) => {
-                tracing::error!("Auth code consume: {e}");
-                return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
+        if let Some((auth_code, _)) = grant.code {
+            let now = time::OffsetDateTime::now_utc();
+            match crate::db::helper::auth_code::consume_if_valid(
+                db,
+                auth_code.id,
+                client.id,
+                &auth_code.redirect_uri,
+                now,
+                session_id,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(TokenEndpointError::error_desc(
+                        OAuth2ErrorCode::InvalidGrant,
+                        "Authorization code already used",
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!("Auth code consume: {e}");
+                    return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
+                }
             }
         }
-
         if let Some(rt_model) = refresh_model
             && let Err(e) = rt_model.insert(db).await
         {
@@ -396,13 +438,16 @@ impl TokenService<'_> {
             ));
         }
 
-        Ok(TokenSuccessBody {
-            access_token,
-            token_type: "Bearer".to_owned(),
-            expires_in: issuer.ttl(client.access_token_ttl_seconds),
-            refresh_token,
-            id_token,
-            scope: scopes_str,
-        })
+        Ok((
+            TokenSuccessBody {
+                access_token,
+                token_type: "Bearer".to_owned(),
+                expires_in: issuer.ttl(client.access_token_ttl_seconds),
+                refresh_token,
+                id_token,
+                scope: scopes_str,
+            },
+            session_id,
+        ))
     }
 }

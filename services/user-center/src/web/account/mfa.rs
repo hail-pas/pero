@@ -88,6 +88,8 @@ struct CurrentDevice {
 
 #[derive(Serialize)]
 struct SecurityView {
+    passkey_enabled: bool,
+    passkeys: Vec<crate::service::passkey::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_device: Option<CurrentDevice>,
     csrf_token: String,
@@ -295,11 +297,21 @@ async fn page(
         !providers.is_empty(),
         recovery_codes_remaining,
     );
+    let passkeys = if target.path == "/account/security" && !pending && !s.recovery_pending {
+        match crate::service::passkey::list(state, user.id).await {
+            Ok(keys) => keys,
+            Err(e) => return util::dependency_error(e),
+        }
+    } else {
+        vec![]
+    };
     let oidc_reauth_ready = target.is_reauth() && policy.pending_oidc_proof(s, now).is_some();
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
     util::view_response(
         "SecurityView",
         SecurityView {
+            passkeys,
+            passkey_enabled: state.webauthn.is_some(),
             current_device: (target.path == "/account/security" && !pending && !s.recovery_pending)
                 .then(|| CurrentDevice {
                     user_agent: s.user_agent.clone(),

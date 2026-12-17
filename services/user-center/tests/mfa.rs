@@ -1413,6 +1413,11 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         )
         .await;
     assert_eq!(login["redirect"], authorize);
+    let (_, device) = browser.call(&app, "/device", None).await;
+    assert_eq!(
+        device["redirect"], "/sso/mfa?redirect=%2Fdevice",
+        "{device}"
+    );
     let (_, silent) = browser
         .call(&app, &format!("{authorize}&prompt=none"), None)
         .await;

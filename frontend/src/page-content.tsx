@@ -1,3 +1,4 @@
+import { Inbox } from "./inbox";
 import { AccessGroups, GroupDetail } from "./access-groups";
 import { DashboardOverview, ApprovalQueue } from "./dashboard";
 import {
@@ -65,12 +66,14 @@ export function PageContent({
       return <AppMembers data={data} {...actions} />;
     case "AdmissionView":
       return <Admission data={data} {...actions} />;
+    case "AccountMessagesView":
+      return <Inbox data={data} {...actions} />;
     case "AccountRequestsView":
       return <AccountRequests data={data} {...actions} />;
     case "NotificationListView":
       return <Notifications data={data} {...actions} />;
     case "SecurityView":
-      return <SecurityCenter data={data} mutate={mutate} />;
+      return <SecurityCenter data={data} {...actions} />;
     case "DashboardOverviewView":
       return <DashboardOverview data={data} approvals={approvalQueue} />;
     case "ApprovalQueueView":
@@ -93,6 +96,7 @@ export function PageContent({
     case "AccountLoginView":
     case "ForgotPasswordView":
     case "ResetPasswordView":
+    case "DeviceView":
     case "ConsentView":
     case "SocialLinkView":
     case "ConfirmLogoutView":

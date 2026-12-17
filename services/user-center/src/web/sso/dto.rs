@@ -21,6 +21,7 @@ impl From<crate::db::entity::identity_providers::Model> for SocialProvider {
 /// 登录页模板
 #[derive(Debug, serde::Serialize)]
 pub struct LoginView {
+    pub passkey_enabled: bool,
     pub error: String,
     pub providers: Vec<SocialProvider>,
     pub csrf_token: String,
@@ -81,6 +82,8 @@ pub struct ResetPasswordForm {
 /// 授权确认页模板
 #[derive(Debug, serde::Serialize)]
 pub struct ConsentView {
+    pub app_name: String,
+    pub first_login: bool,
     pub session_takeover: bool,
     pub csrf_token: String,
     pub request_token: String,
@@ -131,6 +134,7 @@ pub struct EndSessionView;
 /// Account 登录页模板（与 sso/login 类似但用 account 布局）
 #[derive(Debug, serde::Serialize)]
 pub struct AccountLoginView {
+    pub passkey_enabled: bool,
     pub error: String,
     pub providers: Vec<SocialProvider>,
     pub csrf_token: String,

@@ -25,6 +25,17 @@ wait "$second"
 migration_files=("$ROOT"/services/user-center/migrations/*.sql)
 [[ $(psql "$DATABASE_URL" -X -Atc 'SELECT count(*) FROM schema_migrations') == ${#migration_files[@]} ]]
 "$RUNNER" >/dev/null
+check_schema_drift() {
+  psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "$1" >/dev/null
+  if "$RUNNER" >/dev/null 2>&1; then echo "Schema drift accepted: $1" >&2; exit 1; fi
+  psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "$2" >/dev/null
+  "$RUNNER" >/dev/null
+}
+check_schema_drift 'ALTER TABLE device_authorizations RENAME COLUMN next_poll_at TO missing' \
+                   'ALTER TABLE device_authorizations RENAME COLUMN missing TO next_poll_at'
+check_schema_drift 'ALTER INDEX ix_device_expiry RENAME TO missing' 'ALTER INDEX missing RENAME TO ix_device_expiry'
+check_schema_drift 'ALTER TABLE apps DISABLE TRIGGER invalidate_device_requests' \
+                   'ALTER TABLE apps ENABLE TRIGGER invalidate_device_requests'
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "UPDATE schema_migrations SET checksum='tampered'" >/dev/null
 if "$RUNNER" >/dev/null 2>&1; then echo 'Checksum mismatch accepted' >&2; exit 1; fi
 # Recreate a pristine baseline, then verify unknown versions and schema drift are rejected.

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { requestErrorText } from "./api";
+import { RequestError, requestErrorText } from "./api";
 import { useLocale } from "./i18n";
 
 /** Shared pending and failure feedback for actions outside a form. */
@@ -23,6 +23,8 @@ export function useAction() {
     }
   }
   const error = failure ? requestErrorText(failure.error) : "";
+  const errorCode =
+    failure?.error instanceof RequestError ? failure.error.code : undefined;
   const clearError = () => setFailure(undefined);
-  return { busy, error, run, clearError };
+  return { busy, error, errorCode, run, clearError };
 }

@@ -149,6 +149,7 @@ impl SecurityFixture {
 
 fn refresh_form(client: Uuid, raw: &str) -> TokenRequest {
     TokenRequest {
+        device_code: None,
         grant_type: "refresh_token".into(),
         code: None,
         redirect_uri: None,
@@ -666,6 +667,7 @@ async fn authorization_code_claims_and_scope() {
     sql(&db,"INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at,code_challenge) VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid']::text[],now()+interval '5 minutes',$6)",vec![pero_utils::crypto::sha256_hex(&successful_code).into(),user.into(),app.into(),client.into(),authenticated_session.into(),pkce.code_challenge.into()]).await;
     bind_test_grants(&db, user, app).await;
     let mut successful_form = TokenRequest {
+        device_code: None,
         grant_type: "authorization_code".into(),
         code: Some(successful_code),
         redirect_uri: Some("https://client.example.test/callback".into()),
@@ -780,6 +782,7 @@ async fn authorization_code_claims_and_scope() {
     sql(&db,"INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at) VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid','email']::text[],now()+interval '5 minutes')",vec![pero_utils::crypto::sha256_hex(&code).into(),user.into(),app.into(),client.into(),session.into()]).await;
     bind_test_grants(&db, user, app).await;
     let code_form = TokenRequest {
+        device_code: None,
         grant_type: "authorization_code".into(),
         code: Some(code),
         redirect_uri: Some("https://client.example.test/callback".into()),
@@ -2141,6 +2144,7 @@ async fn consent_submissions_bind_to_the_displayed_request_and_session() {
         let token = state
             .cookie_factory()
             .encode_auth_request(&AuthReqCookieValue {
+                first: None,
                 auth_request_id: id,
                 user_id: fixture.user,
                 session_id: sid,
@@ -2344,6 +2348,7 @@ async fn concurrent_first_consents_both_issue_codes() {
         .unwrap()
         .unwrap();
     let exchange = |code| TokenRequest {
+        device_code: None,
         grant_type: "authorization_code".into(),
         code: Some(code),
         redirect_uri: Some("https://client.example.test/callback".into()),
@@ -2392,6 +2397,7 @@ async fn concurrent_first_consents_both_issue_codes() {
         .state
         .cookie_factory()
         .encode_auth_request(&crate::web::security::AuthReqCookieValue {
+            first: None,
             auth_request_id: request,
             user_id: fixture.user,
             session_id: session.id,
@@ -2554,6 +2560,7 @@ async fn access_tokens_stay_revoked_after_policy_restoration() {
         sql(&state.db, "INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at) VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid']::text[],now()+interval '5 minutes')", vec![pero_utils::crypto::sha256_hex(&code).into(),fixture.user.into(),fixture.app.into(),client_id.into(),session.into()]).await;
         bind_test_grants(&state.db, fixture.user, fixture.app).await;
         let form = TokenRequest {
+            device_code: None,
             grant_type: "authorization_code".into(),
             code: Some(code.clone()),
             redirect_uri: Some("https://client.example.test/callback".into()),
@@ -2581,6 +2588,7 @@ async fn access_tokens_stay_revoked_after_policy_restoration() {
             .unwrap()
             .unwrap();
         let form = TokenRequest {
+            device_code: None,
             grant_type: "authorization_code".into(),
             code: Some(code.to_owned()),
             redirect_uri: Some("https://client.example.test/callback".into()),
@@ -4343,6 +4351,7 @@ async fn personal_app_mfa_is_optional_scoped_and_enforced_for_tokens() {
     sql(db,"INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at) VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid'],now()+interval '5 minutes')",vec![pero_utils::crypto::sha256_hex(&code).into(),fixture.user.into(),fixture.app.into(),fixture.client.into(),sid.into()]).await;
     bind_test_grants(db, fixture.user, fixture.app).await;
     let request = TokenRequest {
+        device_code: None,
         grant_type: "authorization_code".into(),
         code: Some(code),
         redirect_uri: Some("https://client.example.test/callback".into()),
@@ -4661,6 +4670,7 @@ async fn tenant_membership_changes_revoke_only_the_affected_workspace() {
     let code = pero_utils::crypto::generate_token();
     sql(db,"INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,tenant_id,tenant_version,tenant_member_version,redirect_uri,scopes,expires_at,consumed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'https://client.example.test/callback',ARRAY['openid']::text[],now()+interval '5 minutes',now())",vec![pero_utils::crypto::sha256_hex(&code).into(),member.into(),fixture.app.into(),fixture.client.into(),session.into(),organization.id.into(),prior.tenant_version.into(),prior.tenant_member_version.into()]).await;
     let code_request = TokenRequest {
+        device_code: None,
         grant_type: "authorization_code".into(),
         code: Some(code),
         redirect_uri: Some("https://client.example.test/callback".into()),
@@ -4992,6 +5002,7 @@ async fn application_device_limit_and_takeover() {
                 tenant.tenant_member_version.into(), snapshot.as_ref().map(|d| d.id).into(),
                 snapshot.is_some_and(|d| d.revoked).into(), confirmed.into()]).await;
         TokenRequest {
+            device_code: None,
             grant_type: "authorization_code".into(),
             code: Some(raw),
             redirect_uri: Some("https://client.example.test/callback".into()),

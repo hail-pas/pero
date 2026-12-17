@@ -2,18 +2,30 @@ pub mod consent;
 pub mod dto;
 pub mod forgot_password;
 pub mod login;
+pub mod passkey;
 pub mod register;
 pub mod reset_password;
 pub mod social;
 pub mod utility;
 
 use axum::Router;
-use axum::routing::get;
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{get, post},
+};
 
 use crate::state::app::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/sso/passkey/start",
+            post(passkey::start).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/sso/passkey/finish",
+            post(passkey::finish).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route(
             "/sso/select-account",
             get(crate::web::oauth2::select_account::get)

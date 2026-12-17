@@ -45,14 +45,49 @@ async fn delete_before(
 }
 
 fn delete_batch_sql(table: &str, condition: &str, order_column: &str) -> String {
+    let batch = locked_batch(table, condition, order_column);
+    format!("DELETE FROM ONLY {table} WHERE ctid = ANY ({batch})")
+}
+
+fn locked_batch(table: &str, condition: &str, order_column: &str) -> String {
     // Identifiers and conditions are static literals supplied by the helpers below.
     // The row locks keep these tuple IDs valid for the duration of the statement.
     format!(
-        "DELETE FROM ONLY {table} WHERE ctid = ANY (ARRAY(
+        "ARRAY(
             SELECT ctid FROM ONLY {table} WHERE {condition}
             ORDER BY {order_column} LIMIT {BATCH_SIZE} FOR UPDATE SKIP LOCKED
-        ))"
+        )"
     )
+}
+
+pub async fn clean_device_authorizations(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {
+    delete_expired(
+        db,
+        "device_authorizations",
+        "expires_at < $1 - interval '1 hour'",
+    )
+    .await
+}
+
+pub async fn clean_inbox(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {
+    clean_event_history(db, "inbox_messages", 90).await
+}
+
+pub async fn clean_portal_history(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {
+    // A single array of locked TIDs avoids joining each batch to the entire table.
+    let batch = locked_batch("user_portal_apps", "last_opened_at <= $1", "last_opened_at");
+    let sql = format!(
+        "MERGE INTO user_portal_apps p USING (SELECT {batch} AS tids) sweep
+         ON p.ctid=ANY(sweep.tids)
+         WHEN MATCHED AND p.favorited_at IS NULL THEN DELETE
+         WHEN MATCHED THEN UPDATE SET last_opened_at=NULL"
+    );
+    execute_batches_at(
+        db,
+        &sql,
+        OffsetDateTime::now_utc() - time::Duration::days(30),
+    )
+    .await
 }
 
 async fn delete_expired(
@@ -82,6 +117,16 @@ clean_expired!(
     "authorization_requests"
 );
 clean_expired!(clean_expired_authorization_codes, "authorization_codes");
+
+pub async fn clean_revoked_service_tokens(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {
+    // Use the same database clock as service token inspection, even on a fast worker.
+    delete_expired(
+        db,
+        "revoked_service_tokens",
+        "expires_at <= LEAST($1,statement_timestamp())",
+    )
+    .await
+}
 
 pub async fn clean_expired_sso_sessions(
     db: &DatabaseConnection,

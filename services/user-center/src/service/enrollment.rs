@@ -43,6 +43,7 @@ pub struct Policy {
     pub app_id: Option<Uuid>,
     pub mode: String,
     pub domains: Vec<String>,
+    pub first_login_auto_access: bool,
     pub approval_required: bool,
     pub emergency_stop: bool,
     pub version: i64,
@@ -154,7 +155,7 @@ pub(crate) async fn policy_with_app<C: ConnectionTrait>(
                 COALESCE(p.mode, platform.mode) AS mode,
                 COALESCE(p.domains, platform.domains) AS domains,
                 COALESCE(p.approval_required, platform.approval_required) AS approval_required,
-                platform.emergency_stop, COALESCE(p.version, platform.version) AS version
+                COALESCE(p.first_login_auto_access,false) AS first_login_auto_access, platform.emergency_stop, COALESCE(p.version, platform.version) AS version
          FROM registration_policies platform
          LEFT JOIN registration_policies p ON p.app_id=$1
          LEFT JOIN apps a ON a.id=$1 AND NOT a.system AND a.status='active'
@@ -210,7 +211,17 @@ pub async fn save_policy(
 ) -> Result<(), Error> {
     let txn = state.db.begin().await?;
     permissions::require_super(&txn, actor).await?;
-    let current = policy(&txn, input.app_id).await?;
+    let target = policy_with_app(&txn, input.app_id).await?;
+    if input.first_login_auto_access
+        && (!target.supports_personal_enrollment
+            || input.app_id.is_none()
+            || input.approval_required
+            || input.mode != "self_service"
+            || inherit)
+    {
+        return Err(Error::Invalid("invalid_request"));
+    }
+    let current = target.policy;
     if current.version != input.version {
         return Err(Error::Invalid("policy_conflict"));
     }
@@ -239,14 +250,14 @@ pub async fn save_policy(
             .collect::<Result<_, _>>()?;
         execute(
             &txn,
-            "INSERT INTO registration_policies (app_id, mode, domains, approval_required, emergency_stop)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO registration_policies (app_id, mode, domains, approval_required, emergency_stop,first_login_auto_access)
+             VALUES ($1,$2,$3,$4,$5,$6)
              ON CONFLICT (app_id) DO UPDATE SET mode=EXCLUDED.mode, domains=EXCLUDED.domains,
                  approval_required=EXCLUDED.approval_required, emergency_stop=EXCLUDED.emergency_stop,
-                 version=EXCLUDED.version",
+                 first_login_auto_access=EXCLUDED.first_login_auto_access,version=EXCLUDED.version",
             vec![
                 input.app_id.into(), input.mode.into(), input.domains.into(),
-                input.approval_required.into(), (input.app_id.is_none() && input.emergency_stop).into(),
+                input.approval_required.into(), (input.app_id.is_none() && input.emergency_stop).into(),input.first_login_auto_access.into(),
             ],
         )
         .await?;
@@ -1271,6 +1282,7 @@ mod tests {
             app_id: None,
             mode: "self_service".into(),
             domains: vec!["example.com".into()],
+            first_login_auto_access: false,
             approval_required: true,
             emergency_stop: false,
             version: 1,

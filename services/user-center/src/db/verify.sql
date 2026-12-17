@@ -1,3 +1,7 @@
+SELECT user_id,handle FROM passkey_users LIMIT 0;
+SELECT id,user_id,credential_id,credential,name,created_at,last_used_at FROM user_passkeys LIMIT 0;
+SELECT id,user_id,kind,event_id,app_id,tenant_id,app_name,tenant_name,deadline,current,created_at,read_at,archived_at,archived FROM account_messages LIMIT 0;
+SELECT user_id,app_id,favorited_at,last_opened_at FROM user_portal_apps LIMIT 0;
 SELECT user_id, app_id, permission FROM admin_app_permissions LIMIT 0;
 SELECT user_id, permission FROM admin_permissions LIMIT 0;
 SELECT user_id, role, permission_revision FROM admin_roles LIMIT 0;
@@ -21,7 +25,7 @@ SELECT id, user_id, token_hash, issued_at, expires_at, consumed_at FROM password
 SELECT id, token_hash, user_id, app_id, client_id, session_id, scopes, created_at, expires_at, revoked_at, revoke_reason, client_session_id FROM refresh_tokens LIMIT 0;
 SELECT app_id, mode, domains, approval_required, emergency_stop, version FROM registration_policies LIMIT 0;
 SELECT recovery_pending, reauthenticated_at, oidc_reauthenticated_at, mfa_verified_at, mfa_required, id, token_hash, user_id, identity_id, provider_id, ip, user_agent, created_at, last_seen_at, expires_at, revoked_at, revoke_reason FROM sso_sessions LIMIT 0;
-SELECT user_id, app_id, status, token_version, require_mfa, created_at, updated_at FROM user_app_access LIMIT 0;
+SELECT user_id, app_id, status, token_version, require_mfa, created_at, updated_at, inbox_reminded_until FROM user_app_access LIMIT 0;
 SELECT user_id, client_id, scopes, granted_at FROM user_consents LIMIT 0;
 SELECT assisted_recovery_expires_at, assisted_recovery_hash, user_id, secret_enc, pending_secret_enc, setup_session, enabled, setup_expires_at, last_step, recovery_hashes FROM user_mfa LIMIT 0;
 SELECT id, username, email, email_verified_at, phone, phone_verified_at, nickname, avatar_url, status, created_at, updated_at, deleted_at FROM users LIMIT 0;
@@ -32,6 +36,7 @@ DECLARE object_name text;
 BEGIN
     -- Never satisfy application-table checks via a fallback schema on search_path.
     FOREACH object_name IN ARRAY ARRAY[
+        'device_authorizations','revoked_service_tokens','user_passkeys', 'passkey_users', 'inbox_messages', 'user_portal_apps',
         'access_groups', 'access_group_members', 'access_group_apps',
         'admin_app_permissions', 'admin_permissions', 'admin_roles', 'application_access_requests',
         'account_sync_deliveries', 'apps', 'audit_events', 'authorization_codes', 'authorization_requests',
@@ -48,6 +53,11 @@ BEGIN
         END IF;
     END LOOP;
     FOREACH object_name IN ARRAY ARRAY[
+        'device_authorizations_user_code_mac_key','device_authorizations_device_code_hash_key','revoked_service_tokens_pkey','passkey_users_handle_key', 'user_passkeys_credential_id_key',
+        'uq_oauth_client_app', 'ux_inbox_event', 'ux_inbox_deadline', 'user_portal_apps_pkey',
+        'ix_device_expiry', 'ix_device_app', 'ix_device_approval', 'ix_device_client', 'ix_device_user', 'ix_device_tenant',
+        'ix_revoked_service_tokens_expiry', 'ix_revoked_service_tokens_client', 'ix_passkeys_user', 'ix_portal_opened',
+        'ix_inbox_created', 'ix_inbox_due', 'ix_inbox_user', 'ix_inbox_unread', 'ix_inbox_app', 'ix_inbox_tenant',
         'ix_access_due', 'ix_access_request_expiry', 'ix_access_group_members_user', 'ix_access_group_apps_app',
         'ux_users_email_alive', 'ux_users_phone_alive', 'ux_users_username_alive',
         'ux_sso_sessions_token_hash', 'ux_identity_provider_keys_active_signing', 'ux_identity_providers_local',
@@ -58,22 +68,25 @@ BEGIN
     ] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
                        WHERE c.relnamespace=current_schema()::regnamespace AND c.relname=object_name
-                       AND i.indisvalid AND (i.indisunique OR object_name LIKE 'ix_access_%')) THEN
+                       AND i.indisvalid AND (i.indisunique OR starts_with(object_name,'ix_'))) THEN
             RAISE EXCEPTION 'Missing/invalid security index: %', object_name;
         END IF;
     END LOOP;
-    FOREACH object_name IN ARRAY ARRAY['assisted_recovery_pair','ck_previous_client_secret','ck_account_sync_confidential',
+    FOREACH object_name IN ARRAY ARRAY['ck_session_kind','fk_device_client_app','ck_device_decision','ck_device_approval','ck_device_consumption',
+                                      'ck_inbox_subject','ck_inbox_archive_read','ck_portal_preference',
+                                      'ck_client_purpose','ck_client_service_inspection','ck_first_login_auto_access','assisted_recovery_pair','ck_previous_client_secret','ck_account_sync_confidential',
                                       'ck_tenant_owner_shape', 'tenants_max_members_check', 'apps_organization_access_check',
                                       'ck_app_access_scope','ck_direct_access_dates','ck_app_admission_origin', 'apps_max_sessions_check', 'ck_enrollment_contact',
                                       'ck_enrollment_group', 'ck_registration_policies_emergency_stop', 'ck_application_access_request_decision',
                                       'ck_application_access_request_term',
                                       'ck_notification_outbox_owner', 'account_sync_deliveries_kind_check'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace=current_schema()::regnamespace
-                       AND conname=object_name AND convalidated) THEN
+                       AND conname=object_name AND convalidated AND conenforced) THEN
             RAISE EXCEPTION 'Missing security constraint: %', object_name;
         END IF;
     END LOOP;
-    FOREACH object_name IN ARRAY ARRAY['session_backchannel_logout','session_delete_backchannel_logout','app_backchannel_logout','access_reminder_changed','access_renewal_changed',
+    FOREACH object_name IN ARRAY ARRAY['clear_access_preferences','invalidate_device_requests','invalidate_personal_device_approvals',
+                                      'inbox_invitation','inbox_app_decision','inbox_tenant_decision','session_backchannel_logout','session_delete_backchannel_logout','app_backchannel_logout','access_reminder_changed','access_renewal_changed',
                                       'client_backchannel_logout','client_session_backchannel_logout','app_session_revocation',
                                       'tenant_session_revocation','tenant_member_session_revocation','notification_outbox_deleted',
                                       'tenant_invitation_notification_cancelled','user_access_notifications_changed',
@@ -100,7 +113,7 @@ SELECT id,kind,name,slug,owner_user_id,status,platform_suspended,auth_version,cr
 SELECT tenant_id,user_id,role,status,auth_version,joined_at,updated_at FROM tenant_members LIMIT 0;
 SELECT id,tenant_id,client_id,invitee_id,role,token_hash,status,invited_by,expires_at,accepted_at,created_at,notification_id FROM tenant_invitations LIMIT 0;
 SELECT tenant_mode,organization_access,organization_auto_access FROM apps LIMIT 0;
-SELECT admission_origin,explicit_until,direct_source,direct_granted_at,direct_expires_at,organization_activated,organization_eligible,access_revision FROM effective_user_app_access LIMIT 0;
+SELECT inbox_reminded_until,admission_origin,explicit_until,direct_source,direct_granted_at,direct_expires_at,organization_activated,organization_eligible,access_revision FROM effective_user_app_access LIMIT 0;
 SELECT group_id,deadline FROM access_group_sources LIMIT 0;
 SELECT id,stored_status,status,expires_at FROM current_app_requests LIMIT 0;
 SELECT intent,requested_until,approved_until,request_note,renewal_base FROM application_access_requests LIMIT 0;
@@ -121,3 +134,13 @@ SELECT user_id,enabled,max_tenants,updated_by,updated_at FROM tenant_creation_po
 
 SELECT app_id,tenant_id,user_id FROM tenant_app_history LIMIT 0;
 SELECT request_id,tenant_id,app_id,requested_by,status,reviewed_by,reviewed_at,created_at,updated_at FROM tenant_app_requests LIMIT 0;
+
+SELECT purpose,service_introspection_enabled FROM oauth_clients LIMIT 0;
+SELECT service_token_version FROM apps LIMIT 0;
+SELECT session_kind FROM sso_sessions LIMIT 0;
+SELECT first_login_auto_access FROM registration_policies LIMIT 0;
+SELECT jti,client_id,expires_at,revoked_at FROM revoked_service_tokens LIMIT 0;
+SELECT id,client_id,app_id,client_version,scopes,device_code_hash,user_code_mac,created_at,
+       expires_at,next_poll_at,interval_seconds,status,user_id,approval_session_id,tenant_id,
+       tenant_version,tenant_member_version,access_version,access_until,evict_app_session_id,
+       decided_at,consumed_at,issued_client_session_id FROM device_authorizations LIMIT 0;

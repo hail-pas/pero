@@ -1,6 +1,7 @@
 //! Normalize HTTP Basic and form credentials before the shared client authenticator.
 use crate::db::entity::oauth_clients;
 use crate::service::token::{TokenEndpointError, TokenRequest, TokenService};
+use TokenEndpointError::Unauthorized;
 use axum::http::{HeaderMap, header};
 use base64::Engine;
 use sea_orm::{DatabaseTransaction, TransactionTrait};
@@ -9,39 +10,37 @@ pub fn apply(
     headers: &HeaderMap,
     client_id: &mut String,
     secret: &mut Option<String>,
-) -> Result<(), &'static str> {
+) -> Result<(), TokenEndpointError> {
     let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
     let Some(value) = authorization.next() else {
         return Ok(());
     };
     if authorization.next().is_some() || secret.is_some() {
-        return Err("Multiple client authentication methods");
+        return Err(Unauthorized);
     }
     let (_, value) = value
         .to_str()
         .ok()
         .and_then(|v| v.split_once(' '))
         .filter(|(s, _)| s.eq_ignore_ascii_case("Basic"))
-        .ok_or("Invalid client authentication")?;
+        .ok_or(Unauthorized)?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(value)
-        .map_err(|_| "Invalid client authentication")?;
-    let decoded = std::str::from_utf8(&decoded).map_err(|_| "Invalid client authentication")?;
-    let (id, password) = decoded
-        .split_once(':')
-        .ok_or("Invalid client authentication")?;
-    let decode = |value: &str| -> Result<String, &'static str> {
+        .map_err(|_| Unauthorized)?;
+    let decoded = std::str::from_utf8(&decoded).map_err(|_| Unauthorized)?;
+    let (id, password) = decoded.split_once(':').ok_or(Unauthorized)?;
+    let decode = |value: &str| -> Result<String, TokenEndpointError> {
         let text = format!("v={value}");
         let mut values = url::form_urlencoded::parse(text.as_bytes());
-        let (_, result) = values.next().ok_or("Invalid client authentication")?;
+        let (_, result) = values.next().ok_or(Unauthorized)?;
         if values.next().is_some() {
-            return Err("Invalid client authentication");
+            return Err(Unauthorized);
         }
         Ok(result.into_owned())
     };
     let id = decode(id)?;
     if id.is_empty() || !client_id.is_empty() && *client_id != id {
-        return Err("Invalid client authentication");
+        return Err(Unauthorized);
     }
     *client_id = id;
     *secret = Some(decode(password)?);
@@ -56,8 +55,9 @@ pub(super) async fn authenticate(
     client_secret: &mut Option<String>,
     source: &str,
 ) -> Result<(DatabaseTransaction, oauth_clients::Model), TokenEndpointError> {
-    apply(headers, client_id, client_secret).map_err(TokenEndpointError::unauthorized)?;
+    apply(headers, client_id, client_secret)?;
     let request = TokenRequest {
+        device_code: None,
         grant_type: String::new(),
         code: None,
         redirect_uri: None,
@@ -77,7 +77,9 @@ pub(super) async fn authenticate(
             pero_error::protocol::oauth::OAuth2ErrorCode::TemporarilyUnavailable,
         )
     })?;
-    service.revalidate_client(&txn, &client).await?;
+    service
+        .revalidate_grant(&txn, &client, client_secret.as_deref())
+        .await?;
     Ok((txn, client))
 }
 

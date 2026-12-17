@@ -10,7 +10,25 @@ use sea_orm::{
     TransactionTrait,
 };
 
-pub(crate) const SUPPORTED_GRANT_TYPES: &[&str] = &["authorization_code", "refresh_token"];
+pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+pub const SERVICE_GRANT: &str = "client_credentials";
+pub(crate) const SUPPORTED_GRANT_TYPES: &[&str] = &[
+    "authorization_code",
+    "refresh_token",
+    DEVICE_GRANT,
+    SERVICE_GRANT,
+];
+
+pub fn service_scope(scope: &str) -> bool {
+    scope.strip_prefix("svc.").is_some_and(|s| {
+        s.split('.').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|v| {
+                    v.is_ascii_lowercase() || v.is_ascii_digit() || matches!(v, b'-' | b'_')
+                })
+        })
+    })
+}
 
 pub(crate) async fn save_security_change(
     db: &DatabaseConnection,
@@ -26,6 +44,21 @@ pub(crate) async fn save_security_change(
     let txn = db.begin().await?;
     let access = permissions::authorize(&txn, actor).await?;
     permissions::app(&txn, &access, expected.app_id, permission).await?;
+    if !access.super_admin
+        && (expected.purpose == "service"
+            || expected.service_introspection_enabled
+            || active.service_introspection_enabled.as_ref()
+                != &expected.service_introspection_enabled)
+    {
+        return Err(ManagementError::Invalid("forbidden"));
+    }
+    if active.purpose.as_ref() != &expected.purpose
+        || (expected.purpose == "service"
+            && (*active.account_sync_enabled.as_ref()
+                || active.backchannel_logout_uri.as_ref().is_some()))
+    {
+        return Err(ManagementError::Invalid("invalid_client"));
+    }
     // Sync access exposes member data without a user grant.
     if !access.super_admin
         && (active.account_sync_enabled.as_ref() != &expected.account_sync_enabled
@@ -81,6 +114,7 @@ pub(crate) async fn save_security_change(
 }
 
 pub struct ClientInput {
+    pub service_introspection_enabled: Option<bool>,
     pub client_type: OauthClientType,
     /// Must be empty. Kept so stale callers receive a validation error.
     pub secret: String,
@@ -103,6 +137,12 @@ pub(crate) fn valid_login_uri(uri: &str) -> bool {
 }
 
 impl ClientInput {
+    fn service(&self) -> bool {
+        self.grant_types.iter().any(|g| g == SERVICE_GRANT)
+    }
+    fn device(&self) -> bool {
+        self.grant_types.iter().any(|g| g == DEVICE_GRANT)
+    }
     fn validate(&self) -> Result<(), ManagementError> {
         if !self.secret.is_empty() {
             return Err(ManagementError::Invalid("client_secret_generated_only"));
@@ -124,7 +164,50 @@ impl ClientInput {
         if self.access_token_ttl <= 0 || self.refresh_token_ttl <= 0 || self.id_token_ttl <= 0 {
             return Err(ManagementError::Invalid("invalid_token_ttl"));
         }
-        if self.redirect_uris.is_empty() {
+        if self
+            .grant_types
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != self.grant_types.len()
+            || (self.service_introspection_enabled == Some(true)
+                && self.client_type != OauthClientType::Confidential)
+        {
+            return Err(ManagementError::Invalid("invalid_request"));
+        }
+        if self.service() {
+            if self.client_type != OauthClientType::Confidential
+                || self.grant_types.len() != 1
+                || self.require_pkce
+                || self.service_introspection_enabled == Some(true)
+                || self.login_uri.is_some()
+                || !self.redirect_uris.is_empty()
+                || !self.post_logout_redirect_uris.is_empty()
+            {
+                return Err(ManagementError::Invalid("invalid_request"));
+            }
+            if !(60..=900).contains(&self.access_token_ttl) {
+                return Err(ManagementError::Invalid("invalid_token_ttl"));
+            }
+            if self.scopes.is_empty()
+                || !self.scopes.iter().all(|s| service_scope(s))
+                || self
+                    .scopes
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != self.scopes.len()
+            {
+                return Err(ManagementError::Invalid("invalid_scope"));
+            }
+            return Ok(());
+        }
+        let pure_device =
+            self.device() && !self.grant_types.iter().any(|g| g == "authorization_code");
+        if pure_device && (self.login_uri.is_some() || !self.post_logout_redirect_uris.is_empty()) {
+            return Err(ManagementError::Invalid("invalid_redirect_uri"));
+        }
+        if !pure_device && self.redirect_uris.is_empty() {
             return Err(ManagementError::Invalid("invalid_redirect_uri"));
         }
         if self
@@ -143,8 +226,13 @@ impl ClientInput {
     }
 
     fn apply(self, active: &mut oauth_clients::ActiveModel) {
+        active.purpose = Set(if self.service() { "service" } else { "user" }.to_string());
+        if let Some(enabled) = self.service_introspection_enabled {
+            active.service_introspection_enabled = Set(enabled);
+        }
         active.require_pkce = Set(self.require_pkce || self.client_type == OauthClientType::Public);
         if self.client_type == OauthClientType::Public {
+            active.service_introspection_enabled = Set(false);
             active.account_sync_enabled = Set(false);
             active.account_sync_uri = Set(None);
         }
@@ -183,10 +271,21 @@ pub async fn create(
     let access = permissions::authorize(&txn, actor).await?;
     permissions::app(&txn, &access, app_id, P::ClientsManage).await?;
     input.validate()?;
-    if identifier.is_empty() {
+    if (input.service() || input.service_introspection_enabled == Some(true)) && !access.super_admin
+    {
+        return Err(ManagementError::Invalid("forbidden"));
+    }
+    if identifier.is_empty() || identifier.starts_with("urn:pero:app:") {
         return Err(ManagementError::Invalid("identifier_required"));
     }
-    if apps::Entity::find_by_id(app_id).one(&txn).await?.is_none() {
+    if apps::Entity::find_by_id(app_id)
+        .one(&txn)
+        .await?
+        .is_none_or(|app| {
+            (input.service() || input.device() || input.service_introspection_enabled == Some(true))
+                && (app.system || app.status != CommonStatus::Active)
+        })
+    {
         return Err(ManagementError::Invalid("invalid_app"));
     }
     if oauth_clients::Entity::find()
@@ -232,10 +331,19 @@ pub async fn update(
 ) -> Result<Option<String>, ManagementError> {
     input.validate()?;
     let current = find(db, id).await?;
+    if (input.device() || input.service_introspection_enabled == Some(true))
+        && apps::Entity::find_by_id(current.app_id)
+            .one(db)
+            .await?
+            .is_none_or(|app| app.system)
+    {
+        return Err(ManagementError::Invalid("invalid_app"));
+    }
     let public = input.client_type == OauthClientType::Public;
     let generates_secret =
         !public && (current.r#type == OauthClientType::Public || current.secret_hash.is_none());
-    let changed = current.r#type != input.client_type
+    let changed = (input.service() && input.access_token_ttl != current.access_token_ttl_seconds)
+        || current.r#type != input.client_type
         || generates_secret
         || !same_set(&current.scopes, &input.scopes)
         || !same_set(&current.grant_types, &input.grant_types)

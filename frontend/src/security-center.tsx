@@ -1,3 +1,4 @@
+import { Passkeys } from "./passkeys";
 import { AuthLayout } from "./components/auth-layout";
 import { SecurityOverview } from "./security-overview";
 import { HistoryOutlined } from "@mui/icons-material";
@@ -44,7 +45,9 @@ export function isStandaloneSecurity(
 export function SecurityCenter({
   data: d,
   mutate,
-}: { data: ViewDataMap["SecurityView"] } & Pick<Actions, "mutate">) {
+  ask,
+  editor,
+}: { data: ViewDataMap["SecurityView"] } & Actions) {
   useLocale();
   const { pathname, search } = useLocation();
   const [busy, setBusy] = useState(false);
@@ -362,6 +365,9 @@ export function SecurityCenter({
           {t("重新验证身份")}
         </Button>
       )}
+      {overview && !d.secret && (
+        <Passkeys data={d} mutate={mutate} ask={ask} editor={editor} />
+      )}
       {overview && !d.secret ? (
         <SecurityOverview
           data={d}
@@ -376,7 +382,7 @@ export function SecurityCenter({
       )}
       <Stack
         direction="row"
-        sx={{ flexWrap: "wrap", alignItems: "center", gap: 1 }}
+        sx={{ flexWrap: "wrap", alignItems: "flex-end", gap: 1 }}
       >
         {standalone && mfaOnly && (
           <Button component={RouterLink} to="/account/profile">

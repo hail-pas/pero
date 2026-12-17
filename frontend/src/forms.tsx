@@ -39,6 +39,7 @@ import {
   type PhoneNumberDraft,
   type PhoneNumberMode,
 } from "./components/phone-number-field";
+import type { ClientSummary } from "./contracts";
 import { t, useLocale, type Message } from "./i18n";
 
 export type FieldOptions = string[][];
@@ -329,6 +330,34 @@ export function FieldsForm({
     setError(undefined);
     clearFieldError(name);
     const changes: Record<string, FieldInput> = { [name]: value };
+    if (
+      name === "client_type" &&
+      value === "public" &&
+      "service_introspection_enabled" in values
+    )
+      changes.service_introspection_enabled = false;
+    if (name === "grant_types") {
+      if (!String(value).includes("authorization_code"))
+        Object.assign(changes, {
+          login_uri: "",
+          redirect_uris: "",
+          post_logout_redirect_uris: "",
+          require_pkce: false,
+        });
+      else changes.require_pkce = true;
+      if (value === "client_credentials")
+        Object.assign(changes, {
+          scopes: "",
+          client_type: "confidential",
+          service_introspection_enabled: false,
+          access_token_ttl: 300,
+        });
+      else if (machineGrant(values))
+        Object.assign(changes, {
+          scopes: "openid,profile",
+          access_token_ttl: 7200,
+        });
+    }
     for (const field of fields) {
       if (field.clearOnChange?.includes(name)) {
         changes[field.name] = undefined;
@@ -1025,13 +1054,24 @@ export const providerFields: Field[] = [
     hint: "可选，通常保留 {}。例如 GitHub 可设置 emails_endpoint 获取邮箱；预设已包含所需配置。",
   },
 ];
-export const clientFields: Field[] = [
-  { ...text("login_uri", "Login URI"), group: "基本信息", span: "full" },
+const codeGrant = (v: Values) =>
+  String(v.grant_types ?? "")
+    .split(",")
+    .some((g) => g.trim() === "authorization_code");
+const machineGrant = (v: Values) => v.grant_types === "client_credentials";
+const clientFields: Field[] = [
+  {
+    ...text("login_uri", "Login URI"),
+    visibleWhen: codeGrant,
+    group: "基本信息",
+    span: "full",
+  },
   { ...text("identifier", "Client ID", true), group: "基本信息" },
   { ...text("name", "客户端名称"), group: "基本信息" },
   {
     name: "client_type",
     label: "客户端类型",
+    disabledWhen: machineGrant,
     group: "基本信息",
     options: [
       ["confidential", "机密客户端"],
@@ -1041,7 +1081,9 @@ export const clientFields: Field[] = [
     hint: "机密客户端由服务端保管密钥；公开客户端（SPA、移动应用）不使用密钥，必须配合 PKCE。",
   },
   {
-    ...text("redirect_uris", "回调地址", true),
+    ...text("redirect_uris", "回调地址"),
+    requiredWhen: codeGrant,
+    visibleWhen: codeGrant,
     group: "授权配置",
     multiline: true,
     span: "full",
@@ -1049,20 +1091,56 @@ export const clientFields: Field[] = [
   },
   {
     ...text("post_logout_redirect_uris", "退出回调地址"),
+    visibleWhen: codeGrant,
     group: "授权配置",
     multiline: true,
     span: "full",
     hint: "每行一个完整 URI。公开客户端可将自己控制的域名倒写为私有 Scheme，例如 com.example.app:/callback。",
   },
   {
+    name: "machine_notice",
+    type: "notice",
+    group: "授权配置",
+    label:
+      "服务调用仅限机密客户端。填写以 svc. 开头的权限，令牌有效期为 60 到 900 秒。",
+    visibleWhen: machineGrant,
+  },
+  {
     ...text("scopes", "权限范围"),
+    requiredWhen: machineGrant,
     group: "授权配置",
     default: "openid,profile,email",
   },
   {
-    ...text("grant_types", "授权类型"),
+    name: "grant_types",
+    label: "授权类型",
+    options: [
+      ["authorization_code,refresh_token", "授权码与刷新令牌"],
+      ["authorization_code", "授权码"],
+      [
+        "urn:ietf:params:oauth:grant-type:device_code,refresh_token",
+        "设备授权与刷新令牌",
+      ],
+      ["urn:ietf:params:oauth:grant-type:device_code", "设备授权"],
+      [
+        "authorization_code,urn:ietf:params:oauth:grant-type:device_code,refresh_token",
+        "授权码、设备授权与刷新令牌",
+      ],
+      [
+        "authorization_code,urn:ietf:params:oauth:grant-type:device_code",
+        "授权码与设备授权",
+      ],
+      ["client_credentials", "服务调用"],
+    ],
     group: "授权配置",
     default: "authorization_code,refresh_token",
+  },
+  {
+    name: "service_introspection_enabled",
+    label: "允许校验本应用服务令牌",
+    group: "授权配置",
+    type: "checkbox",
+    visibleWhen: (v) => !machineGrant(v) && v.client_type === "confidential",
   },
   {
     name: "require_pkce",
@@ -1070,7 +1148,8 @@ export const clientFields: Field[] = [
     group: "授权配置",
     type: "checkbox",
     default: true,
-    visibleWhen: (values) => values.client_type !== "public",
+    visibleWhen: (values) =>
+      codeGrant(values) && values.client_type !== "public",
   },
   {
     name: "access_token_ttl",
@@ -1084,6 +1163,7 @@ export const clientFields: Field[] = [
   },
   {
     name: "refresh_token_ttl",
+    visibleWhen: (v) => String(v.grant_types).includes("refresh_token"),
     label: "Refresh Token 有效期（秒）",
     group: "令牌有效期",
     type: "number",
@@ -1105,6 +1185,40 @@ export const clientFields: Field[] = [
     hint: "仅在权限范围包含 openid 时签发 ID Token。",
   },
 ];
+// Keep both creation entry points and the edit form aligned with client policy.
+export function clientFieldsFor(
+  superAdmin: boolean,
+  system: boolean,
+  client?: ClientSummary,
+): Field[] {
+  const service = client?.purpose === "service";
+  const canCreateService = !client && superAdmin && !system;
+  return clientFields
+    .filter(
+      (field) =>
+        field.name !== "service_introspection_enabled" ||
+        (superAdmin && !system && !service),
+    )
+    .map((field) => {
+      if (field.name !== "grant_types" || !Array.isArray(field.options))
+        return field;
+      const options = field.options.filter(([grant]) => {
+        if (grant === "client_credentials") return service || canCreateService;
+        return !service && !(system && grant.includes("device_code"));
+      });
+      // Editing a client with no initial grant must never enable a login flow by default.
+      if (client?.grant_types?.length === 0) options.push(["", "未启用授权"]);
+      if (client?.grant_types?.join(",") === "refresh_token")
+        options.push(["refresh_token", "仅刷新令牌"]);
+      return {
+        ...field,
+        options,
+        disabled: service,
+        default: client ? "" : field.default,
+      };
+    });
+}
+
 export const keyFields: Field[] = [
   { ...text("kid", "Key ID", true), group: "密钥信息" },
   {

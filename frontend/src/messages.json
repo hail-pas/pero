@@ -1,4 +1,5 @@
 {
+  "invalid_device_code": "设备代码无效、已过期或已使用，请重新核对。",
   "invalid_key_id": "密钥标识不能为 . 或 ..",
   "invalid_provider_code": "身份提供方标识不能为 . 或 ..",
   "invalid_response": "服务响应异常，请重试。",
@@ -208,5 +209,13 @@
   "access_revision_conflict": "访问资格已变更，请刷新并检查当前期限。",
   "access_preview_changed": "变更范围已经变化，请重新预览。",
   "group_too_large": "该组成员与应用的组合超过 1000 对，请拆分用户组。",
-  "group_relation_conflict": "关系已存在、已到期或不允许修改，请刷新后检查。"
+  "group_relation_conflict": "关系已存在、已到期或不允许修改，请刷新后检查。",
+  "passkey_failed": "无法验证通行密钥，请重试或使用其他登录方式。",
+  "passkey_disabled": "当前站点未启用通行密钥。",
+  "passkey_expired": "通行密钥验证已过期，请重新开始。",
+  "passkey_cancelled": "已取消或超时，请重试。",
+  "passkey_already_registered": "这里可能已保存这把通行密钥，请选择其他设备或密码管理器。",
+  "passkey_unsupported": "当前浏览器不支持添加通行密钥，请尝试其他浏览器。",
+  "passkey_backup_required": "请先设置登录密码或绑定可用于再认证的 OIDC 账号。",
+  "passkey_limit": "每个账户最多添加 10 把通行密钥。"
 }

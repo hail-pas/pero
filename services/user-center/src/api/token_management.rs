@@ -62,7 +62,10 @@ pub async fn introspect(
         return axum::http::StatusCode::UNAUTHORIZED.into_response();
     }
     match inspect(&txn, &state.config, &input.token, &client).await {
-        Ok(v) => json(v),
+        Ok(v) => match txn.commit().await {
+            Ok(()) => json(v),
+            Err(e) => crate::web::util::dependency_error(e),
+        },
         Err(e) => crate::web::util::dependency_error(e),
     }
 }
@@ -72,10 +75,24 @@ async fn inspect(
     token: &str,
     client: &oauth_clients::Model,
 ) -> Result<serde_json::Value, sea_orm::DbErr> {
+    if let Some(c) =
+        crate::service::token::client_credentials::inspect(db, &config.oidc.issuer, token, client)
+            .await?
+    {
+        return Ok(
+            serde_json::json!({"active":true,"token_type":"Bearer","principal_type":"service",
+        "client_id":c.client_id,"sub":c.sub,"aud":c.aud,"iss":c.iss,"scope":c.scope,"iat":c.iat,"exp":c.exp,"jti":c.jti}),
+        );
+    }
+    if client.purpose == "service" {
+        return Ok(serde_json::json!({"active":false}));
+    }
     if let Some(ActiveAccess {
         claims,
         user,
         client: owner,
+        device_session,
+        sso_session_id,
         mfa_verified_at,
         tenant,
         ..
@@ -84,6 +101,14 @@ async fn inspect(
             || owner.app_id == client.app_id
                 && owner.r#type == crate::db::enums::OauthClientType::Public)
     {
+        if device_session {
+            crate::db::helper::session::touch_last_seen_after(
+                db,
+                sso_session_id,
+                config.sso.session_touch_interval_seconds,
+            )
+            .await?;
+        }
         // A confidential backend may validate its own app's native/public access tokens.
         // Public callers, other apps and sibling confidential clients remain isolated.
         let is_superadmin = crate::service::security::role(db, user.id)
@@ -208,6 +233,16 @@ pub async fn revoke(
         Err(e) => return e.into_response(),
     };
     let result = async {
+        if client.purpose == "service" {
+            crate::service::token::client_credentials::revoke(
+                &txn,
+                &state.config.oidc.issuer,
+                &input.token,
+                &client,
+            )
+            .await?;
+            return txn.commit().await;
+        }
         let target = if let Some(rt) = refresh(&txn, &input.token, &client).await? {
             if rt.expires_at <= time::OffsetDateTime::now_utc()
                 || rt.revoked_at.is_some() && rt.revoke_reason.as_deref() != Some("rotation")

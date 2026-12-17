@@ -378,16 +378,27 @@ pub async fn ensure_oauth_app_access(
 ) -> Result<bool, sea_orm::DbErr> {
     let txn = db.begin().await?;
     super::admin::read_lock_policy(&txn).await?;
+    let granted = activate_organization(&txn, session, app_id, idle_ttl_seconds).await?;
+    txn.commit().await?;
+    Ok(granted)
+}
+
+pub(crate) async fn activate_organization(
+    txn: &DatabaseTransaction,
+    session: &crate::state::session::SsoSession,
+    app_id: Uuid,
+    idle_ttl_seconds: u64,
+) -> Result<bool, sea_orm::DbErr> {
     let app = apps_entity::Entity::find_by_id(app_id)
         .lock_shared()
-        .one(&txn)
+        .one(txn)
         .await?;
     let Some(app) = app.filter(|app| !app.system && app.status == CommonStatus::Active) else {
         return Ok(false);
     };
     // Recheck admission under the app/access locks: a concurrent grant may have
     // completed since the initial read. Existing denials remain authoritative.
-    let access = lock_user_app_access(&txn, session.user_id, app_id).await?;
+    let access = lock_user_app_access(txn, session.user_id, app_id).await?;
     if access.as_ref().is_some_and(blocked) {
         return Ok(false);
     }
@@ -396,17 +407,16 @@ pub async fn ensure_oauth_app_access(
     }
     // A finite explicit grant that is no longer live needs settlement before reactivation.
     if access.as_ref().is_some_and(|a| a.explicit_until.is_some()) {
-        reconcile(&txn, session.user_id, app_id).await?;
+        reconcile(txn, session.user_id, app_id).await?;
     }
     let eligible = app.organization_auto_access
-        && super::tenant_context::auto_eligible(&txn, session.user_id, app_id).await?;
+        && super::tenant_context::auto_eligible(txn, session.user_id, app_id).await?;
     if !eligible || access.is_some_and(|a| a.organization_activated) {
-        txn.commit().await?;
         return Ok(eligible);
     }
     let user = users::Entity::find_by_id(session.user_id)
         .lock_shared()
-        .one(&txn)
+        .one(txn)
         .await?;
     if !user.is_some_and(|u| u.deleted_at.is_none() && u.status == UserStatus::Active) {
         return Ok(false);
@@ -418,7 +428,7 @@ pub async fn ensure_oauth_app_access(
     .filter(crate::db::entity::sso_sessions::Column::Id.eq(session.id))
     .filter(crate::db::entity::sso_sessions::Column::UserId.eq(session.user_id))
     .lock_shared()
-    .one(&txn)
+    .one(txn)
     .await?;
     if live_session.is_none() {
         return Ok(false);
@@ -433,8 +443,10 @@ pub async fn ensure_oauth_app_access(
         [session.user_id.into(), app_id.into()],
     ))
     .await?;
-    txn.commit().await?;
-    has_oauth_app_access(db, session.user_id, app_id).await
+
+    Ok(active_app_access(txn, session.user_id, app_id)
+        .await?
+        .is_some())
 }
 
 pub(crate) async fn can_open_super_admin_access<C: ConnectionTrait>(
@@ -548,4 +560,84 @@ pub async fn lock_grant_access<C: ConnectionTrait>(
             app,
             token_version: access.token_version,
         }))
+}
+
+/// A preview only. A historical grant (including a settled expiry) never qualifies.
+pub(crate) async fn first_login_policy<C: ConnectionTrait>(
+    db: &C,
+    user: Uuid,
+    app: Uuid,
+) -> Result<Option<i64>, sea_orm::DbErr> {
+    let Some(row)=db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "SELECT p.version,p.domains FROM registration_policies p JOIN apps a ON a.id=p.app_id
+        WHERE a.id=$2 AND a.status='active' AND NOT a.system AND a.tenant_mode<>'organization'
+          AND p.first_login_auto_access AND p.mode='self_service' AND NOT p.approval_required
+          AND EXISTS(SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)
+          AND NOT EXISTS(SELECT 1 FROM admin_roles WHERE user_id=$1 AND role='super_admin')
+          AND NOT EXISTS(SELECT 1 FROM user_app_access WHERE user_id=$1 AND app_id=$2)
+          AND NOT EXISTS(SELECT 1 FROM current_app_requests WHERE user_id=$1 AND app_id=$2 AND status IN ('pending','rejected'))",
+        [user.into(),app.into()])).await? else{return Ok(None)};
+    let Some(user) = users::Entity::find_by_id(user).one(db).await? else {
+        return Ok(None);
+    };
+    let domains: Vec<String> = row.try_get("", "domains")?;
+    if user.status != UserStatus::Active
+        || user.deleted_at.is_some()
+        || super::application_request::check_email_domain(&domains, &user).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(row.try_get("", "version")?))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub(crate) struct FirstLogin {
+    pub request: Uuid,
+    pub client: Uuid,
+    pub client_version: i64,
+    pub session: Uuid,
+    pub tenant: Uuid,
+    pub policy: i64,
+}
+
+/// Call under the policy and client locks, inside the grant transaction.
+/// Do not upsert: a competing invite or temporary grant owns its own terms.
+pub(crate) async fn open_first(
+    db: &DatabaseTransaction,
+    user: Uuid,
+    app: Uuid,
+    proof: &FirstLogin,
+) -> Result<bool, sea_orm::DbErr> {
+    let Some(target) = apps_entity::Entity::find_by_id(app)
+        .lock_shared()
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if target.system || target.status != CommonStatus::Active {
+        return Ok(false);
+    }
+    if lock_user_app_access(db, user, app).await?.is_some() {
+        return Ok(false);
+    }
+    users::Entity::find_by_id(user)
+        .lock_shared()
+        .one(db)
+        .await?;
+    if first_login_policy(db, user, app).await? != Some(proof.policy)
+        || !super::tenant_context::eligible(db, user, app, proof.tenant)
+            .await?
+            .is_some_and(|t| t.tenant_kind == "personal")
+    {
+        return Ok(false);
+    }
+    let row=db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "INSERT INTO user_app_access(user_id,app_id,direct_source) VALUES($1,$2,'self_service') ON CONFLICT DO NOTHING",
+        [user.into(),app.into()])).await?;
+    if row.rows_affected() == 0 {
+        return Ok(false);
+    }
+    audit(db,user,user,app,"app_access_first_login",serde_json::json!({"request":proof.request,"client":proof.client,"tenant":proof.tenant,"policy":proof.policy})).await?;
+    Ok(true)
 }

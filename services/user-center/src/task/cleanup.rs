@@ -53,6 +53,14 @@ async fn run_cleanup(
         };
     }
 
+    do_clean!(
+        "device_authorizations",
+        crate::db::helper::cleanup::clean_device_authorizations
+    );
+    do_clean!(
+        "revoked_service_tokens",
+        crate::db::helper::cleanup::clean_revoked_service_tokens
+    );
     do_clean!("authorization_codes", clean_expired_authorization_codes);
     do_clean!(
         "authorization_requests",
@@ -69,6 +77,11 @@ async fn run_cleanup(
     do_clean!(
         "notifications",
         crate::db::helper::cleanup::clean_notifications
+    );
+    do_clean!("inbox_messages", crate::db::helper::cleanup::clean_inbox);
+    do_clean!(
+        "user_portal_apps",
+        crate::db::helper::cleanup::clean_portal_history
     );
     do_clean!("enrollments", crate::db::helper::cleanup::clean_enrollments);
     do_clean!(

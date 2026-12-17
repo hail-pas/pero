@@ -14,6 +14,9 @@ pub enum OAuth2ErrorCode {
     TemporarilyUnavailable,
     InvalidClient,
     InvalidGrant,
+    AuthorizationPending,
+    SlowDown,
+    ExpiredToken,
     UnsupportedGrantType,
 }
 
@@ -29,6 +32,9 @@ impl OAuth2ErrorCode {
             Self::TemporarilyUnavailable => "temporarily_unavailable",
             Self::InvalidClient => "invalid_client",
             Self::InvalidGrant => "invalid_grant",
+            Self::AuthorizationPending => "authorization_pending",
+            Self::SlowDown => "slow_down",
+            Self::ExpiredToken => "expired_token",
             Self::UnsupportedGrantType => "unsupported_grant_type",
         }
     }

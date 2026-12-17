@@ -28,6 +28,10 @@ struct CreateSession<'a> {
     authenticated_at: Option<OffsetDateTime>,
 }
 
+fn session_create_error(error: sea_orm::DbErr) -> AppError {
+    AppError::internal("session_create_failed", "Failed to create session").with_source(error)
+}
+
 impl<'a> SessionService<'a> {
     pub fn new(db: &'a DatabaseConnection, config: &'a SsoConfig) -> Self {
         Self { db, config }
@@ -95,6 +99,7 @@ impl<'a> SessionService<'a> {
         token: &str,
     ) -> Result<Option<(sso_sessions::Model, users::Model)>, AppError> {
         let row = query
+            .filter(sso_sessions::Column::SessionKind.eq("browser"))
             .filter(sso_sessions::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(token)))
             .find_also_related(users::Entity)
             .one(self.db)
@@ -173,18 +178,13 @@ impl<'a> SessionService<'a> {
             user_id,
             identity_id,
             provider_id,
-            ip,
-            user_agent,
             verified,
-            authenticated_at,
+            ..
         } = params;
-        let db_error = |e| {
-            AppError::internal("session_create_failed", "Failed to create session").with_source(e)
-        };
-        let txn = self.db.begin().await.map_err(db_error)?;
+        let txn = self.db.begin().await.map_err(session_create_error)?;
         let user = crate::service::password::PasswordIdentityService::lock_user(&txn, user_id)
             .await
-            .map_err(db_error)?;
+            .map_err(session_create_error)?;
         if user.status != UserStatus::Active {
             return Err(AppError::unauthorized("user_inactive", "User is inactive"));
         }
@@ -195,7 +195,7 @@ impl<'a> SessionService<'a> {
                 .filter(crate::db::entity::identities::Column::UnboundAt.is_null())
                 .one(&txn)
                 .await
-                .map_err(db_error)?
+                .map_err(session_create_error)?
                 .is_none()
         {
             return Err(AppError::unauthorized(
@@ -216,6 +216,49 @@ impl<'a> SessionService<'a> {
                     )
                 })?;
         }
+        let result = self.insert_session(&txn, params, false).await?;
+        txn.commit().await.map_err(session_create_error)?;
+        Ok(result)
+    }
+
+    pub(super) async fn create_passkey(
+        &self,
+        txn: &DatabaseTransaction,
+        user_id: Uuid,
+        ip: Option<IpNetwork>,
+        user_agent: Option<String>,
+    ) -> Result<(String, Uuid), AppError> {
+        self.insert_session(
+            txn,
+            CreateSession {
+                user_id,
+                identity_id: None,
+                provider_id: None,
+                ip,
+                user_agent,
+                verified: None,
+                authenticated_at: None,
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn insert_session(
+        &self,
+        txn: &DatabaseTransaction,
+        params: CreateSession<'_>,
+        passkey: bool,
+    ) -> Result<(String, Uuid), AppError> {
+        let CreateSession {
+            user_id,
+            identity_id,
+            provider_id,
+            ip,
+            user_agent,
+            authenticated_at,
+            ..
+        } = params;
         let token = pero_utils::crypto::generate_token();
         let token_hash = pero_utils::crypto::sha256_hex(&token);
         let expires_at = OffsetDateTime::now_utc()
@@ -229,7 +272,7 @@ impl<'a> SessionService<'a> {
         };
 
         let session = session_helper::create(
-            &txn,
+            txn,
             session_helper::CreateParams {
                 token_hash,
                 user_id,
@@ -242,16 +285,14 @@ impl<'a> SessionService<'a> {
             },
         )
         .await
-        .map_err(|e| {
-            AppError::internal("session_create_failed", "Failed to create session").with_source(e)
-        })?;
+        .map_err(session_create_error)?;
 
         use sea_orm::{DbBackend, Statement};
         txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
             "UPDATE sso_sessions SET mfa_required = (EXISTS(SELECT 1 FROM user_mfa WHERE user_id=$1 AND enabled) OR EXISTS(SELECT 1 FROM admin_roles WHERE user_id=$1)) WHERE id=$2",
-            [user_id.into(), session.id.into()])).await.map_err(db_error)?;
+            [user_id.into(), session.id.into()])).await.map_err(session_create_error)?;
         crate::db::helper::login_event::record(
-            &txn,
+            txn,
             crate::db::helper::login_event::RecordParams {
                 user_id: Some(user_id),
                 identity_id,
@@ -259,12 +300,15 @@ impl<'a> SessionService<'a> {
                 event_type: crate::db::enums::LoginEventType::LoginSuccess,
                 ip,
                 user_agent,
-                detail: serde_json::json!({}),
+                detail: if passkey {
+                    serde_json::json!({"method":"passkey"})
+                } else {
+                    serde_json::json!({})
+                },
             },
         )
         .await
-        .map_err(db_error)?;
-        txn.commit().await.map_err(db_error)?;
+        .map_err(session_create_error)?;
         Ok((token, session.id))
     }
 

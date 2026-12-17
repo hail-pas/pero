@@ -30,6 +30,7 @@ tokio = { workspace = true, features = ["full"] }
 tower-http = { workspace = true, features = ["limit", "fs"] }
 
 jsonwebtoken.workspace = true
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
 url.workspace = true
 uuid.workspace = true
 time.workspace = true

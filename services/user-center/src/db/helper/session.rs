@@ -1,6 +1,7 @@
 use ipnetwork::IpNetwork;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set, sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    sea_query::Expr,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -90,6 +91,7 @@ pub async fn touch_last_seen_after<C: ConnectionTrait>(
     sso_sessions::Entity::update_many()
         .col_expr(sso_sessions::Column::LastSeenAt, Expr::value(now))
         .filter(sso_sessions::Column::Id.eq(id))
+        .filter(sso_sessions::Column::ExpiresAt.gt(now))
         .filter(sso_sessions::Column::RevokedAt.is_null())
         .filter(
             sso_sessions::Column::LastSeenAt
@@ -151,6 +153,17 @@ pub fn valid_query(
             sso_sessions::Column::LastSeenAt
                 .gt(now - time::Duration::seconds(idle_ttl_seconds as i64)),
         )
+}
+
+/// Device sessions have no browser credential and end with their only app session.
+pub fn listed_for_user(user: Uuid, idle_ttl_seconds: u64) -> sea_orm::Select<sso_sessions::Entity> {
+    valid_query(OffsetDateTime::now_utc(), idle_ttl_seconds)
+        .filter(sso_sessions::Column::UserId.eq(user))
+        .filter(sea_orm::Condition::any()
+            .add(sso_sessions::Column::SessionKind.eq("browser"))
+            .add(Expr::cust("EXISTS (SELECT 1 FROM app_sessions a WHERE a.sso_session_id=sso_sessions.id AND a.revoked_at IS NULL)")))
+        .order_by_desc(sso_sessions::Column::CreatedAt)
+        .order_by_desc(sso_sessions::Column::Id)
 }
 
 /// Called after the user policy lock; keep revocation from racing a credential write.

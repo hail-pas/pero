@@ -43,6 +43,8 @@ pub async fn gate(
         let primary_login = matches!(
             path,
             "/sso/login"
+                | "/sso/passkey/start"
+                | "/sso/passkey/finish"
                 | "/account/login"
                 | "/sso/select-account"
                 | "/sso/error"
@@ -63,7 +65,7 @@ pub async fn gate(
             .into_response();
         }
         // Contact verification handles its own challenge so it can carry over the submitted nonce.
-        if path.starts_with("/account/")
+        if (path.starts_with("/account/") || path == "/device")
             && !security
             && !primary_login
             && path != "/account/profile/verify-contact"
@@ -138,6 +140,7 @@ pub(super) fn reauth_return_to(path: &str) -> Option<&str> {
         "/account/profile/change-email" | "/account/profile/change-phone" => {
             Some("/account/profile")
         }
+        "/account/passkeys" => Some("/account/security"),
         "/account/close" => Some("/account/applications"),
         _ if path.starts_with("/account/applications/") && path.ends_with("/mfa") => {
             Some("/account/applications")

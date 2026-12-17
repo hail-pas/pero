@@ -51,6 +51,10 @@ pub fn routes() -> Router<crate::state::app::AppState> {
         .route_layer(axum::middleware::from_fn(no_store))
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
+        .route(
+            "/oauth2/device_authorization",
+            post(token::device_authorization),
+        )
         .route("/oauth2/token", post(token::token))
         .route("/oauth2/introspect", post(token_management::introspect))
         .route("/oauth2/revoke", post(token_management::revoke))

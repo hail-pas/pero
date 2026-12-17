@@ -183,9 +183,18 @@ pub async fn post(
         }
     };
 
+    complete(&state, jar, pending, token).await
+}
+
+pub(super) async fn complete(
+    state: &AppState,
+    jar: CookieJar,
+    pending: Option<PendingLogin>,
+    token: String,
+) -> Response {
     let redirect = if let Some(pending) = pending {
         match authorization_resume_target(
-            &state,
+            state,
             &pending.request,
             None,
             Some(ContinuationSession::token(&token)),
@@ -196,7 +205,7 @@ pub async fn post(
     } else {
         "/account/applications".to_owned()
     };
-    crate::web::login_flow::finish_login(&state, jar, &token, &redirect).await
+    crate::web::login_flow::finish_login(state, jar, &token, &redirect).await
 }
 
 async fn render_login(
@@ -221,6 +230,7 @@ async fn render_login(
     state
         .web_security()
         .view_with_csrf(jar, "LoginView", |csrf_token| LoginView {
+            passkey_enabled: state.webauthn.is_some(),
             error,
             providers,
             csrf_token,

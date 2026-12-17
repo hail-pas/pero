@@ -154,6 +154,7 @@ pub async fn update(
     }
     if old.tenant_mode != input.tenant_mode && input.tenant_mode == "organization" {
         close_personal_admission(&txn, id).await?;
+        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,"UPDATE registration_policies SET first_login_auto_access=false, version=DEFAULT WHERE app_id=$1 AND first_login_auto_access",[id.into()])).await?;
     }
     // Never let old restricted grants silently come back after the application
     // has been made open or personal-only and is later restricted again.

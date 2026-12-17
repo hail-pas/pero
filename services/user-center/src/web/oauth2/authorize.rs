@@ -598,6 +598,7 @@ async fn resolve_authorization_inner(
             .map_err(|_| OAuthError::Unavailable)?
     };
     let mut first_access = false;
+    let mut public_policy = None;
     if !entitled && !app.system && interactive {
         let allows_organization_admission = if let Some(tenant) = tenant {
             let Some(space) = tenant_context::eligible(&state.db, session.user_id, app.id, tenant)
@@ -613,7 +614,13 @@ async fn resolve_authorization_inner(
         first_access = access::can_open_super_admin_access(&state.db, session.user_id, app.id)
             .await
             .map_err(|_| OAuthError::Unavailable)?;
-        if !first_access
+        if !first_access && (tenant.is_none() || !allows_organization_admission) {
+            public_policy = access::first_login_policy(&state.db, session.user_id, app.id)
+                .await
+                .map_err(|_| OAuthError::Unavailable)?;
+        }
+        if public_policy.is_none()
+            && !first_access
             && allows_organization_admission
             && app.organization_auto_access
             && oauth.ensure_app_access(&session, app.id).await?
@@ -627,15 +634,20 @@ async fn resolve_authorization_inner(
             };
         }
     }
-    if !entitled && !first_access {
+    if !entitled && !first_access && public_policy.is_none() {
         return super::access::redirect(state, jar.clone(), auth_request, session.id);
     }
 
     let choices = if !app.system && tenant.is_none() {
-        let choices =
-            tenant_context::authorization_choices(&state.db, session.user_id, app.id, first_access)
-                .await
-                .map_err(|_| OAuthError::Unavailable)?;
+        let choices = tenant_context::interactive_choices(
+            &state.db,
+            session.user_id,
+            app.id,
+            first_access,
+            public_policy.is_some(),
+        )
+        .await
+        .map_err(|_| OAuthError::Unavailable)?;
         if choices.is_empty() {
             return super::tenant::redirect(state, jar.clone(), auth_request.id, session.id);
         }
@@ -645,7 +657,8 @@ async fn resolve_authorization_inner(
     };
 
     // Without an app grant, only an MFA-verified session passes the app session check.
-    if !app_session_ready(state, session.id, auth_request.app_id).await? {
+    if public_policy.is_none() && !app_session_ready(state, session.id, auth_request.app_id).await?
+    {
         let enrolled = crate::service::security::mfa_enabled(&state.db, session.user_id)
             .await
             .map_err(|_| OAuthError::Unavailable)?;
@@ -672,6 +685,7 @@ async fn resolve_authorization_inner(
     };
     // prompt=consent 强制展示 consent 页面，忽略已有 consent 记录
     let force_consent = first_access
+        || public_policy.is_some()
         || crate::service::oauth::has_prompt(auth_request.prompt.as_deref(), "consent")
         || crate::service::app_session::needs_confirmation(
             &state.db,
@@ -717,7 +731,21 @@ async fn resolve_authorization_inner(
     {
         let cookies = state.cookie_factory();
         let req_cookie_name = cookies.auth_req_cookie_name();
+        let first = if let Some(policy) = public_policy {
+            let (client, _) = oauth.validate_pending_authorization(auth_request).await?;
+            Some(access::FirstLogin {
+                request: auth_request.id,
+                client: client.id,
+                client_version: client.token_version,
+                session: session.id,
+                tenant: auth_request.tenant_id.ok_or(OAuthError::Unavailable)?,
+                policy,
+            })
+        } else {
+            None
+        };
         let cookie_value = AuthReqCookieValue {
+            first,
             auth_request_id: auth_request.id,
             user_id: session.user_id,
             session_id: session.id,

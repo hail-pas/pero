@@ -161,6 +161,7 @@ pub async fn reset_password(
         "admin_password_reset",
     )
     .await?;
+    super::passkey::reset(&txn, user.id).await?;
     super::security::notify(&txn, &user, "admin_password_reset").await?;
     txn.commit().await?;
     Ok(())

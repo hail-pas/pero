@@ -6,9 +6,21 @@ Rust 身份认证中心，基于 Axum / SeaORM / Redis，提供 OAuth2 / OpenID 
 
 - **user-center** — 核心认证服务（OAuth2 授权、Token 签发、JWKS、用户管理）
 
+## 账户功能
+
+以下为当前可用功能。各设计文档开头列出了已实现的范围，后续方案仅供评审。
+
+| 模块 | 入口和能力 |
+| --- | --- |
+| [Passkey 无密码登录](docs/passkey-design.md) | 在账户安全中添加、重命名和移除通行密钥。支持账户和 OAuth 登录，沿用现有 MFA 策略 |
+| [站内消息中心](docs/inbox-design.md) | 顶栏铃铛打开 `/account/messages`，查看安全变更、组织邀请、审批结果和到期提醒 |
+| [应用门户增强](docs/application-portal-design.md) | “我的应用”支持收藏、最近打开和按名称、标识或描述搜索 |
+
+通行密钥使用 `sso.base_url` 确定 RP ID 和允许的浏览器来源。生产使用 HTTPS 域名。本机用与配置完全一致的 `http://localhost:8080` 打开 Rust 服务，避免混用 IP 或其他端口。浏览器需支持 WebAuthn JSON 转换接口。找回密码或管理员重置密码会移除现有通行密钥，本人正常改密保留。移除通行密钥会退出全部设备。HTTPS 通知网关需识别 `passkey_added`、`passkey_removed`。
+
 ## 依赖
 
-- Rust 1.100+ (edition 2024)
+- Rust 1.100.1+ (edition 2024)
 - PostgreSQL 18+（schema 使用 `uuidv7()`）
 - Redis
 - Node.js 24.11+ / pnpm 11.25（构建 React 前端）；部署初始化需 Python 3
@@ -38,13 +50,13 @@ UI 源码与公共资源位于 `frontend/`。本地配置示例让 Rust 服务�
 
 ## 初始化与配置
 
-已有本地数据库、Redis、密钥及 `services/user-center/config/local.toml` 配置并完成迁移和 bootstrap 后，可在仓库根目录执行 `make dev`。命令构建前端并启动 user-center，默认通过 `http://127.0.0.1:8080` 查看，按 Ctrl+C 停止；数据库和 Redis 使用本地配置中的地址。此命令只监听本机回环地址，不重复初始化数据。
+已有本地数据库、Redis、密钥及 `services/user-center/config/local.toml` 配置并完成迁移和 bootstrap 后，可在仓库根目录执行 `make dev`。命令构建前端并启动 user-center，默认通过 `http://localhost:8080` 查看，按 Ctrl+C 停止；数据库和 Redis 使用本地配置中的地址。此命令只监听本机回环地址，不重复初始化数据。
 
 GitHub Actions 在 `main` 检查通过后构建 Linux amd64 镜像，并通过 SSH 发布到阿里云 ECS 上的 Docker Compose。[自动发布配置](deploy/pero/README.md#github-actions-自动发布) · [手动部署和回退](deploy/pero/README.md)
 
 本地开发、发布和 CI 的脚本清单见 [脚本说明](scripts/README.md)。
 
-首次部署使用空库。bootstrap 执行唯一的初始迁移 `001_init.sql`，通过结构验收后创建本地身份源、签名密钥和首个超级管理员。服务启动和独立迁移工具共用同一迁移器。服务在监听端口前核对迁移历史与校验和，执行待应用迁移并完成验收。开发库校验和不匹配时的处理步骤见 [数据库迁移与失败恢复](docs/database-migrations.md)。
+首次部署使用空库。bootstrap 依序执行 `001_init.sql` 和 `002_account_portal_and_oauth_grants.sql`，通过结构验收后创建本地身份源、签名密钥和首个超级管理员。服务启动和独立迁移工具共用同一迁移器。服务在监听端口前核对迁移历史与校验和，执行待应用迁移并完成验收。开发库校验和不匹配时的处理步骤见 [数据库迁移与失败恢复](docs/database-migrations.md)。
 
 配置 `notification.smtp`、`notification.sms`（Twilio）或 HTTPS 网关后，服务将通知加密入库，由后台任务投递。数据库连接使用的 `app.encrypt_key` 必须保持一致。渠道配置、失败处理和重试规则见 [应用接入与运维](docs/application-portal-and-delivery.md)。
 
@@ -56,7 +68,7 @@ OAuth 客户端密钥始终由服务端生成 256 位随机值，并以 SHA-256 
 
 前端位于 `frontend/`，使用 React + TypeScript + Vite、[Minimal Free](https://github.com/minimal-ui-kit/material-kit-react) MIT 主题和 MUI。首页、个人中心、Dash 管理、认证/授权/退出均由同一个前端实现。Minimal 许可保留于 `frontend/LICENSE.minimal.md`。首页、认证页和工作空间顶部提供中英文切换，默认跟随浏览器，选择后会记住语言；切换时保留当前页面与未提交表单。
 
-开发时先启动 Rust 服务，再执行 `cd frontend && pnpm dev`，访问 `http://127.0.0.1:3039`；默认代理到 `http://127.0.0.1:8080`，可通过 `PERO_API_ORIGIN` 指定后端。生产构建使用 `bash scripts/build-frontend.sh`；Docker 自动构建前端并复制产物。`[frontend].static_dir` 指向构建产物，默认 `ui/static`，资源前缀固定为 `/static`。配置按 `default.toml` → 运行环境配置（`local.toml` 或 `production.toml`）→ `PERO__` 环境变量顺序覆盖；公开默认文件包含通用参数，环境配置只填写必要的地址、凭据和覆盖项，`bootstrap.toml` 仅用于首次初始化。日志格式使用 `[log].format`。
+开发时先启动 Rust 服务，再执行 `cd frontend && pnpm dev`，访问 `http://127.0.0.1:3039`。测试通行密钥时请直接打开与 `sso.base_url` 一致的服务地址。开发服务器默认代理到 `http://127.0.0.1:8080`，可通过 `PERO_API_ORIGIN` 指定后端。生产构建使用 `bash scripts/build-frontend.sh`；Docker 自动构建前端并复制产物。`[frontend].static_dir` 指向构建产物，默认 `ui/static`，资源前缀固定为 `/static`。配置按 `default.toml` → 运行环境配置（`local.toml` 或 `production.toml`）→ `PERO__` 环境变量顺序覆盖；公开默认文件包含通用参数，环境配置只填写必要的地址、凭据和覆盖项，`bootstrap.toml` 仅用于首次初始化。日志格式使用 `[log].format`。
 
 管理列表保留服务端创建时间顺序与分页，不提供仅排序当前页的名称排序。
 
@@ -213,7 +225,7 @@ bootstrap 在创建首个管理员账号时写入 `super_admin` 角色。后台�
 
 Revocation 接受本客户端的 Access Token 或 Refresh Token，撤销令牌对应的 RP 会话、关联刷新令牌，以及同一客户端、SSO 会话和租户下的待用授权码。应用访问资格、SSO 会话和其他 RP 会话继续有效。未知、已撤销或属于其他客户端的令牌通常统一返回 HTTP 200。仍处于有效会话中的轮换旧令牌也可用于发起主动撤销。
 
-有效 Access Token 的 introspection 响应返回两个布尔值。`is_superadmin` 表示用户当前持有 `super_admin` 平台角色，`mfa_verified` 表示当前 SSO 会话已完成 MFA。业务端可根据 `is_superadmin` 映射本系统角色，撤销中心角色后下一次在线校验即生效。此前只检查 `is_superadmin` 来授权超级管理员操作的业务端，需要同时检查 `mfa_verified`，以保留原有的 MFA 门禁。用户资料声明复用 scope 策略，`profile` 才返回 `preferred_username`、`name`、`picture`。旧令牌没有 `profile` 时需重新授权才能取得用户名和头像。
+有效用户 Access Token 的 introspection 响应返回两个布尔值。服务令牌使用独立的 `principal_type=service`，不返回用户角色和 MFA 字段。`is_superadmin` 表示用户当前持有 `super_admin` 平台角色，`mfa_verified` 表示当前 SSO 会话已完成 MFA。业务端可根据 `is_superadmin` 映射本系统角色，撤销中心角色后下一次在线校验即生效。此前只检查 `is_superadmin` 来授权超级管理员操作的业务端，需要同时检查 `mfa_verified`，以保留原有的 MFA 门禁。用户资料声明复用 scope 策略，`profile` 才返回 `preferred_username`、`name`、`picture`。旧令牌没有 `profile` 时需重新授权才能取得用户名和头像。
 
 已完成 MFA 的会话还返回 `mfa_verified_at`（最近一次成功验证的 Unix 秒时间戳）和 `mfa_valid_for_seconds`（从验证时起的有效时长，取 `sso.mfa_max_age_seconds` 的配置值）。未完成 MFA 时两者均为 `null`。需要近期 MFA 的操作应在令牌有效、业务权限通过的前提下检查 `当前 Unix 秒 < mfa_verified_at + mfa_valid_for_seconds`。应用可按操作采用更短的时限。超过时限的会话仍有历史验证记录，`mfa_verified` 仍为 `true`。
 
@@ -277,3 +289,11 @@ Revocation 接受本客户端的 Access Token 或 Refresh Token，撤销令牌�
 ## 可运行的租户业务应用接入模板
 
 查看 [examples/tenant-app](examples/tenant-app/README.md)，包含 OIDC BFF 登录、租户切换、Token 在线撤销、SSO 退出、账户及成员同步和全量对账。
+
+## 服务认证、设备登录与首次准入
+
+以下能力随 `002_account_portal_and_oauth_grants.sql` 提供，现有客户端和应用默认保持原有授权方式。超级管理员可在应用详情创建服务客户端并授予 `svc.` 权限。设备客户端从 Discovery 获取 `device_authorization_endpoint`，用户在 `/device` 确认短码。公开开通由应用注册策略单独启用，只在用户首次明确同意时创建个人准入资格。
+
+- [Client Credentials 与服务身份](docs/client-credentials-design.md)
+- [设备授权与扫码登录（RFC 8628）](docs/device-authorization-design.md)
+- [公开应用首次登录自动开通](docs/registration-invitation-design.md#公开应用首次登录自动开通)

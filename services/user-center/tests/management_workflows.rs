@@ -5054,6 +5054,7 @@ async fn account_sync_configuration_and_snapshot_require_app_authority() {
             &delegated,
             f.client,
             user_center::service::client::ClientInput {
+                service_introspection_enabled: None,
                 client_type: current.r#type,
                 secret: String::new(),
                 name: current.name,
@@ -6126,5 +6127,343 @@ async fn direct_grant_after_expiry_does_not_approve_an_old_renewal() {
     assert!(row.try_get::<bool>("", "undecided").unwrap());
     assert!(row.try_get::<bool>("", "closed_at_expiry").unwrap());
     assert_eq!(row.try_get::<String>("", "direct_source").unwrap(), "admin");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn extended_grants_are_isolated_and_single_use() {
+    let f = Fixture::new().await;
+    let key = user_center::db::helper::signing_key::find_active_signing_key(&f.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    user_center::db::crypto_expr::update_signing_key_private_key(
+        &f.state.db,
+        include_str!("../../../tests/fixtures/rsa-private.pem"),
+        key.key.id,
+    )
+    .await
+    .unwrap();
+    let router = user_center::router::build(f.state.clone());
+    let machine = Uuid::now_v7().to_string();
+    let actor = database::management_actor(&f.state.db).await;
+    let secret = user_center::service::client::create(
+        &f.state.db,
+        &actor,
+        f.app,
+        &machine,
+        user_center::service::client::ClientInput {
+            client_type: user_center::db::enums::OauthClientType::Confidential,
+            service_introspection_enabled: None,
+            secret: String::new(),
+            name: None,
+            login_uri: None,
+            redirect_uris: vec![],
+            post_logout_redirect_uris: vec![],
+            scopes: vec!["svc.test.read".into()],
+            grant_types: vec!["client_credentials".into()],
+            require_pkce: false,
+            access_token_ttl: 300,
+            refresh_token_ttl: 7200,
+            id_token_ttl: 7200,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let machine_form = [
+        ("client_id", machine.as_str()),
+        ("client_secret", secret.as_str()),
+        ("grant_type", "client_credentials"),
+        ("scope", "svc.test.read"),
+    ];
+    for id in [machine.as_str(), "unknown-client"] {
+        let form = [
+            ("client_id", id),
+            ("client_secret", "invalid"),
+            machine_form[2],
+        ];
+        let (status, error, headers) = call(&router, "", "/api/oauth2/token", Some(&form)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers.contains_key("www-authenticate"));
+        assert_eq!(error["error"], "invalid_client");
+        assert_eq!(error["error_description"], "Client authentication failed");
+    }
+    let (status, tokens, _) = call(&router, "", "/api/oauth2/token", Some(&machine_form)).await;
+    assert_eq!(status, 200, "{tokens}");
+    assert!(tokens.get("refresh_token").is_none() && tokens.get("id_token").is_none());
+    let inspect = [
+        machine_form[0],
+        machine_form[1],
+        ("token", tokens["access_token"].as_str().unwrap()),
+    ];
+    let (_, claims, _) = call(&router, "", "/api/oauth2/introspect", Some(&inspect)).await;
+    let owner = f.client.to_string();
+    let service_check = [
+        ("client_id", owner.as_str()),
+        ("client_secret", f.secret.as_str()),
+        inspect[2],
+    ];
+    assert_eq!(
+        call(&router, "", "/api/oauth2/introspect", Some(&service_check))
+            .await
+            .1["active"],
+        false
+    );
+    f.sql(
+        "UPDATE oauth_clients SET service_introspection_enabled=true WHERE id=$1",
+        vec![f.client.into()],
+    )
+    .await;
+    assert_eq!(
+        call(&router, "", "/api/oauth2/introspect", Some(&service_check))
+            .await
+            .1["active"],
+        true
+    );
+    assert_eq!(claims["principal_type"], "service", "{claims}");
+    assert!(claims.get("tenant_id").is_none());
+    assert_eq!(
+        call(&router, "", "/api/oauth2/revoke", Some(&inspect))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(&router, "", "/api/oauth2/introspect", Some(&inspect))
+            .await
+            .1["active"],
+        false
+    );
+    let grant = "urn:ietf:params:oauth:grant-type:device_code";
+    f.sql("INSERT INTO oauth_clients(app_id,identifier,type,redirect_uris,grant_types) VALUES($1,'console','public','{}',ARRAY[$2::text,'refresh_token']::citext[])",vec![f.app.into(),grant.into()]).await;
+    f.sql("INSERT INTO registration_policies(app_id,mode,approval_required,first_login_auto_access) VALUES($1,'self_service',false,true)",vec![f.app.into()]).await;
+    f.state
+        .db
+        .execute_unprepared(
+            "UPDATE apps SET tenant_mode='both',organization_auto_access=true;
+         INSERT INTO tenants(kind,name) VALUES('organization','Team');
+         INSERT INTO tenant_members(tenant_id,user_id,role)
+         SELECT t.id,u.id,'member' FROM tenants t CROSS JOIN users u
+         WHERE t.kind='organization' AND u.username='workflow_user';
+         UPDATE registration_policies SET emergency_stop=true WHERE app_id IS NULL;",
+        )
+        .await
+        .unwrap();
+    let (cookies, csrf, _, _) = f.login(f.user).await;
+    let (status, start, _) = call(
+        &router,
+        "",
+        "/api/oauth2/device_authorization",
+        Some(&[("client_id", "console")]),
+    )
+    .await;
+    assert_eq!(status, 200, "{start}");
+    let poll = [
+        ("client_id", "console"),
+        ("grant_type", grant),
+        ("device_code", start["device_code"].as_str().unwrap()),
+    ];
+    let token = "/api/oauth2/token";
+    assert_eq!(
+        call(&router, "", token, Some(&poll)).await.1["error"],
+        "slow_down"
+    );
+    f.sql(
+        "UPDATE device_authorizations SET next_poll_at=now()",
+        vec![],
+    )
+    .await;
+    // Two simultaneous polls must serialize on the same pending request.
+    let (first, second) = tokio::join!(
+        call(&router, "", token, Some(&poll)),
+        call(&router, "", token, Some(&poll))
+    );
+    let errors = [&first.1["error"], &second.1["error"]];
+    assert!(errors.iter().any(|&e| e == "authorization_pending"));
+    assert!(errors.iter().any(|&e| e == "slow_down"));
+    let lookup = [
+        ("action", "lookup"),
+        ("csrf_token", &csrf),
+        ("user_code", start["user_code"].as_str().unwrap()),
+    ];
+    let (_, paused, _) = call(&router, &cookies, "/device", Some(&lookup)).await;
+    assert_eq!(paused["data"]["preview"]["choices"], json!([]));
+    f.sql(
+        "UPDATE registration_policies SET emergency_stop=false WHERE app_id IS NULL",
+        vec![],
+    )
+    .await;
+    let (_, page, _) = call(&router, &cookies, "/device", Some(&lookup)).await;
+    let preview = &page["data"]["preview"];
+    assert_eq!(preview["first_login"], true, "{page}");
+    assert_eq!(preview["choices"][0]["kind"], "personal");
+    assert_eq!(preview["choices"][1]["kind"], "organization");
+    assert_eq!(preview["allows_refresh"], true);
+    let decision = [
+        ("action", "allow"),
+        ("csrf_token", &csrf),
+        ("token", preview["token"].as_str().unwrap()),
+        ("tenant_id", preview["choices"][0]["id"].as_str().unwrap()),
+    ];
+    let (_, approved, _) = call(&router, &cookies, "/device", Some(&decision)).await;
+    assert_eq!(approved["data"]["result"], "allow", "{approved}");
+    f.sql(
+        "UPDATE device_authorizations SET next_poll_at=now()",
+        vec![],
+    )
+    .await;
+    let (a, b) = tokio::join!(
+        call(&router, "", token, Some(&poll)),
+        call(&router, "", token, Some(&poll))
+    );
+    let ((status, result, _), (_, retry, _)) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(retry["error"], "invalid_grant");
+    assert_eq!(status, 200, "{result}");
+    assert!(result["id_token"].is_string());
+    assert_eq!(
+        call(&router, "", token, Some(&poll)).await.1["error"],
+        "invalid_grant"
+    );
+    let user_token = result["access_token"].as_str().unwrap();
+    let owner = f.client.to_string();
+    let backend = [
+        ("client_id", owner.as_str()),
+        ("client_secret", f.secret.as_str()),
+        ("token", user_token),
+    ];
+    let (_, device_claims, _) = call(&router, "", "/api/oauth2/introspect", Some(&backend)).await;
+    assert_eq!(device_claims["active"], true, "{device_claims}");
+    assert_eq!(device_claims["sub"], f.user.to_string());
+    assert_eq!(
+        call(
+            &router,
+            "",
+            "/api/oauth2/introspect",
+            Some(&[inspect[0], inspect[1], ("token", user_token)])
+        )
+        .await
+        .1["active"],
+        false
+    );
+    let rt = result["refresh_token"].as_str().unwrap();
+    let rotation = [
+        poll[0],
+        ("grant_type", "refresh_token"),
+        ("refresh_token", rt),
+    ];
+    assert_eq!(call(&router, "", token, Some(&rotation)).await.0, 200);
+    let sessions = "/account/sessions";
+    let (_, before, _) = call(&router, &cookies, sessions, None).await;
+    assert_eq!(before["data"]["rows"].as_array().unwrap().len(), 2);
+    let revoke = [poll[0], ("token", user_token)];
+    assert_eq!(
+        call(&router, "", "/api/oauth2/revoke", Some(&revoke))
+            .await
+            .0,
+        200
+    );
+    let (_, after, _) = call(&router, &cookies, sessions, None).await;
+    let rows = after["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["current"], true);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn public_first_login_requires_current_interactive_consent() {
+    let f = Fixture::new().await;
+    let (admin, admin_csrf) = f.admin_login().await;
+    let (cookies, csrf, _, _) = f.login(f.user).await;
+    let router = user_center::router::build(f.state.clone());
+    let (_, saved, _) = call(
+        &router,
+        &admin,
+        "/dashboard/registration",
+        Some(&[
+            ("csrf_token", &admin_csrf),
+            ("app", &f.app.to_string()),
+            ("mode", "self_service"),
+            ("domains", "example.test"),
+            ("first_login_auto_access", "true"),
+            ("version", "1"),
+        ]),
+    )
+    .await;
+    assert_eq!(saved["code"], 0, "{saved}");
+    // An expired application is already closed even before the cleanup worker runs.
+    f.sql(
+        "INSERT INTO application_access_requests(id,user_id,app_id,created_at,requested_until)
+         VALUES(uuidv7(),$1,$2,now()-interval '2 days',now()-interval '1 day')",
+        vec![f.user.into(), f.app.into()],
+    )
+    .await;
+    let path = format!(
+        "/oauth2/authorize?client_id={}&redirect_uri=https%3A%2F%2Fclient.example.test%2Fcallback&response_type=code&scope=openid",
+        f.client
+    );
+    let (_, silent, _) = call(&router, &cookies, &format!("{path}&prompt=none"), None).await;
+    assert!(
+        silent["redirect"]
+            .as_str()
+            .unwrap()
+            .contains("access_denied")
+    );
+    for action in ["deny", "stale", "allow"] {
+        let (_, start, headers) = call(&router, &cookies, &path, None).await;
+        assert_eq!(start["redirect"], "/sso/consent", "{start}");
+        let extra = headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let jar = format!("{cookies}; {extra}");
+        let (_, preview, _) = call(&router, &jar, "/sso/consent", None).await;
+        assert_eq!(preview["data"]["first_login"], true, "{preview}");
+        assert_eq!(preview["data"]["app_name"], "Before");
+        if action == "stale" {
+            f.sql(
+                "UPDATE registration_policies SET version=DEFAULT WHERE app_id=$1",
+                vec![f.app.into()],
+            )
+            .await;
+        }
+        let (_, result, _) = call(
+            &router,
+            &jar,
+            "/sso/consent",
+            Some(&[
+                ("action", if action == "deny" { "deny" } else { "allow" }),
+                ("csrf_token", &csrf),
+                (
+                    "request_token",
+                    preview["data"]["request_token"].as_str().unwrap(),
+                ),
+            ]),
+        )
+        .await;
+        let grant = user_center::service::access::active_app_access(&f.state.db, f.user, f.app)
+            .await
+            .unwrap();
+        if action == "allow" {
+            assert!(
+                result["redirect"].as_str().unwrap().contains("code="),
+                "{result}"
+            );
+            assert_eq!(
+                grant.unwrap().direct_source.as_deref(),
+                Some("self_service")
+            );
+        } else {
+            assert!(grant.is_none());
+        }
+    }
     f.cleanup().await;
 }
