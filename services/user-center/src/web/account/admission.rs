@@ -1,4 +1,5 @@
 use super::{dto::AccountLayout, security::AccountContext};
+use crate::service::portal;
 use crate::{
     service::{application_request, enrollment, tenant},
     state::app::AppState,
@@ -10,93 +11,48 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{DbBackend, FromQueryResult, Statement};
 use serde::Deserialize;
 use uuid::Uuid;
-#[derive(serde::Serialize, FromQueryResult)]
-struct AppRow {
-    access: Option<serde_json::Value>,
-    id: Uuid,
-    name: String,
-    status: Option<String>,
-    organization_admission: bool,
-    organization_only: bool,
-    self_service_open: bool,
-    opens_immediately: bool,
-    #[serde(skip)]
-    domains: Vec<String>,
-    #[sea_orm(skip)]
-    admission_error: Option<&'static str>,
-    request_id: Option<Uuid>,
-    request_status: Option<String>,
-    request_reason: Option<String>,
-    code: String,
-    description: Option<String>,
-    homepage_url: Option<String>,
-    logo_url: Option<String>,
-    favorite: bool,
-    #[serde(with = "time::serde::rfc3339::option")]
-    last_opened_at: Option<time::OffsetDateTime>,
-    require_mfa: bool,
-}
-pub async fn get(
+pub(crate) async fn get(
     State(state): State<AppState>,
     jar: CookieJar,
     account: AccountContext,
+    Query(query): Query<portal::Query>,
 ) -> Response {
-    let access_mode = application_request::ACCESS_MODE_SQL;
-    let rows = AppRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        format!("SELECT pero_access_summary(u,false) AS access,a.id,a.name,a.code,a.description,a.homepage_url,a.logo_url,
-            a.tenant_mode='organization' AS organization_only,
-            admission.mode<>'managed' AND NOT platform.emergency_stop AS self_service_open,
-            admission.mode='open' AS opens_immediately,
-            COALESCE(p.domains, platform.domains) AS domains,
-            request.id AS request_id, request.status AS request_status, request.reason AS request_reason,
-            pref.favorited_at IS NOT NULL AS favorite,
-            CASE WHEN pref.last_opened_at > now()-interval '30 days' THEN pref.last_opened_at END AS last_opened_at,
-            COALESCE(u.require_mfa,false) AS require_mfa,
-            COALESCE(u.admission_origin='organization',false) AS organization_admission,
-            CASE WHEN u.admission_origin<>'none' THEN u.status::text END AS status
-            FROM apps a
-            JOIN registration_policies platform ON platform.app_id IS NULL
-            LEFT JOIN registration_policies p ON p.app_id=a.id
-            CROSS JOIN LATERAL (SELECT {access_mode} AS mode) admission
-            LEFT JOIN effective_user_app_access u ON u.app_id=a.id AND u.user_id=$1
-            LEFT JOIN user_portal_apps pref ON pref.user_id=$1 AND pref.app_id=a.id AND u.status='active'
-            LEFT JOIN current_app_requests request ON request.user_id=$1 AND request.app_id=a.id
-            WHERE NOT a.system AND a.status='active' ORDER BY a.name"),
-        [account.user.id.into()],
-    ))
-    .all(&state.db)
-    .await;
-    match rows {
-        Ok(mut rows) => {
-            for app in &mut rows {
-                if app.self_service_open && !app.organization_only {
-                    app.admission_error =
-                        application_request::check_email_domain(&app.domains, &account.user).err();
-                    app.self_service_open = app.admission_error.is_none();
-                }
-            }
-            let mfa_enabled =
-                match crate::service::security::mfa_enabled(&state.db, account.user.id).await {
-                    Ok(v) => v,
-                    Err(e) => return util::dependency_error(e),
-                };
-            let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
-            let layout = match AccountLayout::from_user(&state.db, &account.user).await {
-                Ok(layout) => layout,
-                Err(error) => return util::dependency_error(error),
-            };
-            util::view_response(
-                "AdmissionView",
-                serde_json::json!({"layout":layout,"csrf_token":csrf_token,"rows":rows,"mfa_enabled":mfa_enabled,"username":account.user.username}),
-                jar,
-            )
-        }
-        Err(e) => util::dependency_error(e),
+    let catalogue = match portal::catalogue(&state.db, &account.user, query).await {
+        Ok(data) => data,
+        Err(e) => return util::management_response(Err(e)),
+    };
+    let layout = match AccountLayout::from_user(&state.db, &account.user).await {
+        Ok(data) => data,
+        Err(e) => return util::dependency_error(e),
+    };
+    let mfa_enabled = match crate::service::security::mfa_enabled(&state.db, account.user.id).await
+    {
+        Ok(enabled) => enabled,
+        Err(e) => return util::dependency_error(e),
+    };
+    #[derive(serde::Serialize)]
+    struct AdmissionView {
+        layout: AccountLayout,
+        csrf_token: String,
+        mfa_enabled: bool,
+        username: String,
+        #[serde(flatten)]
+        catalogue: portal::Catalogue,
     }
+    let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
+    util::view_response(
+        "AdmissionView",
+        AdmissionView {
+            layout,
+            csrf_token,
+            mfa_enabled,
+            username: account.user.username,
+            catalogue,
+        },
+        jar,
+    )
 }
 
 pub async fn requests(
@@ -104,15 +60,40 @@ pub async fn requests(
     jar: CookieJar,
     account: AccountContext,
     Query(query): Query<enrollment::ListQuery>,
+    Query(target): Query<RequestTarget>,
 ) -> Response {
-    let (progress, applications, invitations) = match tokio::try_join!(
-        enrollment::list(&state.db, &query, Some(&account.user)),
-        application_request::for_applicant(&state.db, account.user.id),
-        tenant::received_invitations(&state.db, &account.user),
-    ) {
+    let records = match (target.request, target.invitation) {
+        (Some(_), Some(_)) => {
+            return util::management_response(Err(crate::service::ManagementError::Invalid(
+                "invalid_request",
+            )));
+        }
+        (Some(id), None) => {
+            application_request::for_applicant(&state.db, account.user.id, Some(id))
+                .await
+                .map(|rows| (None, rows, vec![]))
+        }
+        (None, Some(id)) => tenant::received_invitations(&state.db, &account.user, Some(id))
+            .await
+            .map(|rows| (None, vec![], rows)),
+        (None, None) => tokio::try_join!(
+            enrollment::list(&state.db, &query, Some(&account.user)),
+            application_request::for_applicant(&state.db, account.user.id, None),
+            tenant::received_invitations(&state.db, &account.user, None),
+        )
+        .map(|(progress, applications, invitations)| (Some(progress), applications, invitations)),
+    };
+    let (progress, applications, invitations) = match records {
         Ok(data) => data,
         Err(error) => return util::management_response(Err(error)),
     };
+    // Keep the legacy ProgressList shape when direct links are opened by cached pages.
+    let progress = progress.unwrap_or(enrollment::ProgressList {
+        rows: vec![],
+        page: 1,
+        total_pages: 1,
+        pending_count: 0,
+    });
     let layout = match AccountLayout::from_user(&state.db, &account.user).await {
         Ok(layout) => layout,
         Err(error) => return util::dependency_error(error),
@@ -121,13 +102,20 @@ pub async fn requests(
     util::view_response(
         "AccountRequestsView",
         serde_json::json!({"layout":layout,"csrf_token":csrf_token,"progress":progress,
-            "applications":applications,"invitations":invitations}),
+            "target_id":target.request.or(target.invitation),"applications":applications,"invitations":invitations}),
         jar,
     )
 }
 
 #[derive(Deserialize)]
+pub struct RequestTarget {
+    request: Option<Uuid>,
+    invitation: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
 pub struct Action {
+    reminder_id: Option<Uuid>,
     #[serde(default)]
     requested_until: String,
     #[serde(default)]
@@ -150,7 +138,17 @@ pub async fn app(
     if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
         return e;
     }
-    let result = match f.action.as_str() {
+    // Distinct commands prevent legacy servers from ignoring the reminder guard.
+    let action = match f.action.strip_prefix("reminder_") {
+        Some(operation @ ("join" | "renew" | "direct")) if f.reminder_id.is_some() => operation,
+        Some(_) => {
+            return util::management_response(Err(crate::service::ManagementError::Invalid(
+                "invalid_request",
+            )));
+        }
+        None => f.action.as_str(),
+    };
+    let result = match action {
         "leave" => crate::service::account_security::leave_app(&state, &account.session, id).await,
         "join" | "renew" | "direct" => match crate::service::access::deadline(&f.requested_until) {
             Ok(until) => application_request::submit_term(
@@ -158,9 +156,10 @@ pub async fn app(
                 &account.session,
                 id,
                 application_request::RequestTerm {
+                    reminder_id: f.reminder_id,
                     until,
-                    renew: f.action == "renew",
-                    independent: f.action == "direct",
+                    renew: action == "renew",
+                    independent: action == "direct",
                     note: &f.request_note,
                 },
             )
@@ -252,58 +251,71 @@ pub async fn mfa(
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preference {
+    action: String,
+    csrf_token: String,
+    tenant_id: Option<Uuid>,
+}
+
 pub async fn preferences(
     State(state): State<AppState>,
     jar: CookieJar,
     account: AccountContext,
     Path(id): Path<Uuid>,
-    Form(f): Form<Action>,
+    Form(f): Form<Preference>,
 ) -> Response {
-    use sea_orm::ConnectionTrait;
     if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
         return e;
     }
-    if !matches!(f.action.as_str(), "favorite" | "unfavorite" | "open") {
-        return util::management_response(Err(crate::service::ManagementError::Invalid(
-            "invalid_request",
-        )));
+    util::management_response(
+        portal::preference(&state, &account.session, id, &f.action, f.tenant_id).await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    csrf_token: String,
+    tenant_id: Option<Uuid>,
+    #[serde(default)]
+    remember: bool,
+}
+
+pub async fn open(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    account: AccountContext,
+    Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
+    Form(f): Form<Open>,
+) -> Response {
+    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
+        return e;
     }
-    // Keep unfavorite idempotent without inserting an empty preference.
-    let change = if f.action == "unfavorite" {
-        "MERGE INTO user_portal_apps p USING eligible e
-         ON p.user_id=e.user_id AND p.app_id=e.app_id
-         WHEN MATCHED AND p.last_opened_at IS NULL THEN DELETE
-         WHEN MATCHED THEN UPDATE SET favorited_at=NULL"
-    } else {
-        "INSERT INTO user_portal_apps(user_id,app_id,favorited_at,last_opened_at)
-         SELECT user_id,app_id,CASE WHEN $3='favorite' THEN now() END,CASE WHEN $3='open' THEN now() END
-         FROM eligible
-         ON CONFLICT (user_id,app_id) DO UPDATE SET
-           favorited_at=COALESCE(excluded.favorited_at,user_portal_apps.favorited_at),
-           last_opened_at=COALESCE(excluded.last_opened_at,user_portal_apps.last_opened_at)"
-    };
-    let sql = format!(
-        "WITH eligible AS (
-         SELECT u.user_id,a.id AS app_id
-         FROM apps a JOIN effective_user_app_access u ON a.id=u.app_id
-         WHERE u.user_id=$1 AND a.id=$2 AND NOT a.system AND a.status='active' AND u.status='active'
-            AND ($3<>'open' OR a.homepage_url IS NOT NULL)
-         FOR SHARE OF a,u
-         ), changed AS ({change}) SELECT 1 FROM eligible"
-    );
-    let result = state
-        .db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            [account.user.id.into(), id.into(), f.action.into()],
-        ))
-        .await;
-    match result {
-        Ok(None) => {
-            util::management_response(Err(crate::service::ManagementError::Invalid("not_found")))
+    match portal::open(&state, &account.session, id, f.tenant_id, f.remember).await {
+        Ok(url) => Redirect::to(&url).into_response(),
+        Err(error)
+            if headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("text/html")) =>
+        {
+            let code = match error {
+                crate::service::ManagementError::Invalid("portal_space_changed") => {
+                    "portal_space_changed"
+                }
+                crate::service::ManagementError::Invalid("portal_entry_unavailable") => {
+                    "portal_entry_unavailable"
+                }
+                _ => "portal_open_failed",
+            };
+            Redirect::to(&format!(
+                "/account/applications?app={id}&launch_error={code}"
+            ))
+            .into_response()
         }
-        Ok(_) => pero_api_axum::json_ok(),
-        Err(e) => util::dependency_error(e),
+        Err(e) => util::management_response(Err(e)),
     }
 }

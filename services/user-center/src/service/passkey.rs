@@ -2,7 +2,7 @@
 use super::{ManagementError as Error, account_security, security, session::SessionService};
 use crate::{
     config::SsoConfig,
-    db::entity::users,
+    db::entity::{sso_sessions, users},
     state::{app::AppState, session::SsoSession},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -308,6 +308,152 @@ pub async fn manage(
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Reauthentication {
+    user: Uuid,
+    session: Uuid,
+    allowed: Vec<Uuid>,
+    challenge: DiscoverableAuthentication,
+    pub(crate) redirect: String,
+    pub(crate) mfa_deadline: Option<time::OffsetDateTime>,
+    pub(super) deadline: time::OffsetDateTime,
+}
+
+pub(crate) fn can_reauthenticate(state: &AppState, session: &sso_sessions::Model) -> bool {
+    state.webauthn.is_some()
+        && !session.recovery_pending
+        && (!session.mfa_required || session.mfa_verified_at.is_some())
+        && !security::RecentAuthPolicy::from(&state.config.sso)
+            .recent_primary(session, time::OffsetDateTime::now_utc())
+}
+
+pub(crate) async fn has_key(state: &AppState, user: Uuid) -> Result<bool, sea_orm::DbErr> {
+    Ok(state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT 1 FROM user_passkeys WHERE user_id=$1 LIMIT 1",
+            [user.into()],
+        ))
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn start_reauthentication(
+    state: &AppState,
+    session: &sso_sessions::Model,
+    redirect: String,
+    mfa_deadline: Option<time::OffsetDateTime>,
+) -> Result<(Value, Reauthentication), Error> {
+    let rp = state
+        .webauthn
+        .as_ref()
+        .ok_or(Error::Invalid("passkey_disabled"))?;
+    if !can_reauthenticate(state, session) {
+        return Err(Error::Invalid("unauthorized"));
+    }
+    let key = crate::cache::passkey_reauth_attempt.key(&session.user_id.to_string())?;
+    pero_cache_redis::enforce_rate_limit(&state.cache, &key, 10)
+        .await
+        .map_err(|e| match e {
+            pero_cache_redis::RateLimitError::Denied { .. } => Error::Invalid("rate_limited"),
+            pero_cache_redis::RateLimitError::Redis(e) => Error::Credential(e),
+        })?;
+    let now = time::OffsetDateTime::now_utc();
+    let policy = security::RecentAuthPolicy::from(&state.config.sso);
+    if !policy.recent_mfa(session, now)
+        && (session.mfa_required || security::mfa_enabled(&state.db, session.user_id).await?)
+        && mfa_deadline.is_none_or(|d| d <= now)
+    {
+        return Err(Error::Invalid("mfa_challenge_expired"));
+    }
+    let rows = state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id,credential_id FROM user_passkeys WHERE user_id=$1 LIMIT 10",
+            [session.user_id.into()],
+        ))
+        .await?;
+    if rows.is_empty() {
+        return Err(Error::Invalid("passkey_failed"));
+    }
+    // Use the same single-credential verifier as login. Store only record IDs so
+    // completion checks the latest key and signature counter, not a cached copy.
+    let (options, challenge) = rp
+        .start_discoverable_authentication()
+        .map_err(|_| Error::Invalid("passkey_failed"))?;
+    let mut options = json!(options.public_key);
+    let mut allowed = Vec::with_capacity(rows.len());
+    let mut descriptors = Vec::with_capacity(rows.len());
+    for row in rows {
+        allowed.push(row.try_get("", "id")?);
+        let raw: Vec<u8> = row.try_get("", "credential_id")?;
+        descriptors.push(json!({"type":"public-key","id":URL_SAFE_NO_PAD.encode(raw)}));
+    }
+    options["allowCredentials"] = Value::Array(descriptors);
+    Ok((
+        options,
+        Reauthentication {
+            user: session.user_id,
+            session: session.id,
+            allowed,
+            challenge,
+            redirect,
+            mfa_deadline,
+            deadline: now + time::Duration::seconds(120),
+        },
+    ))
+}
+
+fn assertion(credential: &str) -> Result<PublicKeyCredential, Error> {
+    let response: PublicKeyCredential =
+        serde_json::from_str(credential).map_err(|_| Error::Invalid("invalid_credentials"))?;
+    check_credential(
+        &response.id,
+        &response.raw_id,
+        &response.type_,
+        &response.response.client_data_json,
+    )?;
+    Ok(response)
+}
+
+pub(super) async fn verify_reauthentication(
+    state: &AppState,
+    txn: &DatabaseTransaction,
+    current: &sso_sessions::Model,
+    proof: Reauthentication,
+    credential: &str,
+) -> Result<(), Error> {
+    if current.id != proof.session
+        || current.user_id != proof.user
+        || !can_reauthenticate(state, current)
+    {
+        return Err(Error::Invalid("unauthorized"));
+    }
+    if proof.deadline <= time::OffsetDateTime::now_utc() {
+        return Err(Error::Invalid("passkey_expired"));
+    }
+    let rp = state
+        .webauthn
+        .as_ref()
+        .ok_or(Error::Invalid("passkey_disabled"))?;
+    verify_assertion(
+        txn,
+        rp,
+        proof.user,
+        assertion(credential)?,
+        proof.challenge,
+        Some(&proof.allowed),
+    )
+    .await?;
+    // The credential lock can outlive the Redis reservation.
+    if proof.deadline <= time::OffsetDateTime::now_utc() {
+        return Err(Error::Invalid("passkey_expired"));
+    }
+    Ok(())
+}
+
 pub async fn login(
     state: &AppState,
     challenge: DiscoverableAuthentication,
@@ -321,14 +467,8 @@ pub async fn login(
         .as_ref()
         .ok_or(Error::Invalid("passkey_disabled"))?;
     let invalid = || Error::Invalid("invalid_credentials");
-    let response: PublicKeyCredential = serde_json::from_str(credential).map_err(|_| invalid())?;
-    check_credential(
-        &response.id,
-        &response.raw_id,
-        &response.type_,
-        &response.response.client_data_json,
-    )?;
-    let (handle, raw_id) = rp
+    let response = assertion(credential)?;
+    let (handle, _) = rp
         .identify_discoverable_authentication(&response)
         .map_err(|_| invalid())?;
     let txn = state.db.begin().await?;
@@ -346,16 +486,44 @@ pub async fn login(
     if expected_user.is_some_and(|expected| user != expected) {
         return Err(invalid());
     }
+    verify_assertion(&txn, rp, user, response, challenge, None).await?;
+    let (token, _) = state
+        .session_service()
+        .create_passkey(&txn, user, ip, agent)
+        .await?;
+    txn.commit().await?;
+    Ok(token)
+}
+
+async fn verify_assertion(
+    txn: &DatabaseTransaction,
+    rp: &Webauthn,
+    user: Uuid,
+    response: PublicKeyCredential,
+    challenge: DiscoverableAuthentication,
+    allowed: Option<&[Uuid]>,
+) -> Result<(), Error> {
+    let invalid = || Error::Invalid("invalid_credentials");
     let sql =
-        "SELECT id,credential FROM user_passkeys WHERE user_id=$1 AND credential_id=$2 FOR UPDATE";
+        "SELECT k.id,k.credential,p.handle FROM user_passkeys k JOIN passkey_users p USING(user_id)
+        WHERE k.user_id=$1 AND k.credential_id=$2 FOR UPDATE OF k";
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             sql,
-            [user.into(), raw_id.to_vec().into()],
+            [user.into(), response.raw_id.clone().into()],
         ))
         .await?
         .ok_or_else(invalid)?;
+    let id: Uuid = row.try_get("", "id")?;
+    let handle: Uuid = row.try_get("", "handle")?;
+    if allowed.is_some_and(|ids| !ids.contains(&id))
+        || response
+            .get_user_unique_id()
+            .is_some_and(|h| h != handle.as_bytes())
+    {
+        return Err(invalid());
+    }
     let mut key: Passkey =
         serde_json::from_value(row.try_get("", "credential")?).map_err(|_| invalid())?;
     let result = rp
@@ -365,15 +533,10 @@ pub async fn login(
         return Err(invalid());
     }
     security::execute(
-        &txn,
+        txn,
         "UPDATE user_passkeys SET last_used_at=now(),credential=$2 WHERE id=$1",
-        vec![row.try_get::<Uuid>("", "id")?.into(), json!(key).into()],
+        vec![id.into(), json!(key).into()],
     )
     .await?;
-    let (token, _) = state
-        .session_service()
-        .create_passkey(&txn, user, ip, agent)
-        .await?;
-    txn.commit().await?;
-    Ok(token)
+    Ok(())
 }

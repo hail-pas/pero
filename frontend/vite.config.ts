@@ -54,7 +54,9 @@ export default defineConfig(({ command }) => ({
                 "/sso/mfa",
                 "/dashboard/admins",
                 "/dashboard/approvals",
+                "/dashboard/access-diagnostics",
                 "/dashboard/registration",
+                "/dashboard/portal/categories",
                 "/account/applications",
                 "/account/requests",
                 "/account/messages",
@@ -69,6 +71,7 @@ export default defineConfig(({ command }) => ({
                 "/dashboard/events",
                 "/dashboard/audit",
                 "/dashboard/notifications",
+                "/dashboard/monitor",
                 "/account/change-password",
                 "/account/profile/verify-contact",
                 "/sso/login",
@@ -80,7 +83,7 @@ export default defineConfig(({ command }) => ({
                 "/sso/error",
                 "/sso/social/link",
               ].includes(pathname) ||
-              /^\/dashboard\/apps\/[^/]+\/(members|integration)$/.test(
+              /^\/dashboard\/apps\/[^/]+\/(members|integration|portal)$/.test(
                 pathname,
               ) ||
               /^\/dashboard\/users\/[^/]+\/security$/.test(pathname) ||

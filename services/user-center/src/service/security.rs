@@ -181,6 +181,22 @@ impl From<&SsoConfig> for RecentAuthPolicy {
 }
 
 impl RecentAuthPolicy {
+    // A valid_query timestamp predates any lock wait. Recheck the locked
+    // session's original lifetime, including when rotating its credential.
+    pub(super) fn require_live(
+        self,
+        session: &sso_sessions::Model,
+        now: OffsetDateTime,
+    ) -> Result<(), ManagementError> {
+        if session.revoked_at.is_some()
+            || session.expires_at <= now
+            || session.last_seen_at <= now - time::Duration::seconds(self.idle_ttl_seconds as i64)
+        {
+            return Err(ManagementError::Invalid("unauthorized"));
+        }
+        Ok(())
+    }
+
     pub(super) fn valid_sessions(
         self,
         now: OffsetDateTime,
@@ -231,6 +247,7 @@ impl RecentAuthPolicy {
         session: &sso_sessions::Model,
         now: OffsetDateTime,
     ) -> Result<(), ManagementError> {
+        self.require_live(session, now)?;
         if self.allows_sensitive(session, now) {
             Ok(())
         } else {

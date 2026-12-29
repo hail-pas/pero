@@ -20,11 +20,18 @@ import { useState } from "react";
 import { Link as RouterLink, useLocation, useNavigate } from "react-router-dom";
 import { date, lower } from "./api";
 import { DataList, ListIdentity } from "./components/data-list";
-import type { ViewEnvelope, ListView, DateValue } from "./contracts";
+import type {
+  ViewEnvelope,
+  ListView,
+  DateValue,
+  PortalCategory,
+  ViewDataMap,
+} from "./contracts";
 import { t, useLocale } from "./i18n";
 import { appRequestsLink } from "./pending-approvals";
 
 import {
+  type Actions,
   Heading,
   PaginationFooter,
   Status,
@@ -37,6 +44,7 @@ interface ManagementRow {
   name: string;
   description: string;
   code: string;
+  category?: string | null;
   protocol?: string;
   avatar_url?: string;
   email?: string | null;
@@ -68,6 +76,7 @@ export function ManagementList({
           name: app.name,
           description: app.description || "",
           code: app.code,
+          category: app.category,
           avatar_url: app.logo_url || undefined,
           status: app.status,
           created_at: app.created_at,
@@ -139,17 +148,7 @@ export function ManagementList({
         {kind !== "providers" && (
           <div className="list-controls">
             {kind === "apps" && canReviewAppRequests(data.layout) && (
-              <Segment
-                label={t("应用管理")}
-                value={pendingOnly ? "pending" : "all"}
-                options={[
-                  { value: "all", label: t("全部应用") },
-                  { value: "pending", label: t("待办应用") },
-                ]}
-                onChange={(value) =>
-                  filter("pending", value === "pending" ? "true" : "")
-                }
-              />
+              <AppTabs superAdmin={isSuper(data.layout)} />
             )}
             <div className="list-filters">
               <Box
@@ -236,7 +235,9 @@ export function ManagementList({
                 <ListIdentity
                   name={row.name}
                   secondary={
-                    kind === "apps" ? row.code : row.description.slice(0, 45)
+                    kind === "apps"
+                      ? `${row.code} · ${row.category || t("未分类")}`
+                      : row.description.slice(0, 45)
                   }
                   to={`/dashboard/${kind}/${row.id}`}
                   avatar={{
@@ -315,6 +316,127 @@ export function ManagementList({
           page={data.page || 1}
           totalPages={data.total_pages || 1}
           count={rows.length}
+        />
+      </Card>
+    </>
+  );
+}
+
+const categoriesPath = "/dashboard/portal/categories";
+
+function AppTabs({ superAdmin }: { superAdmin: boolean }) {
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(search);
+  return (
+    <Segment
+      label={t("应用管理")}
+      value={
+        pathname === categoriesPath
+          ? "categories"
+          : params.get("pending") === "true"
+            ? "pending"
+            : "all"
+      }
+      options={[
+        { value: "all", label: t("全部应用") },
+        { value: "pending", label: t("待办应用") },
+        ...(superAdmin ? [{ value: "categories", label: t("应用分类") }] : []),
+      ]}
+      onChange={(value) => {
+        if (value === "categories") return navigate(categoriesPath);
+        value === "pending"
+          ? params.set("pending", "true")
+          : params.delete("pending");
+        params.delete("page");
+        navigate({ pathname: "/dashboard/apps", search: params.toString() });
+      }}
+    />
+  );
+}
+
+export function editCategory(editor: Actions["editor"], item?: PortalCategory) {
+  editor(
+    item ? "编辑分类" : "新建分类",
+    categoriesPath,
+    [
+      {
+        name: "name",
+        label: "分类名称",
+        required: true,
+        validate: (value) =>
+          [...String(value).trim()].length > 40
+            ? "分类名称不能超过 40 个字符。"
+            : undefined,
+      },
+      { name: "enabled", label: "启用", type: "checkbox", default: true },
+    ],
+    item && { name: item.name, enabled: item.enabled },
+    { action: "save", id: item?.id, revision: item?.revision ?? 0 },
+  );
+}
+
+export function PortalCategories({
+  data,
+  editor,
+  ask,
+}: { data: ViewDataMap["PortalCategoriesView"] } & Actions) {
+  return (
+    <>
+      <Heading
+        title={t("{{0}}管理", { "0": t(names.apps) })}
+        description={t(
+          "新建或编辑应用时可选择分类。停用或删除分类后，关联的应用将显示为未分类。",
+        )}
+        action={
+          <Button
+            variant="contained"
+            startIcon={<AddRounded />}
+            onClick={() => editCategory(editor)}
+          >
+            {t("新建分类")}
+          </Button>
+        }
+      />
+      <Card>
+        <div className="list-controls">
+          <AppTabs superAdmin />
+        </div>
+        <DataList
+          label={t("应用分类")}
+          rows={data.categories}
+          rowKey={(item) => item.id}
+          columns={[
+            { label: t("分类名称"), render: (item) => item.name },
+            {
+              label: t("状态"),
+              render: (item) => <Status value={item.enabled} />,
+            },
+          ]}
+          actions={(item) => (
+            <>
+              <Button size="small" onClick={() => editCategory(editor, item)}>
+                {t("编辑")}
+              </Button>
+              <Button
+                size="small"
+                color="error"
+                onClick={() =>
+                  ask(
+                    "删除分类",
+                    categoriesPath,
+                    { id: item.id, revision: item.revision, action: "delete" },
+                    () =>
+                      t("删除「{{0}}」后，关联的应用将归入未分类。", {
+                        "0": item.name,
+                      }),
+                  )
+                }
+              >
+                {t("删除")}
+              </Button>
+            </>
+          )}
         />
       </Card>
     </>

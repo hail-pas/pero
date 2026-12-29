@@ -1,3 +1,4 @@
+mod access_diagnostics;
 pub mod admins;
 mod approvals;
 pub mod apps;
@@ -10,8 +11,10 @@ pub mod guard;
 pub mod integration;
 pub mod keys;
 pub mod members;
+mod monitor;
 pub mod notifications;
 mod overview;
+mod portal;
 pub mod providers;
 pub mod sessions;
 pub mod tenants;
@@ -49,6 +52,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/dashboard/invitations", post(enrollment::invite))
         .route("/dashboard/enrollments/{id}", post(enrollment::manage))
+        .route(
+            "/dashboard/access-diagnostics",
+            get(access_diagnostics::get),
+        )
         .route("/dashboard/admins/users", get(admins::search_users))
         .route("/dashboard/admins/permission-catalog", get(admins::catalog))
         .route(
@@ -100,6 +107,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(crate::web::account::security::admin_activity),
         )
         .route("/dashboard", get(overview::get))
+        .route("/dashboard/monitor", get(monitor::get))
         .route("/dashboard/approvals", get(approvals::list))
         .route("/dashboard/pending-approvals", get(approvals::summary))
         .route("/dashboard/apps", get(apps::list))
@@ -108,6 +116,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(apps::new_form).post(apps::create),
         )
         .route("/dashboard/apps/{id}", get(apps::detail))
+        .route(
+            "/dashboard/apps/{id}/portal",
+            get(portal::settings).post(portal::save),
+        )
+        .route(
+            "/dashboard/portal/categories",
+            get(portal::categories).post(portal::category),
+        )
         .route(
             "/dashboard/apps/{id}/integration",
             get(integration::get).post(integration::post),

@@ -19,8 +19,106 @@ import { Copyable, Heading, Panel, type Actions } from "./shared";
 import { errorText } from "./api";
 import { t, useLocale } from "./i18n";
 
+const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
+
+function recommended(type: string, callback: string) {
+  if (type === "service")
+    return {
+      client_type: "confidential",
+      grant_types: "client_credentials",
+      scopes: "",
+      require_pkce: false,
+      access_token_ttl: 300,
+    };
+  if (type === "device")
+    return {
+      client_type: "public",
+      grant_types: `${deviceGrant},refresh_token`,
+      scopes: "openid",
+      require_pkce: false,
+    };
+  return {
+    client_type: type,
+    require_pkce: true,
+    scopes: "openid,profile,email",
+    grant_types: "authorization_code,refresh_token",
+    redirect_uris: callback,
+  };
+}
+
+function GrantGuide({
+  device,
+  confidential,
+}: {
+  device: boolean;
+  confidential: boolean;
+}) {
+  const command = `python3 examples/oauth-clients/${device ? "device" : "service"}.py client.json`;
+  return (
+    <Panel title={device ? t("独立设备联调") : t("独立服务联调")}>
+      <Stack spacing={2}>
+        {device && (
+          <Alert severity="warning">
+            {t(
+              "只使用隔离账号和专用客户端。设备登录可能首次开通应用、占用设备名额或替换旧会话。",
+            )}
+          </Alert>
+        )}
+        <Typography>
+          {t(
+            "请在仓库根目录将上方配置另存为 client.json，核对 issuer 和端点。先检查 Discovery，再运行示例。默认只申请第一项权限。",
+          )}
+        </Typography>
+        <Typography>
+          {confidential
+            ? t(
+                "仅在隔离服务端环境注入 PERO_CLIENT_SECRET，切勿写入配置或命令。",
+              )
+            : t("公开设备请先移除 PERO_CLIENT_SECRET。")}
+        </Typography>
+        <Copyable value={`${command} --check`} block />
+        <Copyable value={command} block />
+        <Typography>
+          {device
+            ? t(
+                "使用独立浏览器打开验证地址，核对短码、账号和权限，选择空间并确认。成功时领取一次，按配置刷新并撤销。拒绝或过期后需重新发起。",
+              )
+            : t(
+                "仅使用专用测试客户端。成功时自查主体、受众、有效期和权限，撤销后再次自查为无效。此流程不创建用户会话。",
+              )}
+        </Typography>
+      </Stack>
+    </Panel>
+  );
+}
+
+function remedy(code: string) {
+  if (code.startsWith("device_"))
+    return t("请使用完整设备授权和至少一项非 svc. 用户权限。");
+  if (code.startsWith("service_"))
+    return t(
+      "请使用专用机密服务客户端，仅授予 client_credentials、必要的 svc. 权限和 60 至 900 秒有效期。",
+    );
+  if (code === "discovery" || code === "verification_uri")
+    return t("请检查服务端 issuer 和验证地址，使用 HTTPS 或本机回环地址。");
+  if (
+    ["app_active", "client_active", "signing_key", "credentials"].includes(code)
+  )
+    return t(
+      "请检查应用与客户端状态、签名密钥及客户端类型；公开设备不得使用密钥。",
+    );
+}
+
 function checkText(code: string) {
   const messages: Record<string, string> = {
+    discovery: t("受信 Discovery 地址格式有效"),
+    credentials: t("密钥与客户端类型匹配"),
+    device_grant: t("用户客户端已启用完整设备授权"),
+    device_scopes: t("设备权限范围有效"),
+    verification_uri: t("验证地址格式有效"),
+    service_grant: t("仅允许机密服务客户端使用服务授权"),
+    service_scopes: t("服务权限均为明确的 svc. 权限"),
+    service_ttl: t("令牌有效期为 60 至 900 秒"),
     app_active: t("应用已启用"),
     signing_key: t("存在有效签名密钥"),
     client_active: t("客户端已启用"),
@@ -41,7 +139,14 @@ export function Integration({
   useLocale();
   const [params, setParams] = useSearchParams();
   const revalidator = useRevalidator();
-  const [type, setType] = useState("confidential");
+  const [template, setTemplate] = useState("confidential");
+  const extended = Boolean(
+    d.grant_checks && isSuper(d.layout) && !d.app.system,
+  );
+  const type =
+    !extended && (template === "device" || template === "service")
+      ? "confidential"
+      : template;
   const [chosen, setChosen] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const tenants = d.app.system ? undefined : d.diagnostic_tenants;
@@ -67,8 +172,10 @@ export function Integration({
     const current = ++revision.current;
     return mutate(base, values, undefined, () => current === revision.current);
   }
-  const issuer = d.issuer.replace(/\/$/, "");
+  const issuer = d.issuer.replace(/\/+$/, "");
   const browser = c?.grant_types?.includes("authorization_code") ?? true;
+  const device = c?.grant_types?.includes(deviceGrant) ?? false;
+  const service = c?.purpose === "service";
   const configuration = c
     ? {
         issuer: d.issuer,
@@ -81,14 +188,18 @@ export function Integration({
         token_endpoint: issuer + "/api/oauth2/token",
         ...(c.purpose === "service"
           ? {
+              subject: "service:" + c.id,
+              introspection_endpoint: issuer + "/api/oauth2/introspect",
               audience: "urn:pero:app:" + d.app.id,
               expires_in: c.access_token_ttl_seconds,
             }
           : {}),
-        ...(c.grant_types?.includes(
-          "urn:ietf:params:oauth:grant-type:device_code",
-        )
+        ...(service || device
+          ? { revocation_endpoint: issuer + "/api/oauth2/revoke" }
+          : {}),
+        ...(device
           ? {
+              verification_uri: d.grant_checks?.verification_uri,
               device_authorization_endpoint:
                 issuer + "/api/oauth2/device_authorization",
             }
@@ -145,23 +256,50 @@ export function Integration({
             select
             label={t("应用运行方式")}
             value={type}
-            onChange={(e) => setType(e.target.value)}
+            onChange={(e) => setTemplate(e.target.value)}
           >
             <MenuItem value="confidential">
               {t("服务端 Web 应用（可保管密钥）")}
             </MenuItem>
             <MenuItem value="public">{t("浏览器 SPA（不保管密钥）")}</MenuItem>
+            {extended && (
+              <MenuItem value="device">
+                {t("设备授权（无浏览器设备）")}
+              </MenuItem>
+            )}
+            {extended && (
+              <MenuItem value="service">{t("服务调用（机密客户端）")}</MenuItem>
+            )}
           </TextField>
-          <Typography variant="body2">
-            {t(
-              "两种类型均使用授权码和 PKCE。密钥只存放在业务服务端；SPA 不使用客户端密钥。",
-            )}
-          </Typography>
-          <Typography variant="body2">
-            {t(
-              "创建时填写业务回调地址；需要运行本站诊断时，额外保留下方诊断回调地址。",
-            )}
-          </Typography>
+          {!d.grant_checks && !d.app.system && (
+            <Alert severity="info">
+              {t("当前服务端不支持设备与服务接入检查，请升级后刷新。")}
+            </Alert>
+          )}
+          {type === "device" ? (
+            <Typography>
+              {t(
+                "设备默认公开且不使用密钥。只申请必要的用户权限，不使用 svc. 权限。",
+              )}
+            </Typography>
+          ) : type === "service" ? (
+            <Typography>
+              {t("仅在受信服务端保管密钥。填写所需的 svc. 权限，以逗号分隔。")}
+            </Typography>
+          ) : (
+            <>
+              <Typography variant="body2">
+                {t(
+                  "两种类型均使用授权码和 PKCE。密钥只存放在业务服务端；SPA 不使用客户端密钥。",
+                )}
+              </Typography>
+              <Typography variant="body2">
+                {t(
+                  "创建时填写业务回调地址；需要运行本站诊断时，额外保留下方诊断回调地址。",
+                )}
+              </Typography>
+            </>
+          )}
           <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", gap: 1 }}>
             <Button
               variant="contained"
@@ -171,13 +309,7 @@ export function Integration({
                   "新建 OAuth 客户端",
                   "/dashboard/clients/new",
                   clientFieldsFor(isSuper(d.layout), d.app.system),
-                  {
-                    client_type: type,
-                    require_pkce: true,
-                    scopes: "openid,profile,email",
-                    grant_types: "authorization_code,refresh_token",
-                    redirect_uris: d.callback_uri,
-                  },
+                  recommended(type, d.callback_uri),
                   { app_id: d.app.id },
                 )
               }
@@ -187,7 +319,10 @@ export function Integration({
             <Button
               color="inherit"
               disabled={revalidator.state !== "idle"}
-              onClick={() => revalidator.revalidate()}
+              onClick={() => {
+                revision.current++;
+                void revalidator.revalidate();
+              }}
             >
               {t("刷新客户端列表")}
             </Button>
@@ -228,7 +363,12 @@ export function Integration({
               key={check.code}
               severity={check.passed ? "success" : "warning"}
             >
-              {checkText(check.code)}
+              {check.passed
+                ? checkText(check.code)
+                : t("检查未通过：{{0}}", { "0": checkText(check.code) })}
+              {!check.passed && (
+                <Typography variant="body2">{remedy(check.code)}</Typography>
+              )}
             </Alert>
           ))}
           {browser && (
@@ -250,6 +390,9 @@ export function Integration({
           </Button>
         </Stack>
       </Panel>
+      {extended && c && (device || service) && (
+        <GrantGuide device={device} confidential={c.type === "confidential"} />
+      )}
       {c && browser && (
         <Panel title={t("3. 运行授权与令牌诊断")}>
           <Stack spacing={2}>
@@ -316,7 +459,10 @@ export function Integration({
                 <FieldsForm
                   key={`${c.id}:${selected?.id ?? ""}`}
                   fields={[]}
-                  disabled={Boolean(tenants && !selected)}
+                  disabled={
+                    revalidator.state !== "idle" ||
+                    Boolean(tenants && !selected)
+                  }
                   onBusyChange={setSubmitting}
                   label={t("开始测试登录")}
                   submit={() =>
@@ -338,6 +484,7 @@ export function Integration({
                 </Alert>
                 <FieldsForm
                   key={d.test}
+                  disabled={revalidator.state !== "idle"}
                   fields={
                     c.type === "public"
                       ? []

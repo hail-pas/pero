@@ -1,5 +1,9 @@
+#[path = "support/client_examples.rs"]
+mod client_examples;
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/passkey_reauth.rs"]
+mod passkey_reauth;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 use user_center::db::helper::cleanup;
 use user_center::{service::password::PasswordIdentityService, state::app::AppState};
@@ -36,8 +40,16 @@ async fn account_features() {
             vec![provider.into()],
         ),
         (
-            "INSERT INTO apps(id,name,code,homepage_url) VALUES($1,'Notes','notes','https://notes.example.org/')",
-            vec![app.into()],
+            // Use an actual HTTP destination, on a distinct origin from localhost.
+            "INSERT INTO apps(id,name,code,homepage_url) VALUES($1,'Notes','notes',$2)",
+            vec![
+                app.into(),
+                format!(
+                    "http://{}/health?app=notes&source=portal",
+                    listener.local_addr().unwrap()
+                )
+                .into(),
+            ],
         ),
         (
             "INSERT INTO user_app_access(user_id,app_id,explicit_until,direct_expires_at) VALUES($1,$2,now()+interval '2 hours',now()+interval '2 hours')",
@@ -265,6 +277,8 @@ async fn account_retention_and_device_invalidation() {
     fixture.cleanup().await;
 }
 
+#[path = "support/access_diagnostics_browser.rs"]
+mod access_diagnostics_browser;
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL"]
 async fn account_storage_rejects_invalid_grants_messages_and_device_snapshots() {

@@ -12,9 +12,12 @@ Rust 身份认证中心，基于 Axum / SeaORM / Redis，提供 OAuth2 / OpenID 
 
 | 模块 | 入口和能力 |
 | --- | --- |
-| [Passkey 无密码登录](docs/passkey-design.md) | 在账户安全中添加、重命名和移除通行密钥。支持账户和 OAuth 登录，沿用现有 MFA 策略 |
-| [站内消息中心](docs/inbox-design.md) | 顶栏铃铛打开 `/account/messages`，查看安全变更、组织邀请、审批结果和到期提醒 |
-| [应用门户增强](docs/application-portal-design.md) | “我的应用”支持收藏、最近打开和按名称、标识或描述搜索 |
+| [访问诊断](docs/group-and-temporary-access-design.md) | 管理后台按用户、应用、空间查看当前准入依据；组来源和组织信息遵循成员读取范围 |
+| [Passkey 无密码登录](docs/passkey-design.md) | 在账户安全中管理通行密钥。支持账户、OAuth 登录和主身份再认证，不替代 MFA |
+| [应用门户](docs/application-portal-design.md) | “我的应用”按应用集中展示资格、申请和续期，支持分类、公告、收藏、历史和常用空间 |
+| [站内消息中心](docs/inbox-design.md) | 从铃铛进入 `/account/messages`，定位原邀请、申请、到期提醒或安全设置。阅读不办理业务 |
+| [设备与服务接入](examples/oauth-clients/README.md) | 超管可在应用接入向导检查设备和服务配置，并使用独立示例联调 |
+| [认证运行监控](#认证运行监控) | 管理后台按权限查看认证阶段、接口耗时、活跃会话和投递积压 |
 
 通行密钥使用 `sso.base_url` 确定 RP ID 和允许的浏览器来源。生产使用 HTTPS 域名。本机用与配置完全一致的 `http://localhost:8080` 打开 Rust 服务，避免混用 IP 或其他端口。浏览器需支持 WebAuthn JSON 转换接口。找回密码或管理员重置密码会移除现有通行密钥，本人正常改密保留。移除通行密钥会退出全部设备。HTTPS 通知网关需识别 `passkey_added`、`passkey_removed`。
 
@@ -56,7 +59,7 @@ GitHub Actions 在 `main` 检查通过后构建 Linux amd64 镜像，并通过 S
 
 本地开发、发布和 CI 的脚本清单见 [脚本说明](scripts/README.md)。
 
-首次部署使用空库。bootstrap 依序执行随版本发布的全部迁移，通过结构验收后创建本地身份源、签名密钥和首个超级管理员。服务启动和独立迁移工具共用同一迁移器。服务在监听端口前核对迁移历史与校验和，执行待应用迁移并完成验收。从 `002` 升至 `003` 会增加组织应用准入版本、诊断授权码标记及投递治理表，不需要重新注册客户端或重新登录。先完成备份、在部署目录放置私有 `.pero-backup-ref`，排空旧实例和后台任务后再切换，不能混跑两个版本。旧程序不能识别已提交的新迁移，见 [数据库迁移与失败恢复](docs/database-migrations.md)。
+首次部署使用空库。bootstrap 依序执行随版本发布的全部迁移，通过结构验收后创建本地身份源、签名密钥和首个超级管理员。服务启动和独立迁移工具共用同一迁移器。服务在监听端口前核对迁移历史与校验和，执行待应用迁移并完成验收。`003` 增加组织应用准入版本、诊断授权码标记及投递治理表，`004` 增加门户设置、常用空间、消息发布及可见性记录。升级不需要重新注册客户端或全员重新登录。每次有新迁移时先完成新备份、更新部署目录的私有 `.pero-backup-ref`，排空旧实例和后台任务后再切换，不能混跑两个版本。旧程序不能识别已提交的新迁移，见 [数据库迁移与失败恢复](docs/database-migrations.md)。
 
 配置 `notification.smtp`、`notification.sms`（Twilio）或 HTTPS 网关后，服务将通知加密入库，由后台任务投递。数据库连接使用的 `app.encrypt_key` 必须保持一致。渠道配置、失败处理和重试规则见 [应用接入与运维](docs/application-portal-and-delivery.md)。
 
@@ -94,7 +97,7 @@ pnpm --dir frontend test
 bash tests/generate_entity_postprocess_test.sh
 
 # 专用 PostgreSQL 18 测试库，先执行 scripts/migrate.sh；禁止指向业务库。
-# 每个场景创建独立 schema，可重复执行。
+# 每个场景创建独立 schema，可重复执行。设备和服务示例测试使用 Linux 或 macOS 上的 Python 3.11+。
 PERO_TEST_DATABASE_URL=postgres://USER@127.0.0.1:PORT/pero_security_test \
 PERO_TEST_REDIS_URL=redis://127.0.0.1:6379 \
   cargo test -p user-center --locked -- --ignored --test-threads=1
@@ -112,7 +115,7 @@ python3 scripts/check-osv.py # Python 3.11+
 pnpm --dir frontend audit
 ```
 
-上述专库回归包含 `management_workflows` 的 `upgrade_workflow`：从含有效和已撤销凭据及待投递事件的 `002` 升级，选择组织完成诊断、撤权再开通、核对个人空间和两个队列，并比较可回退的迁移清单。浏览器 `release_acceptance` 另用隔离账号和客户端走真实业务回调；生产发布只做只读探针，不能代替这项验收。
+上述专库回归覆盖 `management_workflows` 的两条升级路径。`upgrade_workflow` 从含有效和已撤销凭据及待投递事件的 `002` 升级，选择组织完成诊断、撤权再开通，核对个人空间和两个队列。`portal_inbox_workflows` 从含凭据、会话、收藏、最近打开、消息和待投递事件的 `003` 升级到 `004`，核对门户常用空间、访问诊断和令牌在线状态随撤权同步变化，并验证旧提醒仍可读取和确认。浏览器 `release_acceptance` 另用隔离账号和客户端走真实业务回调；生产发布只做只读探针，不能代替这项验收。
 
 依赖审计保留完整报告。`.github/security/advisory-policy.json` 按公告、包名和确切版本记录已核实的告警及复核期限，审计时仍输出这些告警。当前跟踪 `chrono 0.4.45` 的停止维护公告。该版本仅出现在依赖锁文件中，当前工作区的构建未启用它。未评估告警、撤包、复核期限到期或 OSV 返回不完整结果均令 CI 失败。前端主题源码保留 Minimal MIT 许可，构建锁定依赖版本。
 
@@ -138,6 +141,7 @@ Docker 镜像内的独立迁移入口为 `/opt/pero/prd/migrate.sh`。它通过 
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend exec playwright install chromium
 # 同上设置 PERO_TEST_DATABASE_URL 与 PERO_TEST_REDIS_URL 后运行
+pnpm --dir frontend build
 PERO_BROWSER_TEST=1 cargo test -p user-center --locked --test logout --test account_features -- --ignored
 ```
 
@@ -168,7 +172,7 @@ bootstrap 在创建首个管理员账号时写入 `super_admin` 角色。后台�
 
 丢失验证器时，先用本地密码或已绑定的 OIDC 账号重新验证主身份，再在认证后的 5 分钟内输入恢复码。仅绑定普通 OAuth2 或微信身份的账号，可通过已验证的联系方式设置本地密码。恢复会撤销其他会话，并限制当前会话只能重新设置验证器；设置新验证器使用独立草稿，确认前保留原认证器及未使用的恢复码；页面中断后可用剩余恢复码重新开始，设置完成才替换全部恢复码。不提供管理员直接清除 MFA 的接口，密码重置不会清除 MFA。验证器与恢复码均丢失时，可由另一位超级管理员在用户安全页面核验身份后签发短时恢复码，仍需主身份验证和重新绑定验证器。
 
-敏感账户变更与所有管理写操作需要近期认证。操作触发再认证时，`/account/reauth` 分别检查主身份和 MFA 的验证时间，只补验缺失或过期的凭据。`[sso]` 的 `primary_auth_max_age_seconds` 和 `mfa_max_age_seconds` 分别控制两项验证的有效时长，默认各为 1800 秒。`mfa_challenge_ttl_seconds` 控制 MFA 挑战发出后可提交的时长，默认 300 秒。主身份支持本地密码或已绑定的 OIDC 身份。解绑最后一个已启用的 OIDC 身份前，须先设置本地密码或绑定另一个可用的 OIDC 身份。仅绑定普通 OAuth2 或微信身份的账号，可通过已验证的联系方式设置本地密码。再认证后返回对应的管理或账户页面重新提交操作。
+敏感账户变更与所有管理写操作需要近期认证。操作触发再认证时，`/account/reauth` 分别检查主身份和 MFA 的验证时间，只补验缺失或过期的凭据。`[sso]` 的 `primary_auth_max_age_seconds` 和 `mfa_max_age_seconds` 分别控制两项验证的有效时长，默认各为 1800 秒。`mfa_challenge_ttl_seconds` 控制 MFA 挑战发出后可提交的时长，默认 300 秒。主身份支持本地密码、已绑定的 OIDC 身份或通行密钥。通行密钥只验证主身份，不能代替 MFA。解绑最后一个已启用的 OIDC 身份前，须先设置本地密码或绑定另一个可用的 OIDC 身份。仅绑定普通 OAuth2 或微信身份的账号，可通过已验证的联系方式设置本地密码。再认证后返回对应的管理或账户页面，由本人重新确认操作。
 
 `/dashboard/admins` 由超级管理员管理后台角色和普通管理员权限。普通管理员默认没有业务操作权限，授权可以覆盖全局模块或指定的非系统应用。
 
@@ -205,7 +209,7 @@ bootstrap 在创建首个管理员账号时写入 `super_admin` 角色。后台�
 
 开户邀请有效期 72 小时，自助注册办理凭据有效期 24 小时。应用访问按账号和应用保存一条当前申请，可在待审期间撤回，审核或资格条件失效后结案，历史操作保存在审计记录。密码注册和第三方首次注册沿用联系方式验证；平台注册完成后可以登录，但不会自动分配业务应用。
 
-`/account/applications` 提供申请、退出应用及注销账户。退出应用撤销该应用资格、授权同意和令牌。注销需通过近期认证并输入用户名确认，随后清除个人资料和认证凭据，撤销全部会话。管理员须先移除管理员身份。注销后的业务数据由接入应用按自身规则处理。
+`/account/applications` 提供申请、续期和退出应用。退出应用撤销该应用资格、授权同意和令牌。账户注销位于 `/account/security`，需通过近期认证并输入用户名确认，随后清除个人资料和认证凭据，撤销全部会话。管理员须先移除管理员身份。注销后的业务数据由接入应用按自身规则处理。
 
 注册申请与组织邀请到期 30 天后分批清理。`retention.login_event_days` 与 `retention.audit_event_days` 分别控制登录与管理员审计记录保留期，默认 90 天和 365 天，设为 `0` 时停用相应清理。租户和成员对账历史单独保留。
 
@@ -240,6 +244,14 @@ Revocation 接受本客户端的 Access Token 或 Refresh Token，撤销令牌�
 业务应用应在每次受保护请求时调用 introspection，检查 `active`、`sub`、`aud` / `client_id` 与本地会话绑定是否一致；`active=false` 时清除本地登录态，503 时返回暂不可用并保留 Cookie。长连接应用应在敏感操作或定期续期时再次校验。中心撤销不主动清理其他域名的 Cookie。仅在登录时离线验签无法获得即时撤销效果。
 
 协议依据：[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)、[RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)。
+
+## 认证运行监控
+
+`/dashboard/monitor` 需要后台 MFA 和相应读取权限。`events.read` 可看主身份和 MFA 的分阶段汇总，`notifications.read` 可看普通通知；交互授权、设备、签发、接口耗时、全局会话和两类应用投递仅限超级管理员。点击刷新重新检查权限，查看监控不延长空闲会话。`/health` 和 `/ready` 不提供这些数据。
+
+- 最近 15 个 UTC 自然分钟，含当前分钟。主身份指密码、通行密钥和已绑定上游身份的实际验证，包含再认证；MFA 是独立验证，不用主身份通过数代表最终登录数。交互授权在签发授权码或拒绝确认时统计，不统计跳转、选择空间或静默授权。设备阶段记录浏览器决策；`authorization_pending` 和 `slow_down` 单列。令牌阶段以每次终止的 `/api/oauth2/token` 请求为单位。成功率为成功除以成功、认证拒绝、准入限制、限流、依赖错误及明确过期之和；取消、未知、等待与退避另列。未回到服务端的操作不可见。无分母显示无样本，不推断历史登录事件。
+- 认证路由按固定模板记录请求数、HTTP 4xx/5xx 和服务端耗时，不记录参数、用户、客户端或原始错误。分位数取各实例毫秒桶相加后的上界；不包括用户输入、扫码、等待认证器的时间。数据库快照区分未撤销且在绝对和空闲期限内的主身份浏览器会话、设备会话及有效父会话下的客户端会话，不相加，不是已启用账号数或已经通过 MFA 的人数。积压按投递页相同口径读取。
+- 认证路径只写有界内存。每实例后台任务每 15 秒发布当前和上一分钟的汇总，使用独立的单连接 Redis 池，不额外写业务库。相同 issuer 的实例应共享专用 Redis；每分钟至多 16 个启动周期，哈希 17 分钟过期。同一实例同一分钟覆盖写，重启单独计数。缓存查询结果最多 15 秒；停机最后一次发布限 2 秒。Redis 故障仅展示本机，采集缺口、过期实例和查询失败会提示，缺失不记作零。突然退出可能丢失最后一次发布后的样本。
 
 ## 日志检索、审计详情与凭据轮换
 

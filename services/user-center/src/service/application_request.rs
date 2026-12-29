@@ -17,6 +17,13 @@ pub(crate) const ACCESS_MODE_SQL: &str = "CASE
     ELSE 'open'
 END";
 
+// A pending request has no retry time. Use the same boundary for writes,
+// diagnostics and the portal's next refresh.
+pub(super) const RESUBMIT_AT_SQL: &str = "CASE prev.status
+    WHEN 'approved' THEN statement_timestamp()
+    WHEN 'rejected' THEN prev.updated_at + interval '5 minutes'
+    WHEN 'closed' THEN prev.updated_at + interval '10 seconds' END";
+
 #[derive(FromQueryResult)]
 pub struct Policy {
     pub mode: String,
@@ -100,6 +107,7 @@ pub async fn current<C: ConnectionTrait>(
 
 #[derive(FromQueryResult, serde::Serialize)]
 pub struct ApplicantRequest {
+    pub id: Uuid,
     pub intent: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub until: Option<OffsetDateTime>,
@@ -117,33 +125,49 @@ pub struct ApplicantRequest {
 pub async fn for_applicant<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
+    request: Option<Uuid>,
 ) -> Result<Vec<ApplicantRequest>, Error> {
     Ok(
         ApplicantRequest::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT a.id AS app_id, a.name AS app_name, a.code::text AS app_code,
+            "SELECT r.id, a.id AS app_id, a.name AS app_name, a.code::text AS app_code,
                 r.tenant_id, r.tenant_name, r.status, r.reason, r.updated_at,r.intent,r.until
          FROM (
-             SELECT app_id, NULL::uuid AS tenant_id, NULL::text AS tenant_name,
+             SELECT id, app_id, NULL::uuid AS tenant_id, NULL::text AS tenant_name,
                     status, NULLIF(reason, '') AS reason, updated_at,intent, CASE WHEN status='approved' THEN approved_until ELSE requested_until END AS until
              FROM current_app_requests WHERE user_id = $1
              UNION ALL
-             SELECT r.app_id, t.id, t.name, r.status, NULL, r.updated_at,NULL,NULL
+             SELECT r.request_id, r.app_id, t.id, t.name, r.status, NULL, r.updated_at,NULL,NULL
              FROM tenant_app_requests r
              JOIN tenants t ON t.id = r.tenant_id AND t.status <> 'deleted'
              JOIN tenant_members m ON m.tenant_id = t.id AND m.user_id = $1 AND m.status = 'active'
              WHERE r.requested_by = $1
          ) r JOIN apps a ON a.id = r.app_id
+         WHERE $2::uuid IS NULL OR r.id=$2
          ORDER BY r.updated_at DESC, a.id, r.tenant_id",
-            [user.into()],
+            [user.into(), request.into()],
         ))
         .all(db)
         .await?,
     )
 }
 
+pub async fn current_reminder<C: ConnectionTrait>(
+    db: &C,
+    user: Uuid,
+    app: Uuid,
+    reminder: Uuid,
+) -> Result<bool, Error> {
+    Ok(db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT 1 FROM account_messages WHERE id=$1 AND user_id=$2 AND app_id=$3 AND kind='app_access_expiring' AND current",
+        [reminder.into(), user.into(), app.into()],
+    )).await?.is_some())
+}
+
 #[derive(Default)]
 pub struct RequestTerm<'a> {
+    pub reminder_id: Option<Uuid>,
     pub until: Option<OffsetDateTime>,
     pub renew: bool,
     pub note: &'a str,
@@ -169,6 +193,11 @@ pub async fn submit_term(
     let existing_access = access::lock_user_app_access(&txn, session.user_id, app.id).await?;
     let user =
         super::account_security::lock_account_session(&txn, session, &state.config.sso).await?;
+    if let Some(reminder) = term.reminder_id
+        && !current_reminder(&txn, session.user_id, app.id, reminder).await?
+    {
+        return Err(Error::Invalid("reminder_changed"));
+    }
     let current = existing_access.as_ref();
     if current.is_some_and(access::blocked) {
         return Err(Error::Invalid("app_access_disabled"));
@@ -204,6 +233,18 @@ pub async fn submit_term(
         return Err(Error::Invalid("registration_closed"));
     }
     check_email_domain(&policy.domains, &user).map_err(Error::Invalid)?;
+    // A renewal lapses with the original grant, even if its requested end is
+    // still in the future. Account locks and audit writes can both block.
+    let check_deadline = || {
+        if base
+            .or(term.until)
+            .is_some_and(|end| end <= OffsetDateTime::now_utc())
+        {
+            return Err(Error::Invalid("invalid_expiry"));
+        }
+        Ok(())
+    };
+    check_deadline()?;
     if policy.mode == "open" {
         access::grant_explicit(
             &txn,
@@ -214,6 +255,7 @@ pub async fn submit_term(
             term.until,
         )
         .await?;
+        check_deadline()?;
         txn.commit().await?;
         return Ok(true);
     }
@@ -221,7 +263,7 @@ pub async fn submit_term(
     let inserted = txn
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "INSERT INTO application_access_requests (id,user_id,app_id,intent,requested_until,request_note,renewal_base)
+            format!("INSERT INTO application_access_requests (id,user_id,app_id,intent,requested_until,request_note,renewal_base)
              VALUES ($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT (user_id, app_id) DO UPDATE SET id = EXCLUDED.id, status = 'pending',
                  intent=EXCLUDED.intent, requested_until=EXCLUDED.requested_until, approved_until=NULL,
@@ -229,13 +271,8 @@ pub async fn submit_term(
                  decided_by = NULL, reason = '', created_at = now(), updated_at = now()
              WHERE EXISTS (
                  SELECT 1 FROM current_app_requests prev
-                 WHERE prev.id=application_access_requests.id AND CASE prev.status
-                     WHEN 'approved' THEN true
-                     WHEN 'rejected' THEN prev.updated_at <= statement_timestamp() - interval '5 minutes'
-                     WHEN 'closed' THEN prev.updated_at <= statement_timestamp() - interval '10 seconds'
-                     ELSE false
-                 END
-             )",
+                 WHERE prev.id=application_access_requests.id AND ({RESUBMIT_AT_SQL})<=statement_timestamp()
+             )"),
             [id.into(), session.user_id.into(), app.id.into(),(if term.renew {"renew"}else{"join"}).into(),term.until.into(),term.note.trim().into(),base.into()],
         ))
         .await?
@@ -259,6 +296,7 @@ pub async fn submit_term(
         serde_json::json!({"request_id": id}),
     )
     .await?;
+    check_deadline()?;
     txn.commit().await?;
     Ok(false)
 }

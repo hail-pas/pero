@@ -70,6 +70,10 @@ DATABASE_URL='postgres://USER@127.0.0.1:5432/pero_dev' bash scripts/migrate.sh
 
 迁移历史和恢复流程见 [数据库迁移指南](../docs/database-migrations.md)。
 
+### [restore-inbox-visibility.sql](restore-inbox-visibility.sql)
+
+用于迁移 004 及以后版本的跨集群逻辑恢复。在隔离副本停写期间校正消息可见性的事务号。执行条件和验证方法见[跨集群逻辑恢复](../docs/database-migrations.md#跨集群逻辑恢复)。
+
 ### [generate-entity.sh](generate-entity.sh)
 
 从指定数据库 schema 生成 SeaORM 实体，写入 `services/<service>/src/db/entity/`。后处理会移动枚举到 `src/db/enums.rs`、修正 PostgreSQL 自定义类型映射，并让生成的实体在序列化时跳过指定的凭据字段。若本机有 `rustfmt`，同时格式化生成的 Rust 文件。

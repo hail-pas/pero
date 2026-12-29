@@ -1,4 +1,6 @@
-import { Alert } from "@mui/material";
+import { useState } from "react";
+import { Alert, Link } from "@mui/material";
+import { editCategory } from "./management";
 import { providerPresets } from "./provider-presets";
 import { can, isSuper } from "./permissions";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -19,10 +21,8 @@ import { errorText, RequestError } from "./api";
 export function ManagementForm({
   page,
   mutate,
-}: {
-  page: ViewEnvelope<FormView>;
-  mutate: Actions["mutate"];
-}) {
+  editor,
+}: { page: ViewEnvelope<FormView> } & Actions) {
   useLocale();
   const { view, data } = page;
   const navigate = useNavigate();
@@ -35,9 +35,24 @@ export function ManagementForm({
   const inviting = kind === "users" && data.mode === "create";
   const invitationDomains =
     view === "UserFormView" ? data.invitation_domains : null;
+  const [original] = useState(data.form);
   const fields =
-    kind === "apps"
-      ? appFields
+    view === "AppFormView"
+      ? appFields(
+          data.categories,
+          original.category_id,
+          isSuper(data.layout) && (
+            <Link
+              component="button"
+              type="button"
+              variant="body2"
+              sx={{ minHeight: 28 }}
+              onClick={() => editCategory(editor)}
+            >
+              {t("新建分类")}
+            </Link>
+          ),
+        )
       : kind === "users"
         ? inviting
           ? isSuper(data.layout)
@@ -119,6 +134,9 @@ export function ManagementForm({
                 ) {
                   throw new RequestError("invalid_limited_sessions");
                 }
+                if (rest.category_id === (original.category_id ?? ""))
+                  delete rest.category_id;
+                else rest.portal_revision = original.portal_revision;
                 await mutate(path, { ...rest, max_sessions: limit }, () =>
                   navigate(`/dashboard/${kind}`),
                 );

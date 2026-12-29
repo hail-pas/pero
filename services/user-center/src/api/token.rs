@@ -4,6 +4,7 @@ use pero_api_axum::oauth::{
     token_error_response, token_error_unauthorized_response, token_success_response,
 };
 
+use crate::service::monitor::{Outcome, Stage};
 use crate::service::token::{TokenEndpointError, TokenRequest, TokenService};
 use crate::state::app::AppState;
 
@@ -22,16 +23,28 @@ pub async fn token(
     headers: axum::http::HeaderMap,
     body: Params,
 ) -> Result<Response, TokenEndpointError> {
-    let form = parse(body, &headers, false)?;
-    TokenService::new(&state)
-        .exchange(
-            &form,
-            &source.for_rate_limit(),
-            source.0,
-            crate::web::util::user_agent(&headers),
-        )
-        .await
-        .map(token_success_response)
+    let result = async {
+        let form = parse(body, &headers, false)?;
+        TokenService::new(&state)
+            .exchange(
+                &form,
+                &source.for_rate_limit(),
+                source.0,
+                crate::web::util::user_agent(&headers),
+            )
+            .await
+    }
+    .await;
+    let outcome = match &result {
+        Ok(_) => Outcome::Success,
+        Err(error) => error.outcome(),
+    };
+    let stage = match outcome {
+        Outcome::Pending | Outcome::SlowDown => Stage::Device,
+        _ => Stage::Token,
+    };
+    state.monitor.record(stage, outcome);
+    result.map(token_success_response)
 }
 
 type Params = Result<axum::Form<Vec<(String, String)>>, axum::extract::rejection::FormRejection>;

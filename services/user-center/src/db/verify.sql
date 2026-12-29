@@ -1,7 +1,37 @@
 SELECT user_id,handle FROM passkey_users LIMIT 0;
+SELECT pg_visible_in_snapshot(active_since_xid,pg_current_snapshot()) FROM tenant_members LIMIT 0;
+SELECT pg_visible_in_snapshot(inbox_visible_xid,pg_current_snapshot()) FROM apps LIMIT 0;
+SELECT pg_visible_in_snapshot(inbox_visible_xid,pg_current_snapshot()) FROM tenants LIMIT 0;
+SELECT pg_visible_in_snapshot(inbox_visible_xid,pg_current_snapshot()) FROM user_app_access LIMIT 0;
 SELECT id,user_id,credential_id,credential,name,created_at,last_used_at FROM user_passkeys LIMIT 0;
 SELECT id,user_id,kind,event_id,app_id,tenant_id,app_name,tenant_name,deadline,current,created_at,read_at,archived_at,archived FROM account_messages LIMIT 0;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+        WHERE a.attrelid='inbox_messages'::regclass AND a.attname='published_xid' AND a.atttypid='xid8'::regtype
+          AND pg_get_expr(d.adbin,d.adrelid)='pg_current_xact_id()') THEN
+        RAISE EXCEPTION 'Missing inbox publication guard';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='tenant_members'::regclass
+        AND tgname='inbox_member_activation' AND tgenabled IN ('O','A')
+        AND tgfoid='inbox_member_activation()'::regprocedure) THEN
+        RAISE EXCEPTION 'Missing inbox membership guard';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM (VALUES
+            ('apps','inbox_app_reactivated'), ('tenants','inbox_tenant_reactivated'),
+            ('user_app_access','inbox_access_inserted'), ('user_app_access','inbox_access_changed')
+        ) AS expected(relation,guard)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t
+            WHERE t.tgrelid=expected.relation::regclass AND t.tgname=expected.guard
+              AND t.tgenabled IN ('O','A') AND t.tgfoid='inbox_visibility_changed()'::regprocedure)
+    ) THEN
+        RAISE EXCEPTION 'Missing inbox visibility guard';
+    END IF;
+END $$;
 SELECT user_id,app_id,favorited_at,last_opened_at FROM user_portal_apps LIMIT 0;
+SELECT id,name,enabled,revision FROM portal_categories LIMIT 0;
+SELECT app_id,category_id,launch_client_id,notice,notice_from,notice_until,revision FROM app_portal_settings LIMIT 0;
+SELECT user_id,app_id,tenant_id FROM user_portal_spaces LIMIT 0;
 SELECT user_id, app_id, permission FROM admin_app_permissions LIMIT 0;
 SELECT user_id, permission FROM admin_permissions LIMIT 0;
 SELECT user_id, role, permission_revision FROM admin_roles LIMIT 0;
@@ -43,6 +73,7 @@ BEGIN
         'access_groups', 'access_group_members', 'access_group_apps',
         'admin_app_permissions', 'admin_permissions', 'admin_roles', 'application_access_requests',
         'account_resync_jobs',
+        'portal_categories','app_portal_settings','user_portal_spaces',
         'account_sync_deliveries', 'apps', 'audit_events', 'authorization_codes', 'authorization_requests',
         'backchannel_logout_deliveries', 'contact_change_requests', 'enrollments', 'identities',
         'identity_provider_keys', 'identity_providers', 'login_events', 'notification_deliveries',
@@ -60,6 +91,7 @@ BEGIN
     FOREACH object_name IN ARRAY ARRAY[
         'device_authorizations_user_code_mac_key','device_authorizations_device_code_hash_key','revoked_service_tokens_pkey','passkey_users_handle_key', 'user_passkeys_credential_id_key',
         'uq_oauth_client_app', 'ux_inbox_event', 'ux_inbox_deadline', 'user_portal_apps_pkey',
+        'portal_categories_pkey','portal_categories_name_key','app_portal_settings_pkey','user_portal_spaces_pkey','ix_portal_category','ix_portal_tenant',
         'ix_device_expiry', 'ix_device_app', 'ix_device_approval', 'ix_device_client', 'ix_device_user', 'ix_device_tenant',
         'ix_revoked_service_tokens_expiry', 'ix_revoked_service_tokens_client', 'ix_passkeys_user', 'ix_portal_opened',
         'ix_inbox_created', 'ix_inbox_due', 'ix_inbox_user', 'ix_inbox_unread', 'ix_inbox_app', 'ix_inbox_tenant',
@@ -91,6 +123,7 @@ BEGIN
                                       'ck_enrollment_group', 'ck_registration_policies_emergency_stop', 'ck_application_access_request_decision',
                                       'ck_application_access_request_term',
                                       'ck_resync_status',
+                                      'fk_portal_client','fk_portal_access','ck_portal_notice',
                                       'ck_notification_outbox_owner', 'account_sync_deliveries_kind_check'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace=current_schema()::regnamespace
                        AND conname=object_name AND convalidated AND conenforced) THEN
@@ -103,6 +136,7 @@ BEGIN
                                       'tenant_session_revocation','tenant_member_session_revocation','notification_outbox_deleted',
                                       'tenant_invitation_notification_cancelled','user_access_notifications_changed',
                                       'invalidate_account_resync',
+                                      'forget_portal_space',
                                       'user_account_sync','membership_account_sync','client_account_sync','app_account_sync',
                                       'tg_pero_personal_tenant','tenant_membership_sync','tenant_status_sync','tenant_member_count_sync',
                                       'aa_tenant_app_history_access','aa_tenant_app_history_member',

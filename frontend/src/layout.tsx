@@ -1,4 +1,4 @@
-import { InboxBell } from "./inbox";
+import { InboxBell, MessageReturn } from "./inbox";
 import { FilingLink } from "./components/filing-link";
 import AdminPanelSettingsOutlined from "@mui/icons-material/AdminPanelSettingsOutlined";
 import ApartmentOutlined from "@mui/icons-material/ApartmentOutlined";
@@ -13,6 +13,7 @@ import FingerprintOutlined from "@mui/icons-material/FingerprintOutlined";
 import GroupOutlined from "@mui/icons-material/GroupOutlined";
 import GroupsOutlined from "@mui/icons-material/GroupsOutlined";
 import HistoryOutlined from "@mui/icons-material/HistoryOutlined";
+import MonitorHeartOutlined from "@mui/icons-material/MonitorHeartOutlined";
 import HomeOutlined from "@mui/icons-material/HomeOutlined";
 import InboxOutlined from "@mui/icons-material/InboxOutlined";
 import KeyboardArrowDownRounded from "@mui/icons-material/KeyboardArrowDownRounded";
@@ -46,7 +47,7 @@ import logoUrl from "./assets/logo.svg?no-inline";
 import type { ApprovalSummary, UserLayout } from "./contracts";
 import { t, useLocale } from "./i18n";
 import { LanguageSwitcher } from "./language-switcher";
-import { can, canReviewAppRequests, isSuper } from "./permissions";
+import { can, canDiagnose, canReviewAppRequests, isSuper } from "./permissions";
 import { ThemeSwitcher } from "./theme-switcher";
 
 const sidebarWidth = 226;
@@ -121,6 +122,7 @@ const adminGroups: readonly NavGroup[] = [
       ["/dashboard", "管理概览", <DashboardOutlined />],
       ["/dashboard/apps", "应用管理", <AppsOutlined />],
       ["/dashboard/approvals", "访问审批", <InboxOutlined />],
+      ["/dashboard/access-diagnostics", "访问诊断", <FactCheckOutlined />],
     ],
   ],
   [
@@ -136,6 +138,7 @@ const adminGroups: readonly NavGroup[] = [
   [
     "运维",
     [
+      ["/dashboard/monitor", "认证运行监控", <MonitorHeartOutlined />],
       ["/dashboard/events", "登录记录", <HistoryOutlined />],
       ["/dashboard/registration", "注册与邀请", <PersonAddAltOutlined />],
       ["/dashboard/notifications", "通知投递", <NotificationsOutlined />],
@@ -146,8 +149,14 @@ const adminGroups: readonly NavGroup[] = [
 
 function permitted(layout: UserLayout | undefined, path: string) {
   if (!layout?.can_access_dashboard) return false;
+  if (path === "/dashboard/monitor")
+    return (
+      layout.operations_monitor === true &&
+      (can(layout, "events.read") || can(layout, "notifications.read"))
+    );
   if (isSuper(layout) || path === "/dashboard") return true;
   if (path === "/dashboard/approvals") return canReviewAppRequests(layout);
+  if (path === "/dashboard/access-diagnostics") return canDiagnose(layout);
   if (path === "/dashboard/apps")
     return (
       layout.has_visible_apps ??
@@ -167,6 +176,8 @@ function permitted(layout: UserLayout | undefined, path: string) {
 
 function currentPage(pathname: string, path: string) {
   if (pathname === path) return true;
+  if (pathname === "/dashboard/portal/categories")
+    return path === "/dashboard/apps";
   if (
     path === "/account/security" &&
     ["/account/change-password", "/account/reauth"].includes(pathname)
@@ -204,7 +215,10 @@ export function Brand({
         width={sidebar ? 35 : 30}
         height={sidebar ? 35 : 30}
       />
-      <Box sx={sidebar ? { ...sidebarLabel, flexShrink: 0 } : undefined}>
+      <Box
+        hidden={!sidebar && iconOnly}
+        sx={sidebar ? { ...sidebarLabel, flexShrink: 0 } : undefined}
+      >
         <Box>
           <Typography
             component="span"
@@ -363,12 +377,14 @@ function SidebarLink({
 }
 
 export function Layout({
+  inboxScope,
   layout,
   approvals,
   children,
   onLogout,
 }: {
   layout: UserLayout;
+  inboxScope?: string;
   approvals?: ApprovalSummary;
   children: ReactNode;
   onLogout: () => void;
@@ -376,6 +392,7 @@ export function Layout({
   useLocale();
   const { pathname, key } = useLocation();
   const desktop = useMediaQuery((theme) => theme.breakpoints.up("md"));
+  const compactHeader = useMediaQuery("(max-width: 359px)");
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const [open, setOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
@@ -653,7 +670,7 @@ export function Layout({
                 >
                   <MenuRounded />
                 </IconButton>
-                <Brand />
+                <Brand iconOnly={compactHeader} />
               </>
             )}
           </Stack>
@@ -665,7 +682,10 @@ export function Layout({
               gap: { xs: 0, sm: 0.75 },
             }}
           >
-            <InboxBell key={layout.user_username} />
+            <InboxBell
+              key={`${layout.inbox_scope ?? layout.user_username}:${inboxScope}`}
+              scope={layout.inbox_scope}
+            />
             <ThemeSwitcher />
             <LanguageSwitcher />
             <Button
@@ -765,7 +785,10 @@ export function Layout({
             "&:focus": { outline: "none" },
           }}
         >
-          <div className="workspace-entry">{children}</div>
+          <div className="workspace-entry">
+            <MessageReturn />
+            {children}
+          </div>
         </Box>
         <Box
           component="footer"

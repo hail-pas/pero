@@ -1,4 +1,4 @@
-import { can, isSuper } from "./permissions";
+import { can, canDiagnose, isSuper } from "./permissions";
 import AddRounded from "@mui/icons-material/AddRounded";
 import EditRounded from "@mui/icons-material/EditRounded";
 import MoreHorizRounded from "@mui/icons-material/MoreHorizRounded";
@@ -146,6 +146,26 @@ export function ManagementDetail({
       )}
       {(isUser || isApp) && (
         <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1, mb: 3 }}>
+          {isApp && editAction && (
+            <Button
+              component={RouterLink}
+              to={`${base}/portal`}
+              variant="outlined"
+            >
+              {t("门户设置")}
+            </Button>
+          )}
+          {isUser && canDiagnose(data.layout) && (
+            <Button
+              component={RouterLink}
+              to={`/dashboard/access-diagnostics?user_id=${row.id}`}
+              variant="outlined"
+              color="inherit"
+              size="small"
+            >
+              {t("访问诊断")}
+            </Button>
+          )}
           {isUser && superAdmin && (
             <Button
               component={RouterLink}

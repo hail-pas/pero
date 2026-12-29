@@ -1370,7 +1370,9 @@ test("administrator recovery and integration diagnostics expose the intended act
   await page.getByRole("button", { name: "已保存，关闭" }).click();
   await page.goto("/dashboard/apps/app-1/integration");
   await expect(
-    page.getByText("已登记诊断回调地址", { exact: true }),
+    page
+      .getByRole("alert")
+      .filter({ hasText: "检查未通过：已登记诊断回调地址" }),
   ).toBeVisible();
   await expect(
     page.getByText(/"token_endpoint_auth_method": "none"/),

@@ -1,0 +1,8 @@
+{
+  "issuer": "https://id.example.org",
+  "client_id": "lab-tv",
+  "token_endpoint_auth_method": "none",
+  "scope": "openid",
+  "grant_types": ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"],
+  "verification_uri": "https://id.example.org/device"
+}

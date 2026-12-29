@@ -1,5 +1,10 @@
 //! Credential changes share the user lock and commit with their session and audit effects.
-use super::{ManagementError, login::LoginService, security as sec};
+use super::{
+    ManagementError,
+    login::LoginService,
+    monitor::{Outcome, Stage},
+    passkey, security as sec,
+};
 use crate::{db::entity::sso_sessions, state::app::AppState};
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
@@ -60,10 +65,8 @@ pub async fn record_oidc_reauthentication(
     .await?
     .ok_or(ManagementError::Invalid("unauthorized"))?;
     ensure_oidc_reauthentication_allowed(&txn, &current).await?;
-    let now = time::OffsetDateTime::now_utc();
-    let authenticated_at = authenticated_at
-        .filter(|at| sec::within_max_age(*at, now, state.config.sso.primary_auth_max_age_seconds))
-        .ok_or(ManagementError::Invalid("reauth_required"))?;
+    let authenticated_at = authenticated_at.ok_or(ManagementError::Invalid("reauth_required"))?;
+    require_recent_primary(state, authenticated_at, OffsetDateTime::now_utc())?;
     let provider = super::provider::require_enabled_social(&txn, provider_id).await?;
     if provider.kind != IdentityProviderKind::Oidc {
         return Err(ManagementError::Invalid("provider_misconfigured"));
@@ -81,8 +84,26 @@ pub async fn record_oidc_reauthentication(
     }
     // Only the browser receiving the callback gets the credential that can use the proof.
     let rotation = rotate_session(&txn, &current, Some(authenticated_at)).await?;
+    let now = OffsetDateTime::now_utc();
+    sec::RecentAuthPolicy::from(&state.config.sso).require_live(&current, now)?;
+    require_recent_primary(state, authenticated_at, now)?;
     txn.commit().await?;
     Ok(rotation)
+}
+
+fn require_recent_primary(
+    state: &AppState,
+    authenticated_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Result<(), ManagementError> {
+    if !sec::within_max_age(
+        authenticated_at,
+        now,
+        state.config.sso.primary_auth_max_age_seconds,
+    ) {
+        return Err(ManagementError::Invalid("reauth_required"));
+    }
+    Ok(())
 }
 
 async fn rotate_session(
@@ -114,7 +135,6 @@ pub struct Change {
     pub token: Option<String>,
 }
 
-#[derive(Clone, Copy)]
 pub enum Action {
     Verify {
         expires_at: time::OffsetDateTime,
@@ -122,7 +142,7 @@ pub enum Action {
     },
     Recover,
     Reauth {
-        ip: Option<ipnetwork::IpNetwork>,
+        primary: Primary,
         challenge_expires_at: Option<OffsetDateTime>,
     },
     Setup,
@@ -131,8 +151,20 @@ pub enum Action {
     Codes,
 }
 
+pub enum Primary {
+    Password {
+        password: String,
+        ip: Option<ipnetwork::IpNetwork>,
+    },
+    Oidc,
+    Passkey {
+        proof: Box<passkey::Reauthentication>,
+        credential: String,
+    },
+}
+
 impl Action {
-    fn audit_name(self) -> &'static str {
+    fn audit_name(&self) -> &'static str {
         match self {
             Self::Verify { .. } => "security:verify",
             Self::Recover => "security:recover",
@@ -150,7 +182,36 @@ pub async fn change(
     s: &sso_sessions::Model,
     action: Action,
     code: &str,
-    password: &str,
+) -> Result<Change, ManagementError> {
+    let mut stage = match &action {
+        Action::Verify { .. } => Some(Stage::Mfa),
+        // OIDC already had a primary decision at the callback.
+        Action::Reauth {
+            primary: Primary::Oidc,
+            ..
+        } => None,
+        Action::Reauth { .. } => Some(Stage::Primary),
+        _ => None,
+    };
+    let result = apply_change(state, s, action, code, &mut stage).await;
+    if let Some(stage) = stage {
+        state.monitor.record(
+            stage,
+            result
+                .as_ref()
+                .err()
+                .map_or(Outcome::Success, Outcome::management),
+        );
+    }
+    result
+}
+
+async fn apply_change(
+    state: &AppState,
+    s: &sso_sessions::Model,
+    action: Action,
+    code: &str,
+    stage: &mut Option<Stage>,
 ) -> Result<Change, ManagementError> {
     use pero_cache_redis::{RateLimitError, enforce_rate_limit};
     let key = crate::cache::key::mfa_attempt.key(&s.user_id.to_string())?;
@@ -160,6 +221,7 @@ pub async fn change(
             RateLimitError::Denied { .. } => ManagementError::Invalid("rate_limited"),
             RateLimitError::Redis(e) => ManagementError::Credential(e),
         })?;
+    let login = LoginService::new(&state.db, &state.cache);
     let txn = state.db.begin().await?;
     let user =
         crate::service::password::PasswordIdentityService::lock_user(&txn, s.user_id).await?;
@@ -177,12 +239,22 @@ pub async fn change(
     .one(&txn)
     .await?
     .ok_or(ManagementError::Invalid("unauthorized"))?;
+    let policy = sec::RecentAuthPolicy::from(&state.config.sso);
+    policy.require_live(&current, OffsetDateTime::now_utc())?;
+    let mut primary_at = None;
+    let mut passkey_deadline = None;
+    let mut mfa_deadline = None;
+    let mut reused_mfa = false;
     let f = sec::factor(&txn, s.user_id).await?;
     let enabled = f.as_ref().is_some_and(|f| f.enabled);
     let pending = current.mfa_required && current.mfa_verified_at.is_none();
-    let policy = sec::RecentAuthPolicy::from(&state.config.sso);
     let mut codes = None;
-    let mut password_login = None;
+    let mut password_login = false;
+    let audit_name = action.audit_name();
+    let rotate = matches!(
+        action,
+        Action::Verify { .. } | Action::Enable | Action::Reauth { .. } | Action::Recover
+    );
     match action {
         Action::Verify {
             expires_at,
@@ -195,6 +267,10 @@ pub async fn change(
             if refresh && !policy.recent_primary(&current, now) {
                 return Err(ManagementError::Invalid("reauth_required"));
             }
+            if refresh {
+                primary_at = current.reauthenticated_at;
+            }
+            mfa_deadline = Some(expires_at);
             if expires_at <= now {
                 return Err(ManagementError::Invalid("mfa_challenge_expired"));
             }
@@ -231,58 +307,75 @@ pub async fn change(
             codes = Some(vec![]);
         }
         Action::Reauth {
-            ip,
+            primary,
             challenge_expires_at,
         } => {
             if (pending && enabled) || current.recovery_pending {
                 return Err(ManagementError::Invalid("unauthorized"));
             }
+            let authenticated_at = match primary {
+                Primary::Passkey { proof, credential } => {
+                    if current.mfa_required && !enabled {
+                        return Err(ManagementError::Invalid("unauthorized"));
+                    }
+                    passkey_deadline = Some(proof.deadline);
+                    passkey::verify_reauthentication(state, &txn, &current, *proof, &credential)
+                        .await?;
+                    OffsetDateTime::now_utc()
+                }
+                Primary::Oidc => policy
+                    .pending_oidc_proof(&current, OffsetDateTime::now_utc())
+                    .ok_or(ManagementError::Invalid("reauth_required"))?,
+                Primary::Password { password, ip } => {
+                    // Serialize the lockout check and failure increment with
+                    // other reauth attempts. Write login events after rollback.
+                    if login.is_account_locked(s.user_id).await.map_err(|_| {
+                        ManagementError::Credential(pero_error::AppError::internal(
+                            "password_lock_unavailable",
+                            "Password lock unavailable",
+                        ))
+                    })? {
+                        txn.rollback().await?;
+                        login.record_failure(s.user_id, None, None, ip).await;
+                        return Err(ManagementError::Invalid("account_locked"));
+                    }
+                    let identity = super::password::PasswordIdentityService::find(&txn, s.user_id)
+                        .await?
+                        .ok_or(ManagementError::Invalid("invalid_credentials"))?;
+                    if !super::password::PasswordIdentityService::verify_password_hash(
+                        &password,
+                        identity.password_hash.as_deref(),
+                    )
+                    .await?
+                    {
+                        login.incr_failure(s.user_id).await;
+                        txn.rollback().await?;
+                        login
+                            .record_failure(s.user_id, Some(identity.id), None, ip)
+                            .await;
+                        return Err(ManagementError::Invalid("invalid_credentials"));
+                    }
+                    password_login = true;
+                    OffsetDateTime::now_utc()
+                }
+            };
+            primary_at = Some(authenticated_at);
             let now = OffsetDateTime::now_utc();
             let mfa_verified_at = if enabled && !policy.recent_mfa(&current, now) {
+                mfa_deadline = challenge_expires_at;
+                if let Some(primary) = stage.replace(Stage::Mfa) {
+                    state.monitor.record(primary, Outcome::Success);
+                }
                 if challenge_expires_at.is_none_or(|expires_at| expires_at <= now) {
                     return Err(ManagementError::Invalid("mfa_challenge_expired"));
                 }
                 sec::verify(&txn, s.user_id, f.as_ref(), code, false).await?;
                 Some(OffsetDateTime::now_utc())
             } else {
+                reused_mfa = enabled;
                 None
             };
-            let authenticated_at = if password.is_empty() {
-                policy
-                    .pending_oidc_proof(&current, time::OffsetDateTime::now_utc())
-                    .ok_or(ManagementError::Invalid("reauth_required"))?
-            } else {
-                let login = LoginService::new(&state.db, &state.cache);
-                if login.is_account_locked(s.user_id).await.map_err(|_| {
-                    ManagementError::Credential(pero_error::AppError::internal(
-                        "password_lock_unavailable",
-                        "Password lock unavailable",
-                    ))
-                })? {
-                    txn.rollback().await?;
-                    login.record_failure(s.user_id, None, None, ip).await;
-                    return Err(ManagementError::Invalid("account_locked"));
-                }
-                let identity = super::password::PasswordIdentityService::find(&txn, s.user_id)
-                    .await?
-                    .ok_or(ManagementError::Invalid("invalid_credentials"))?;
-                if !crate::service::password::PasswordIdentityService::verify_password_hash(
-                    password,
-                    identity.password_hash.as_deref(),
-                )
-                .await?
-                {
-                    login.incr_failure(s.user_id).await;
-                    txn.rollback().await?;
-                    login
-                        .record_failure(s.user_id, Some(identity.id), None, ip)
-                        .await;
-                    return Err(ManagementError::Invalid("invalid_credentials"));
-                }
-                password_login = Some(login);
-                time::OffsetDateTime::now_utc()
-            };
-            sec::execute(&txn,"UPDATE sso_sessions SET reauthenticated_at=$2,mfa_verified_at=COALESCE($3,mfa_verified_at) WHERE id=$1",vec![s.id.into(), authenticated_at.into(), mfa_verified_at.into()]).await?;
+            sec::execute(&txn,"UPDATE sso_sessions SET reauthenticated_at=$2,mfa_verified_at=COALESCE($3,mfa_verified_at),oidc_reauthenticated_at=NULL WHERE id=$1",vec![s.id.into(), authenticated_at.into(), mfa_verified_at.into()]).await?;
         }
         Action::Setup => {
             if enabled && !current.recovery_pending {
@@ -357,18 +450,31 @@ pub async fn change(
             sec::notify(&txn, &user, "mfa_changed").await?;
         }
     }
-    sec::execute(&txn,"INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status) VALUES($1,$2,$3,'/account/security','success',200)",vec![user.id.into(),user.username.into(),action.audit_name().into()]).await?;
-    let (token, session_id) = if matches!(
-        action,
-        Action::Verify { .. } | Action::Enable | Action::Reauth { .. } | Action::Recover
-    ) {
+    sec::execute(&txn,"INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status) VALUES($1,$2,$3,'/account/security','success',200)",vec![user.id.into(),user.username.into(),audit_name.into()]).await?;
+    let (token, session_id) = if rotate {
+        policy.require_live(&current, OffsetDateTime::now_utc())?;
         let (raw, next_id) = rotate_session(&txn, &current, None).await?;
         (Some(raw), next_id)
     } else {
         (None, s.id)
     };
+    // Even audit, grant revocation and rotation can block. No updated proof,
+    // counter or cookie may escape if the old session or a challenge aged out.
+    let now = OffsetDateTime::now_utc();
+    policy.require_live(&current, now)?;
+    if passkey_deadline.is_some_and(|deadline| deadline <= now) {
+        return Err(ManagementError::Invalid("passkey_expired"));
+    }
+    if mfa_deadline.is_some_and(|deadline| deadline <= now)
+        || (reused_mfa && !policy.recent_mfa(&current, now))
+    {
+        return Err(ManagementError::Invalid("mfa_challenge_expired"));
+    }
+    if let Some(at) = primary_at {
+        require_recent_primary(state, at, now)?;
+    }
     txn.commit().await?;
-    if let Some(login) = password_login {
+    if password_login {
         login.clear_failures(s.user_id).await;
     }
     Ok(Change {

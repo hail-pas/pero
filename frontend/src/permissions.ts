@@ -16,11 +16,17 @@ export function can(
 export const isSuper = (layout: UserLayout | undefined) =>
   !!layout?.admin_access?.super_admin;
 
-export function canReviewAppRequests(layout: UserLayout | undefined) {
+function canAnyApp(layout: UserLayout | undefined, permission: string) {
   return (
     isSuper(layout) ||
     Object.values(layout?.admin_access?.app_grants ?? {}).some((grants) =>
-      grants.includes("apps.members.manage"),
+      grants.includes(permission),
     )
   );
 }
+
+export const canDiagnose = (layout: UserLayout | undefined) =>
+  canAnyApp(layout, "apps.members.read");
+
+export const canReviewAppRequests = (layout: UserLayout | undefined) =>
+  canAnyApp(layout, "apps.members.manage");

@@ -28,6 +28,9 @@ test("activity queries refresh rows and preserve combined filters", async ({
       created_at: "2026-10-29T04:00:00Z",
     },
   ];
+  await page.route("**/account/messages/summary", (route) =>
+    route.fulfill({ json: { code: 0, data: { unread_count: 0 } } }),
+  );
   await page.route(/\/dashboard\/events(?:\?|$)/, async (route) => {
     if (!route.request().headers().accept?.includes("application/json"))
       return route.continue();

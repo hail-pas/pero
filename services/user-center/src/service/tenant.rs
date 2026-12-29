@@ -340,6 +340,7 @@ pub struct ReceivedInvitation {
 pub async fn received_invitations<C: ConnectionTrait>(
     db: &C,
     user: &crate::db::entity::users::Model,
+    invitation: Option<Uuid>,
 ) -> Result<Vec<ReceivedInvitation>> {
     Ok(
         ReceivedInvitation::find_by_statement(Statement::from_sql_and_values(
@@ -347,10 +348,10 @@ pub async fn received_invitations<C: ConnectionTrait>(
             format!(
                 "SELECT i.id, t.name AS tenant_name, i.role, {INVITATION_STATUS} AS status, i.expires_at
                 FROM tenant_invitations i JOIN tenants t ON t.id = i.tenant_id
-                WHERE i.invitee_id = $1
+                WHERE i.invitee_id = $1 AND t.status <> 'deleted' AND ($2::uuid IS NULL OR i.id=$2)
                 ORDER BY i.created_at DESC, i.id DESC"
             ),
-            [user.id.into()],
+            [user.id.into(), invitation.into()],
         ))
         .all(db)
         .await?,

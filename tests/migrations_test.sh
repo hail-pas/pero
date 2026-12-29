@@ -46,6 +46,21 @@ check_schema_drift 'ALTER TABLE apps DISABLE TRIGGER invalidate_device_requests'
 check_schema_drift 'ALTER TABLE tenant_app_epochs RENAME COLUMN epoch TO missing' \
                    'ALTER TABLE tenant_app_epochs RENAME COLUMN missing TO epoch'
 check_schema_drift 'ALTER INDEX ux_resync_running RENAME TO missing' 'ALTER INDEX missing RENAME TO ux_resync_running'
+check_schema_drift 'ALTER INDEX ix_portal_tenant RENAME TO missing' 'ALTER INDEX missing RENAME TO ix_portal_tenant'
+check_schema_drift 'ALTER TABLE user_app_access DISABLE TRIGGER forget_portal_space' \
+                   'ALTER TABLE user_app_access ENABLE TRIGGER forget_portal_space'
+check_schema_drift 'ALTER TABLE inbox_messages RENAME COLUMN published_xid TO missing' \
+                   'ALTER TABLE inbox_messages RENAME COLUMN missing TO published_xid'
+check_schema_drift 'ALTER TABLE inbox_messages ALTER COLUMN published_xid DROP DEFAULT' \
+                   'ALTER TABLE inbox_messages ALTER COLUMN published_xid SET DEFAULT pg_current_xact_id()'
+check_schema_drift 'ALTER TABLE tenant_members DISABLE TRIGGER inbox_member_activation' \
+                   'ALTER TABLE tenant_members ENABLE TRIGGER inbox_member_activation'
+check_schema_drift 'ALTER TABLE apps DISABLE TRIGGER inbox_app_reactivated' \
+                   'ALTER TABLE apps ENABLE TRIGGER inbox_app_reactivated'
+check_schema_drift 'ALTER TABLE tenants RENAME COLUMN inbox_visible_xid TO missing' \
+                   'ALTER TABLE tenants RENAME COLUMN missing TO inbox_visible_xid'
+check_schema_drift 'ALTER TABLE user_app_access DISABLE TRIGGER inbox_access_changed' \
+                   'ALTER TABLE user_app_access ENABLE TRIGGER inbox_access_changed'
 check_schema_drift 'ALTER TABLE oauth_clients DISABLE TRIGGER invalidate_account_resync' \
                    'ALTER TABLE oauth_clients ENABLE TRIGGER invalidate_account_resync'
 check_schema_drift 'ALTER TABLE authorization_codes RENAME COLUMN diagnostic_request_id TO missing' \

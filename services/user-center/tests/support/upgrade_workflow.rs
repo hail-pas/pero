@@ -9,6 +9,7 @@ include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 // Construct the historical database only in the fixture's fresh, private schema.
 pub(super) async fn previous_release(
     config: &AppConfig,
+    version: usize,
 ) -> (DatabaseConnection, pero_db_seaorm::DatabaseGuard) {
     let (db, guard) = config
         .database
@@ -19,7 +20,7 @@ pub(super) async fn previous_release(
         .unwrap();
     let tx = db.begin().await.unwrap();
     tx.execute_unprepared("CREATE TABLE schema_migrations(version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())").await.unwrap();
-    for (name, sql) in &MIGRATIONS[..2] {
+    for (name, sql) in &MIGRATIONS[..version] {
         tx.execute_unprepared(sql).await.unwrap();
         tx.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -75,7 +76,7 @@ async fn pending(f: &Fixture) -> Vec<(Uuid, time::OffsetDateTime)> {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn from_002_through_diagnostic_revocation_and_release_gate() {
-    let f = Fixture::build(true).await;
+    let f = Fixture::build(Some(2)).await;
     // A populated fallback schema is not the service's migration target.
     f.sql(
         "SELECT set_config('search_path','pg_catalog,' || current_setting('search_path'),false)",

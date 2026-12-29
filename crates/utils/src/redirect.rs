@@ -146,6 +146,10 @@ pub fn validate_optional_provider_endpoint_uri(
 }
 
 pub fn validate_public_http_url(uri: &str) -> Result<(), PublicHttpUrlError> {
+    parse_public_http_url(uri).map(|_| ())
+}
+
+pub fn parse_public_http_url(uri: &str) -> Result<url::Url, PublicHttpUrlError> {
     let parsed = url::Url::parse(uri).map_err(|_| PublicHttpUrlError::Invalid)?;
     if !DEFAULT_ALLOWED_REDIRECT_SCHEMES.contains(&parsed.scheme()) {
         return Err(PublicHttpUrlError::InvalidScheme);
@@ -162,7 +166,7 @@ pub fn validate_public_http_url(uri: &str) -> Result<(), PublicHttpUrlError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(PublicHttpUrlError::UserInfoNotAllowed);
     }
-    Ok(())
+    Ok(parsed)
 }
 
 pub fn validate_optional_public_http_url(uri: Option<&str>) -> Result<(), PublicHttpUrlError> {

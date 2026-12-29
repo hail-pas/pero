@@ -217,14 +217,32 @@ pub(crate) async fn deliver_one(state: &AppState) -> Result<bool, DbErr> {
     Ok(true)
 }
 
+pub(crate) async fn summary(db: &impl ConnectionTrait) -> Result<super::delivery::Summary, DbErr> {
+    super::delivery::Summary::find_by_statement(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT count(*) AS pending,
+            count(*) FILTER(WHERE (o.leased_until IS NULL OR o.leased_until<=now())
+                              AND o.next_attempt_at<now()-interval '5 minutes') AS overdue,
+            count(*) FILTER(WHERE (o.leased_until IS NULL OR o.leased_until<=now())
+                              AND o.attempts>=3) AS failing,
+            greatest(0,extract(epoch FROM now()-min(d.created_at)))::bigint AS oldest_seconds
+         FROM notification_outbox o LEFT JOIN notification_deliveries d ON d.id=o.id
+         WHERE o.expires_at>now()",
+    ))
+    .one(db)
+    .await?
+    .ok_or_else(|| DbErr::Custom("missing notification summary".into()))
+}
+
 async fn warn_backlog(db: &sea_orm::DatabaseConnection) -> Result<(), DbErr> {
-    if let Some(row) = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
-        "SELECT count(*) AS pending,count(*) FILTER (WHERE (attempts>=3 AND leased_until IS NULL) OR next_attempt_at<now()-interval '5 minutes') AS unhealthy FROM notification_outbox WHERE expires_at>now()".to_owned())).await? {
-        let unhealthy: i64 = row.try_get("", "unhealthy")?;
-        let pending: i64 = row.try_get("", "pending")?;
-        if unhealthy > 0 {
-            tracing::warn!(pending, unhealthy, "Notification backlog requires attention");
-        }
+    let summary = summary(db).await?;
+    if summary.overdue > 0 || summary.failing > 0 {
+        tracing::warn!(
+            pending = summary.pending,
+            overdue = summary.overdue,
+            failing = summary.failing,
+            "Notification backlog requires attention"
+        );
     }
     Ok(())
 }

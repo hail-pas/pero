@@ -37,10 +37,10 @@ import {
   type PhoneNumberDraft,
   type PhoneNumberMode,
 } from "./components/phone-number-field";
-import type { ClientSummary } from "./contracts";
+import type { ClientSummary, PortalCategory } from "./contracts";
 import { t, useLocale, type Message } from "./i18n";
 
-export type FieldOptions = string[][];
+export type FieldOptions = (string[] | [string, Message, boolean?])[];
 
 export interface Field {
   name: string;
@@ -518,18 +518,18 @@ export function FieldsForm({
             : {}),
         }}
       >
-        {options.map(([value, title]) => (
-          <MenuItem key={value} value={value}>
+        {options.map(([value, title, disabled]) => (
+          <MenuItem key={value} value={value} disabled={disabled === true}>
             {t(title)}
           </MenuItem>
         ))}
       </TextField>
     );
     return f.labelAction ? (
-      <div key={f.name} className="field-with-action">
+      <Box key={f.name} className="field-with-action" sx={inputProps.sx}>
         {input}
         <span>{f.labelAction}</span>
-      </div>
+      </Box>
     ) : (
       input
     );
@@ -851,16 +851,36 @@ export function invitationValues(values: Values, domains: string[]): Values {
     reason: exception ? values.reason : values.invitation_note,
   };
 }
-export const appFields: Field[] = [
+function categoryOptions(
+  categories: PortalCategory[] = [],
+  current?: Values[string],
+): FieldOptions {
+  const options: FieldOptions = [["", "未分类"]];
+  for (const { id, name } of categories) options.push([id, () => name]);
+  if (current && !categories.some((c) => c.id === current))
+    options.push([String(current), "原分类已停用（保留关联）", true]);
+  return options;
+}
+export const appFields = (
+  categories: PortalCategory[],
+  current: Values[string],
+  labelAction: React.ReactNode,
+): Field[] => [
   {
     ...text("code", "应用标识", true),
-    group: "基本信息",
     hint: "用于生成回调地址和区分应用，创建后不可修改。",
   },
-  { ...text("name", "应用名称", true), group: "基本信息" },
-  { ...text("homepage_url", "应用主页"), group: "基本信息", span: "full" },
-  { ...text("logo_url", "Logo URL"), group: "基本信息", span: "full" },
-  { ...text("description", "应用说明"), group: "基本信息", multiline: true },
+  text("name", "应用名称", true),
+  {
+    name: "category_id",
+    label: "应用分类",
+    labelAction,
+    span: "full",
+    options: categoryOptions(categories, current),
+  },
+  { ...text("homepage_url", "应用主页"), span: "full" },
+  { ...text("logo_url", "Logo URL"), span: "full" },
+  { ...text("description", "应用说明"), multiline: true },
   {
     name: "session_limit_mode",
     label: "设备登录限制",

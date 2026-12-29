@@ -61,8 +61,17 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/account/applications/{id}", post(admission::app))
         .route("/account/applications/{id}/mfa", post(admission::mfa))
+        .route("/account/applications/{id}/open", post(admission::open))
         .route("/account/close", post(admission::close))
         .route("/account/security", get(mfa::get).post(mfa::post))
+        .route(
+            "/account/reauth/passkey/start",
+            post(mfa::passkey_start).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/account/reauth/passkey/finish",
+            post(mfa::passkey_finish).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/account/reauth/{provider}", post(mfa::oidc))
         .route("/account/reauth", get(mfa::get).post(mfa::post))
         .route("/sso/mfa", get(mfa::get).post(mfa::post))

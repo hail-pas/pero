@@ -1,5 +1,8 @@
 use crate::{
-    service::device,
+    service::{
+        device,
+        monitor::{Outcome, Stage},
+    },
     state::app::AppState,
     web::{session::extract_account, util},
 };
@@ -22,6 +25,12 @@ pub struct Action {
     tenant_id: Option<uuid::Uuid>,
 }
 
+impl Action {
+    fn is_decision(&self) -> bool {
+        matches!(self.action.as_str(), "allow" | "allow_takeover" | "deny")
+    }
+}
+
 pub async fn get(State(s): State<AppState>, jar: CookieJar) -> Response {
     render(s, jar, None).await
 }
@@ -35,17 +44,27 @@ pub async fn post(
     if let Some(r) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &s) {
         return r;
     }
+    let failure = |outcome| {
+        if form.is_decision() {
+            s.monitor.record(Stage::Device, outcome);
+        }
+    };
     let Ok(key) = pero_cache_redis::rate_limit_key::rl_token
         .key(&format!("device-verify:{}", source.for_rate_limit()))
     else {
+        failure(Outcome::Dependency);
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match pero_cache_redis::enforce_rate_limit(&s.cache, &key, 20).await {
         Ok(_) => render(s, jar, Some(form)).await,
         Err(pero_cache_redis::RateLimitError::Denied { .. }) => {
+            failure(Outcome::RateLimited);
             pero_api_axum::json_error("rate_limited")
         }
-        Err(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => {
+            failure(Outcome::Dependency);
+            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
     }
 }
 async fn render(s: AppState, jar: CookieJar, form: Option<Action>) -> Response {
@@ -64,7 +83,19 @@ async fn render(s: AppState, jar: CookieJar, form: Option<Action>) -> Response {
                     Err(e) => return util::dependency_error(e),
                 }
             } else {
-                match device::decide(&s, &session, &f.token, f.tenant_id, &f.action).await {
+                let decision = device::decide(&s, &session, &f.token, f.tenant_id, &f.action).await;
+                if f.is_decision() {
+                    s.monitor.record(
+                        Stage::Device,
+                        match decision.as_ref() {
+                            Ok(true) if f.action == "deny" => Outcome::Cancelled,
+                            Ok(true) => Outcome::Success,
+                            Ok(false) => Outcome::Restricted,
+                            Err(_) => Outcome::Dependency,
+                        },
+                    );
+                }
+                match decision {
                     Ok(true) => data["result"] = json!(f.action),
                     Ok(false) => return pero_api_axum::json_error("invalid_device_code"),
                     Err(e) => return util::dependency_error(e),

@@ -699,7 +699,7 @@ export function EnrollmentAdmin({
     </>
   );
 }
-function Sources({ access: a }: { access?: AccessSummary | null }) {
+export function Sources({ access: a }: { access?: AccessSummary | null }) {
   if (!a) return <>—</>;
   const until = (value: string | null) => (value ? date(value) : t("永久有效"));
   return (
@@ -738,7 +738,9 @@ export function Admission({
   mutate,
   ask,
   editor,
-}: { data: ViewDataMap["AdmissionView"] } & Actions) {
+}: {
+  data: Extract<ViewDataMap["AdmissionView"], { portal_version?: null }>;
+} & Actions) {
   const { error: failure, busy, run } = useAction();
   const [search, setSearch] = useState("");
   const [tab, setTab] = useState("all");
@@ -1106,113 +1108,167 @@ export function AccountRequests({
   data,
   ...actions
 }: { data: ViewDataMap["AccountRequestsView"] } & Actions) {
+  const [query] = useSearchParams();
+  const invitation = query.get("invitation");
+  const target = invitation ?? query.get("request");
+  const direct = target !== null;
+  const records = invitation !== null ? data.invitations : data.applications;
+  const unavailable =
+    direct &&
+    (data.target_id !== target ||
+      records.length !== 1 ||
+      records[0].id !== target);
   return (
     <>
       <Heading title={t("我的申请与邀请")} />
-      <Panel title={t("应用访问申请")}>
-        <DataList
-          label={t("应用访问申请")}
-          rows={data.applications}
-          rowKey={(row) => `${row.tenant_id ?? "personal"}:${row.app_id}`}
-          emptyText="暂无应用访问申请"
-          columns={[
-            {
-              label: t("应用"),
-              render: (row) => (
-                <ListIdentity name={row.app_name} secondary={row.app_code} />
-              ),
-            },
-            {
-              label: t("工作空间"),
-              render: (row) =>
-                row.tenant_id ? (
-                  <Button
-                    component={RouterLink}
-                    to={`/account/tenants/${row.tenant_id}`}
-                    size="small"
-                  >
-                    {row.tenant_name}
-                  </Button>
-                ) : (
-                  t("个人空间")
-                ),
-            },
-            {
-              label: t("申请状态"),
-              render: (row) => (
-                <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
-                  <Status
-                    value={
-                      row.status === "pending" ? "pending_approval" : row.status
-                    }
-                  />
-                  {row.until && (
-                    <Typography variant="caption">
-                      {row.intent === "renew" ? t("续期至") : t("截止时间")} ·{" "}
-                      {date(row.until)}
-                    </Typography>
-                  )}
-                  {row.reason && (
-                    <Typography variant="caption" color="text.secondary">
-                      {row.reason}
-                    </Typography>
-                  )}
-                </Stack>
-              ),
-            },
-            { label: t("更新时间"), render: (row) => date(row.updated_at) },
-          ]}
-        />
-      </Panel>
-      <Progress data={data.progress} actions={actions} />
-      <Panel title={t("组织邀请")}>
-        <DataList
-          label={t("组织邀请")}
-          rows={data.invitations}
-          rowKey={(row) => row.id}
-          emptyText="暂无组织邀请"
-          columns={[
-            { label: t("组织"), render: (row) => row.tenant_name },
-            {
-              label: t("角色"),
-              render: (row) => tenantRole(row.role),
-            },
-            {
-              label: t("状态"),
-              render: (row) => (
-                <Status
-                  value={row.status}
-                  label={row.status === "pending" ? t("待接受") : undefined}
-                />
-              ),
-            },
-            { label: t("到期时间"), render: (row) => date(row.expires_at) },
-          ]}
-          actions={(row) =>
-            row.status === "pending" && (
-              <Button
-                size="small"
-                onClick={() =>
-                  actions.ask(
-                    "接受邀请",
-                    `/account/invitations/${row.id}/accept`,
-                    {},
-                    () =>
-                      t("确认以{{role}}身份加入「{{name}}」？", {
-                        name: row.tenant_name,
-                        role: tenantRole(row.role),
-                      }),
+      {direct && (
+        <Button component={RouterLink} to="/account/requests">
+          {t("查看全部申请")}
+        </Button>
+      )}
+      {unavailable ? (
+        <Alert severity="info" tabIndex={-1} ref={focusRecord}>
+          {t(
+            data.target_id === undefined
+              ? "请刷新页面或升级服务后定位原记录。"
+              : "原记录已失效或不可见。",
+          )}
+        </Alert>
+      ) : (
+        <div
+          tabIndex={direct ? -1 : undefined}
+          ref={direct ? focusRecord : undefined}
+        >
+          {invitation === null && (
+            <Panel title={t("应用访问申请")}>
+              <DataList
+                label={t("应用访问申请")}
+                rows={data.applications}
+                rowKey={(row) => `${row.tenant_id ?? "personal"}:${row.app_id}`}
+                emptyText="暂无应用访问申请"
+                columns={[
+                  {
+                    label: t("应用"),
+                    render: (row) => (
+                      <ListIdentity
+                        name={row.app_name}
+                        secondary={row.app_code}
+                      />
+                    ),
+                  },
+                  {
+                    label: t("工作空间"),
+                    render: (row) =>
+                      row.tenant_id ? (
+                        <Button
+                          component={RouterLink}
+                          to={`/account/tenants/${row.tenant_id}`}
+                          size="small"
+                        >
+                          {row.tenant_name}
+                        </Button>
+                      ) : (
+                        t("个人空间")
+                      ),
+                  },
+                  {
+                    label: t("申请状态"),
+                    render: (row) => (
+                      <Stack sx={{ alignItems: "flex-start", gap: 0.5 }}>
+                        <Status
+                          value={
+                            row.status === "pending"
+                              ? "pending_approval"
+                              : row.status
+                          }
+                        />
+                        {row.until && (
+                          <Typography variant="caption">
+                            {row.intent === "renew"
+                              ? t("续期至")
+                              : t("截止时间")}{" "}
+                            · {date(row.until)}
+                          </Typography>
+                        )}
+                        {row.reason && (
+                          <Typography variant="caption" color="text.secondary">
+                            {row.reason}
+                          </Typography>
+                        )}
+                      </Stack>
+                    ),
+                  },
+                  {
+                    label: t("更新时间"),
+                    render: (row) => date(row.updated_at),
+                  },
+                ]}
+              />
+            </Panel>
+          )}
+          {!direct && <Progress data={data.progress} actions={actions} />}
+          {(!direct || invitation !== null) && (
+            <Panel title={t("组织邀请")}>
+              <DataList
+                label={t("组织邀请")}
+                rows={data.invitations}
+                rowKey={(row) => row.id}
+                emptyText="暂无组织邀请"
+                columns={[
+                  { label: t("组织"), render: (row) => row.tenant_name },
+                  {
+                    label: t("角色"),
+                    render: (row) => tenantRole(row.role),
+                  },
+                  {
+                    label: t("状态"),
+                    render: (row) => (
+                      <Status
+                        value={row.status}
+                        label={
+                          row.status === "pending" ? t("待接受") : undefined
+                        }
+                      />
+                    ),
+                  },
+                  {
+                    label: t("到期时间"),
+                    render: (row) => date(row.expires_at),
+                  },
+                ]}
+                actions={(row) =>
+                  row.status === "pending" && (
+                    <Button
+                      size="small"
+                      onClick={() =>
+                        actions.ask(
+                          "接受邀请",
+                          `/account/invitations/${row.id}/accept`,
+                          {},
+                          () =>
+                            t("确认以{{role}}身份加入「{{name}}」？", {
+                              name: row.tenant_name,
+                              role: tenantRole(row.role),
+                            }),
+                        )
+                      }
+                    >
+                      {t("接受邀请")}
+                    </Button>
                   )
                 }
-              >
-                {t("接受邀请")}
-              </Button>
-            )
-          }
-        />
-      </Panel>
+              />
+            </Panel>
+          )}
+        </div>
+      )}
     </>
   );
+}
+
+function focusRecord(node: HTMLDivElement | null) {
+  node?.focus();
+  node?.scrollIntoView({ block: "center" });
 }
 
 function Progress({
@@ -1483,6 +1539,14 @@ export function AppMembers({
         description={data.app_name}
         back={`/dashboard/apps/${data.app_id}`}
         backLabel={t("返回应用详情")}
+        action={
+          <Button
+            component={RouterLink}
+            to={`/dashboard/access-diagnostics?app_id=${data.app_id}`}
+          >
+            {t("访问诊断")}
+          </Button>
+        }
       />
       {disabled && (
         <Alert severity="info" sx={{ mb: 2 }}>
@@ -1694,7 +1758,18 @@ export function AppMembers({
             },
             {
               label: t("资格来源"),
-              render: (r) => <Sources access={r.access} />,
+              render: (r) => (
+                <Stack sx={{ alignItems: "flex-start" }}>
+                  <Sources access={r.access} />
+                  <Button
+                    size="small"
+                    component={RouterLink}
+                    to={`/dashboard/access-diagnostics?app_id=${data.app_id}&user_id=${r.user_id}`}
+                  >
+                    {t("访问诊断")}
+                  </Button>
+                </Stack>
+              ),
             },
             {
               label: t("状态"),

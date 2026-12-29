@@ -16,7 +16,10 @@ pub fn build(state: AppState) -> Router {
 
     let cors = cors_layer(&config.server.cors);
     let tracing = tracing_layer(config.log.clone());
-    let process_time = process_time_layer();
+    let monitor = state.monitor.clone();
+    let process_time = process_time_layer().on_response(move |path, status, ms| {
+        monitor.observe(path, status, ms);
+    });
     let set_req_id = set_request_id_layer();
     let propagate_req_id = propagate_request_id_layer();
     let body_limit = RequestBodyLimitLayer::new(config.server.request_body_limit_bytes);

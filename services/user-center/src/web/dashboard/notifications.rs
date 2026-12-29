@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::guard::{AdminContext, AdminPage};
 use crate::{
     service::{
-        delivery::{Event, Filter, Queue},
+        delivery::{Event, Filter, Queue, Summary},
         resync,
     },
     state::app::AppState,
@@ -40,12 +40,6 @@ struct DeliveryRow {
     #[serde(with = "time::serde::rfc3339")]
     updated_at: time::OffsetDateTime,
     can_retry: bool,
-}
-#[derive(Serialize, FromQueryResult)]
-struct Summary {
-    pending: i64,
-    overdue: i64,
-    failing: i64,
 }
 #[derive(FromQueryResult)]
 struct Count {
@@ -89,8 +83,7 @@ pub async fn list(
     let page = crate::config::page_number(query.page);
     let size = crate::config::DASHBOARD_PAGE_SIZE;
     let result = async {
-        let summary = Summary::find_by_statement(Statement::from_string(DbBackend::Postgres,
-            "SELECT count(*) AS pending,count(*) FILTER (WHERE next_attempt_at < now()-interval '5 minutes') AS overdue,count(*) FILTER (WHERE attempts>=3 AND leased_until IS NULL) AS failing FROM notification_outbox WHERE expires_at>now()".to_owned())).one(&state.db).await?.expect("aggregate row");
+        let summary=crate::service::notify::summary(&state.db).await?;
         let count = Count::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
             "SELECT count(*) AS total FROM notification_deliveries WHERE ($1='' OR status=$1)",[query.status.clone().into()])).one(&state.db).await?.expect("aggregate row");
         let rows = DeliveryRow::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,

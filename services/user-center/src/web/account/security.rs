@@ -38,8 +38,15 @@ impl FromRequestParts<AppState> for AccountContext {
         let account = BrowserAccount::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
+        // Scheduled portal refreshes still require the same live browser session.
+        let passive = parts.method == axum::http::Method::GET
+            && parts.uri.path() == "/account/applications"
+            && parts
+                .headers
+                .get("x-pero-portal-refresh")
+                .is_some_and(|value| value == "1");
         let (session, user) = account
-            .primary(state, true)
+            .primary(state, !passive)
             .await
             .map_err(IntoResponse::into_response)?
             .ok_or_else(|| {

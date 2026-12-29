@@ -40,6 +40,29 @@ pub enum TokenEndpointError {
 }
 
 impl TokenEndpointError {
+    const RATE_LIMITED: &'static str = "OAuth request rate limit exceeded";
+
+    pub(crate) fn outcome(&self) -> crate::service::monitor::Outcome {
+        use crate::service::monitor::Outcome;
+        use OAuth2ErrorCode as Code;
+        let Self::OAuth { code, desc } = self else {
+            return Outcome::Rejected;
+        };
+        match code {
+            Code::AuthorizationPending => Outcome::Pending,
+            Code::SlowDown => Outcome::SlowDown,
+            Code::ExpiredToken => Outcome::Expired,
+            Code::AccessDenied | Code::InvalidScope | Code::UnauthorizedClient => {
+                Outcome::Restricted
+            }
+            Code::TemporarilyUnavailable if desc.as_deref() == Some(Self::RATE_LIMITED) => {
+                Outcome::RateLimited
+            }
+            Code::ServerError | Code::TemporarilyUnavailable => Outcome::Dependency,
+            _ => Outcome::Rejected,
+        }
+    }
+
     pub(crate) fn error(code: OAuth2ErrorCode) -> Self {
         Self::OAuth { code, desc: None }
     }
@@ -104,7 +127,7 @@ impl<'a> TokenService<'a> {
                     );
                     TokenEndpointError::error_desc(
                         OAuth2ErrorCode::TemporarilyUnavailable,
-                        "OAuth request rate limit exceeded",
+                        TokenEndpointError::RATE_LIMITED,
                     )
                 }
                 RateLimitError::Redis(error) => {
@@ -151,6 +174,21 @@ impl<'a> TokenService<'a> {
             )),
         }
     }
+}
+
+#[test]
+fn token_quota_denial_is_not_a_limiter_outage() {
+    use crate::service::monitor::Outcome;
+    let unavailable = OAuth2ErrorCode::TemporarilyUnavailable;
+    let denied = TokenEndpointError::error_desc(unavailable, TokenEndpointError::RATE_LIMITED);
+    let outage =
+        TokenEndpointError::error_desc(unavailable, "OAuth request rate limiter unavailable");
+    assert_eq!(denied.outcome(), Outcome::RateLimited);
+    assert_eq!(outage.outcome(), Outcome::Dependency);
+    assert_eq!(
+        TokenEndpointError::error(unavailable).outcome(),
+        Outcome::Dependency
+    );
 }
 
 #[cfg(test)]

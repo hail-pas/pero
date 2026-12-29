@@ -7,6 +7,12 @@ cache_key_specs! {
     pub passkey_login: PasskeyLoginKey => crate::web::sso::passkey::Login {
         pattern: "passkey:login:{hash}", ttl: 120, args: (hash: &str),
     }
+    pub passkey_reauth: PasskeyReauthKey => crate::service::passkey::Reauthentication {
+        pattern: "passkey:reauth:v1:{hash}", ttl: 120, args: (hash: &str),
+    }
+    pub passkey_reauth_attempt: PasskeyReauthAttemptKey => u32 {
+        pattern: "passkey:reauth-attempt:{user}", ttl: 300, args: (user: &str),
+    }
     pub passkey_attempt: PasskeyAttemptKey => u32 {
         pattern: "passkey:attempt:{user}", ttl: 300, args: (user: &str),
     }

@@ -1,4 +1,6 @@
-import { Passkeys } from "./passkeys";
+import { Passkeys, PasskeyReauth } from "./passkeys";
+import { ProviderIcon } from "./components/provider-icon";
+import { useAction } from "./use-action";
 import { AuthLayout } from "./components/auth-layout";
 import { AccountClosure, SecurityOverview } from "./security-overview";
 import HistoryOutlined from "@mui/icons-material/HistoryOutlined";
@@ -8,6 +10,8 @@ import {
   Alert,
   Box,
   Button,
+  Card,
+  Divider,
   MenuItem,
   Stack,
   TextField,
@@ -50,7 +54,9 @@ export function SecurityCenter({
 }: { data: ViewDataMap["SecurityView"] } & Actions) {
   useLocale();
   const { pathname, search } = useLocation();
-  const [busy, setBusy] = useState(false);
+  const [formBusy, setBusy] = useState(false);
+  const oidc = useAction();
+  const busy = formBusy || oidc.busy;
   const errorRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (d.error) errorRef.current?.focus();
@@ -71,6 +77,7 @@ export function SecurityCenter({
       ]
     : [];
   const challengeExpired = d.error === "mfa_challenge_expired";
+  const primaryReauth = reauth && !mfaOnly && !challengeExpired;
   const reauthUrl = `/account/reauth?${new URLSearchParams({ redirect: pathname + search })}`;
   const loginUrl = (redirect: string, recover = false) =>
     `/account/login?${new URLSearchParams({
@@ -95,6 +102,12 @@ export function SecurityCenter({
           ? mfaVerification?.token
           : undefined,
     });
+  const verifyOidc = (key: string) =>
+    oidc.run(() =>
+      mutate(`/account/reauth/${encodeURIComponent(key)}`, {
+        redirect: d.redirect,
+      }),
+    );
   const overview =
     !standalone &&
     !reauth &&
@@ -145,21 +158,38 @@ export function SecurityCenter({
             {t("已保存，继续")}
           </Button>
         </Panel>
-      ) : reauth && !mfaOnly ? (
-        <Panel title={t("重新验证身份")}>
+      ) : primaryReauth ? (
+        <Card component="section" sx={{ p: { xs: 2, sm: 3 }, mb: 2 }}>
+          {d.passkey_reauth === null && (
+            <Alert severity="warning" sx={{ mb: 2 }}>
+              {t("通行密钥暂不可用，请重试或使用其他验证方式。")}
+            </Alert>
+          )}
+          {d.passkey_reauth && (
+            <PasskeyReauth
+              key={d.redirect}
+              data={d}
+              mutate={mutate}
+              disabled={busy}
+              onBusyChange={setBusy}
+            />
+          )}
           {d.oidc_reauth_ready ? (
             <FieldsForm
               disabled={busy}
               onBusyChange={setBusy}
               fields={reauthCodeFields}
+              fullWidthSubmit
               submit={(v) => submit("reauth", v)}
               label={t("验证并继续")}
             />
           ) : !d.has_password && !d.providers.length ? (
             <Stack spacing={2}>
-              <Alert severity="warning">
+              <Alert severity={d.passkey_reauth ? "info" : "warning"}>
                 {t(
-                  "请通过已验证联系方式设置本地密码，再登录完成身份验证。未配置恢复方式时，请联系管理员。",
+                  d.passkey_reauth
+                    ? "无法使用通行密钥时，可通过已验证联系方式设置本地密码。未配置恢复方式时，请联系管理员。"
+                    : "请通过已验证联系方式设置本地密码，再登录完成身份验证。未配置恢复方式时，请联系管理员。",
                 )}
               </Alert>
               <Button component={RouterLink} to="/sso/forgot-password">
@@ -169,50 +199,80 @@ export function SecurityCenter({
           ) : (
             <Stack spacing={2.5}>
               {d.has_password && (
-                <FieldsForm
-                  disabled={busy}
-                  onBusyChange={setBusy}
-                  fields={[
-                    {
-                      name: "password",
-                      label: t("当前密码"),
-                      type: "password",
-                      autoComplete: "current-password",
-                      required: true,
-                    },
-                    ...reauthCodeFields,
-                  ]}
-                  submit={(v) => submit("reauth", v)}
-                />
+                <Stack
+                  component="section"
+                  spacing={2}
+                  aria-labelledby="password-title"
+                >
+                  <Typography component="h2" variant="h6" id="password-title">
+                    {t("密码验证")}
+                  </Typography>
+                  <FieldsForm
+                    disabled={busy}
+                    onBusyChange={setBusy}
+                    fields={[
+                      {
+                        name: "password",
+                        label: t("当前密码"),
+                        type: "password",
+                        autoComplete: "current-password",
+                        required: true,
+                      },
+                      ...reauthCodeFields,
+                    ]}
+                    fullWidthSubmit
+                    label={t("验证并继续")}
+                    submit={(v) => submit("reauth", v)}
+                  />
+                </Stack>
+              )}
+              {d.has_password && !!d.providers.length && (
+                <Divider sx={{ typography: "body2", color: "text.secondary" }}>
+                  {t("或")}
+                </Divider>
               )}
               {!!d.providers.length && (
-                <Stack spacing={1.5}>
-                  <Typography>
-                    {t(
-                      reauthMfaRequired
-                        ? "使用已绑定的 OIDC 账号重新验证，然后输入验证器验证码。"
-                        : "使用已绑定的 OIDC 账号重新验证身份。",
-                    )}
-                  </Typography>
+                <Stack
+                  component="section"
+                  spacing={1.5}
+                  aria-labelledby="oidc-title"
+                >
+                  <Box>
+                    <Typography component="h2" variant="h6" id="oidc-title">
+                      {t("OIDC 账号验证")}
+                    </Typography>
+                    <Typography
+                      variant="body2"
+                      color="text.secondary"
+                      sx={{ mt: 0.5 }}
+                    >
+                      {t(
+                        reauthMfaRequired
+                          ? "选择已绑定的账号，登录后再输入验证器验证码。"
+                          : "选择已绑定的账号继续。",
+                      )}
+                    </Typography>
+                  </Box>
+                  {oidc.error && <Alert severity="error">{oidc.error}</Alert>}
                   {d.providers.map((p) => (
-                    <FieldsForm
-                      disabled={busy}
-                      onBusyChange={setBusy}
+                    <Button
                       key={p.key}
-                      fields={[]}
-                      label={p.name}
-                      submit={() =>
-                        mutate(`/account/reauth/${encodeURIComponent(p.key)}`, {
-                          redirect: d.redirect,
-                        })
-                      }
-                    />
+                      variant="outlined"
+                      size="large"
+                      color="inherit"
+                      disabled={busy}
+                      startIcon={<ProviderIcon icon={p.icon} />}
+                      sx={{ overflowWrap: "anywhere" }}
+                      onClick={() => verifyOidc(p.key)}
+                    >
+                      {p.name}
+                    </Button>
                   ))}
                 </Stack>
               )}
             </Stack>
           )}
-        </Panel>
+        </Card>
       ) : mfaVerification ? (
         <>
           <Panel title={t("双重验证")}>
@@ -228,6 +288,7 @@ export function SecurityCenter({
                 },
               ]}
               label={t("验证并继续")}
+              fullWidthSubmit={reauth}
               submit={(v) => submit("verify", v)}
             />
           </Panel>
@@ -342,18 +403,20 @@ export function SecurityCenter({
           )
         }
         title={t(
-          standalone || mfaOnly || challengeExpired
-            ? "双重验证"
-            : reauth
-              ? "重新验证身份"
+          primaryReauth
+            ? "重新验证身份"
+            : standalone || mfaOnly || challengeExpired
+              ? "双重验证"
               : "账户安全",
         )}
         description={t(
-          mfaOnly || challengeExpired
-            ? "完成双重验证后继续。"
-            : standalone
-              ? "完成身份验证后继续登录。"
-              : "管理验证器和账户恢复方式。",
+          primaryReauth
+            ? "验证后将返回原页面，请再次确认操作。"
+            : mfaOnly || challengeExpired
+              ? "完成双重验证后继续。"
+              : standalone
+                ? "完成身份验证后继续登录。"
+                : "管理验证器和账户恢复方式。",
         )}
       />
       {d.error && (
@@ -383,7 +446,15 @@ export function SecurityCenter({
       )}
       <Stack
         direction="row"
-        sx={{ flexWrap: "wrap", alignItems: "flex-end", gap: 1 }}
+        sx={{
+          flexWrap: "wrap",
+          alignItems: "flex-end",
+          gap: 1,
+          ...(reauth && {
+            justifyContent: "center",
+            "& > a": { px: { xs: 0.5, sm: 1.5 } },
+          }),
+        }}
       >
         {standalone && mfaOnly && (
           <Button component={RouterLink} to="/account/profile">
@@ -433,7 +504,12 @@ export function SecurityCenter({
       )}
     </>
   );
-  return standalone ? <AuthLayout wide>{content}</AuthLayout> : content;
+  if (standalone) return <AuthLayout wide>{content}</AuthLayout>;
+  return reauth ? (
+    <Box sx={{ maxWidth: 560, mx: "auto" }}>{content}</Box>
+  ) : (
+    content
+  );
 }
 const searchAdmins: UserLookup = async (query, signal) => {
   const response = await fetchApi(

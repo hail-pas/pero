@@ -266,7 +266,13 @@ pub async fn post(
             .finish_authorization_request(&state.db, request.id, &session, false)
             .await;
         return match result {
-            Ok(true) => Redirect::to("/account/profile").into_response(),
+            Ok(true) => {
+                state.monitor.record(
+                    crate::service::monitor::Stage::Authorization,
+                    crate::service::monitor::Outcome::Cancelled,
+                );
+                Redirect::to("/account/profile").into_response()
+            }
             Ok(false) => expired_with_source(&state, jar, (&*request).into()).await,
             Err(e) => util::dependency_error(e),
         };

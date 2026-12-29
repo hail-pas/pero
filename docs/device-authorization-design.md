@@ -4,6 +4,10 @@
 
 协议依据为 [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628) 和 [RFC 6749](https://www.rfc-editor.org/rfc/rfc6749)。文中的空间选择、应用开通、逻辑设备、ID Token 和会话管理为 Pero 的接入约定。与 [Client Credentials](client-credentials-design.md) 共用客户端配置校验与令牌端点，两类凭证不可互换。
 
+超级管理员从应用详情进入“接入向导与诊断”，选择设备授权模板。默认公开客户端、`openid` 和可轮换刷新，纯设备不需要回调。新设备授权配置需包含可用的用户权限，不得申请 `svc.`。混合客户端保留独立的授权码与 S256 检查。`IntegrationView.data.grant_checks` 表示支持分用途检查，返回由 `sso.base_url` 构造的验证入口；未提供时仅使用原向导，升级后刷新。新检查不需要迁移，也不签发设备凭据。
+
+[独立 Python 设备端](../examples/oauth-clients/README.md) 支持配置检查、真实登录及撤销。先核对 issuer、验证地址与专用测试账号。Discovery 通过不代表用户有准入资格；真实领取可能占用名额，请勿在生产试跑。中断后检查本次设备会话；不要重复领码或复用内部诊断票据。
+
 ## 登录过程
 
 ```mermaid

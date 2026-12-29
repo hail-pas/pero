@@ -11,10 +11,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Target {
+    Invitation,
+    Request,
+    Application,
+    Sessions,
+    Identities,
+    Profile,
+    Password,
+    Security,
+}
+
+// Domain separation also binds the confirmation to the account session and cursor.
+fn snapshot_key(state: &AppState, session: Uuid, id: Uuid) -> String {
+    pero_utils::crypto::hmac_sha256(
+        // Older confirmations cannot prove visibility during the upgrade window.
+        format!("inbox/read/v2/{session}/{id}").as_bytes(),
+        state
+            .config
+            .sso
+            .cookie_signing_secret
+            .expose_secret()
+            .as_bytes(),
+    )
+}
+
+#[derive(Deserialize, Serialize)]
+struct Snapshot {
+    visible: String,
+    expires: i64,
+}
+
 #[derive(Serialize, FromQueryResult)]
 struct Message {
     id: Uuid,
     kind: String,
+    #[sea_orm(skip)]
+    target: Option<Target>,
+    target_id: Option<Uuid>,
+    #[serde(skip)]
+    snapshot: Option<String>,
     app_name: Option<String>,
     tenant_name: Option<String>,
     current: bool,
@@ -59,8 +97,16 @@ pub async fn list(
     } else {
         ""
     };
+    let snapshot = if !filter.archived && filter.before.is_none() {
+        format!(
+            "CASE WHEN row_number() OVER (ORDER BY {order})=1 THEN pg_current_snapshot()::text END"
+        )
+    } else {
+        "NULL::text".to_owned()
+    };
     let sql = format!(
-        "SELECT id,kind,app_name,tenant_name,current,created_at,deadline,read_at IS NULL AS unread
+        "SELECT id,kind,app_name,tenant_name,current,created_at,deadline,read_at IS NULL AS unread,
+                COALESCE(event_id,app_id) AS target_id, {snapshot} AS snapshot
          FROM account_messages WHERE user_id=$1 AND {folder} {unread} {cursor}
          ORDER BY {order} LIMIT 21"
     );
@@ -77,8 +123,48 @@ pub async fn list(
     };
     let more = rows.len() > 20;
     rows.truncate(20);
-    // Reusing the result avoids expanding the view's event lookups twice.
+    let mut snapshot = None;
+    if let Some(first) = rows.first_mut()
+        && let Some(visible) = first.snapshot.take()
+    {
+        let confirmation = Snapshot {
+            visible,
+            expires: time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+        };
+        snapshot = match pero_utils::crypto::encode_signed_json(
+            &confirmation,
+            snapshot_key(&state, account.session.id, first.id).as_bytes(),
+        ) {
+            Ok(value) => Some(value),
+            Err(e) => return util::dependency_error(e),
+        };
+    }
+    // Reuse the view's decision; stale events are history, not resource handles.
     for row in &mut rows {
+        row.target = match row.kind.as_str() {
+            "tenant_invitation" => Some(Target::Invitation),
+            "app_request_approved"
+            | "app_request_rejected"
+            | "tenant_app_approved"
+            | "tenant_app_rejected" => Some(Target::Request),
+            "app_access_expiring" => Some(Target::Application),
+            "sessions_revoked" => Some(Target::Sessions),
+            "identity_linked" | "identity_unlinked" => Some(Target::Identities),
+            "contact_changed" => Some(Target::Profile),
+            "password_changed" | "password_reset_completed" | "admin_password_reset" => {
+                Some(Target::Password)
+            }
+            "mfa_enabled" | "mfa_changed" | "mfa_recovery" | "passkey_added"
+            | "passkey_removed" => Some(Target::Security),
+            _ => None,
+        };
+        if !row.current || row.target.is_none() {
+            row.target = None;
+            row.target_id = None;
+            row.app_name = None;
+            row.tenant_name = None;
+            row.deadline = None;
+        }
         row.unread &= row.current;
     }
     let layout = match AccountLayout::from_user(&state.db, &account.user).await {
@@ -88,7 +174,7 @@ pub async fn list(
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
     util::view_response(
         "AccountMessagesView",
-        json!({ "layout":layout,"csrf_token":csrf_token,"rows":rows,"more":more,"archived":filter.archived,"unread":filter.unread }),
+        json!({ "layout":layout,"csrf_token":csrf_token,"rows":rows,"more":more,"archived":filter.archived,"unread":filter.unread,"snapshot":snapshot }),
         jar,
     )
 }
@@ -123,7 +209,9 @@ pub(super) async fn unread_count(
         row.ok_or(sea_orm::DbErr::RecordNotFound("message count".into()))?
             .try_get::<i64>("", "total")
     }) {
-        Ok(total) => pero_api_axum::json_ok_with_data(json!({"unread_count":total})),
+        Ok(total) => pero_api_axum::json_ok_with_data(
+            json!({"unread_count":total,"inbox_scope": AccountLayout::inbox_scope(user)}),
+        ),
         Err(e) => util::dependency_error(e),
     }
 }
@@ -133,6 +221,7 @@ pub struct Update {
     csrf_token: String,
     action: String,
     id: Uuid,
+    snapshot: Option<String>,
 }
 
 pub async fn update(
@@ -145,11 +234,50 @@ pub async fn update(
         return e;
     }
     let mut values = vec![account.user.id.into(), f.id.into()];
+    let bulk = matches!(f.action.as_str(), "read_all" | "read_snapshot");
     let sql = match f.action.as_str() {
-        "read_all" => {
-            "UPDATE inbox_messages m SET read_at=now() FROM account_messages visible
+        "read_all" | "read_snapshot" => {
+            let snapshot = if let Some(encoded) = f.snapshot {
+                let key = snapshot_key(&state, account.session.id, f.id);
+                match pero_utils::crypto::decode_signed_json::<Snapshot>(&encoded, key.as_bytes()) {
+                    Ok(s) if s.expires > time::OffsetDateTime::now_utc().unix_timestamp() => {
+                        Some(s.visible)
+                    }
+                    _ => {
+                        return util::management_response(Err(ManagementError::Invalid(
+                            "invalid_request",
+                        )));
+                    }
+                }
+            } else if f.action == "read_all" {
+                None
+            } else {
+                return util::management_response(Err(ManagementError::Invalid("invalid_request")));
+            };
+            values.push(snapshot.into());
+            // Parse the transaction list once, even for generic prepared plans.
+            "WITH confirmation AS MATERIALIZED (SELECT $3::text::pg_snapshot AS snap)
+             UPDATE inbox_messages m SET read_at=now() FROM account_messages visible, confirmation c
              WHERE m.id=visible.id AND m.user_id=$1 AND visible.user_id=$1
-               AND m.id<=$2 AND m.read_at IS NULL AND visible.read_at IS NULL AND visible.current"
+               AND m.id<=$2 AND m.read_at IS NULL AND visible.read_at IS NULL AND visible.current
+               AND (c.snap IS NULL OR m.published_xid IS NULL OR pg_visible_in_snapshot(m.published_xid,c.snap))
+               AND CASE
+                   WHEN c.snap IS NULL THEN true
+                   WHEN m.kind IN ('tenant_app_approved','tenant_app_rejected') THEN EXISTS (
+                       SELECT 1 FROM tenant_members tm WHERE tm.tenant_id=m.tenant_id AND tm.user_id=$1
+                       AND (tm.active_since_xid IS NULL OR pg_visible_in_snapshot(tm.active_since_xid,c.snap))
+                   )
+                   WHEN m.kind='tenant_invitation' THEN EXISTS (
+                       SELECT 1 FROM tenants t WHERE t.id=m.tenant_id
+                       AND (t.inbox_visible_xid IS NULL OR pg_visible_in_snapshot(t.inbox_visible_xid,c.snap))
+                   )
+                   WHEN m.kind='app_access_expiring' THEN EXISTS (
+                       SELECT 1 FROM user_app_access u JOIN apps a ON a.id=u.app_id
+                       WHERE u.user_id=$1 AND u.app_id=m.app_id
+                       AND (a.inbox_visible_xid IS NULL OR pg_visible_in_snapshot(a.inbox_visible_xid,c.snap))
+                       AND (u.inbox_visible_xid IS NULL OR pg_visible_in_snapshot(u.inbox_visible_xid,c.snap))
+                   )
+                   ELSE true END"
         }
         "read" | "archive" | "restore" => {
             values.push(f.action.clone().into());
@@ -168,7 +296,7 @@ pub async fn update(
         ))
         .await
     {
-        Ok(r) if r.rows_affected() == 0 && f.action != "read_all" => {
+        Ok(r) if r.rows_affected() == 0 && !bulk => {
             util::management_response(Err(ManagementError::Invalid("not_found")))
         }
         Ok(_) => pero_api_axum::json_ok(),

@@ -28,6 +28,10 @@ fn key(s: &AppState) -> &[u8] {
 fn mac(s: &AppState, raw: &str) -> String {
     crypto::hmac_sha256(format!("pero/device/user-code/v1/{raw}").as_bytes(), key(s))
 }
+pub(crate) fn verification_uri(s: &AppState) -> String {
+    format!("{}/device", s.config.sso.base_url.trim_end_matches('/'))
+}
+
 pub(crate) async fn start(
     s: &AppState,
     client: &oauth_clients::Model,
@@ -35,7 +39,7 @@ pub(crate) async fn start(
     secret: Option<&str>,
 ) -> Result<Value, TokenEndpointError> {
     let mut scopes = scope::parse(requested.unwrap_or("openid"))
-        .filter(|v| scope::allowed(v, &client.scopes) && !v.iter().any(|s| s.starts_with("svc.")))
+        .filter(|v| super::client::device_scopes(v) && scope::allowed(v, &client.scopes))
         .ok_or_else(|| TokenEndpointError::error(Code::InvalidScope))?;
     scopes.sort();
     scopes.dedup();
@@ -64,7 +68,7 @@ pub(crate) async fn start(
         if inserted.rows_affected() == 1 {
             db.commit().await?;
             let display = format!("{}-{}", &code[..4], &code[4..]);
-            let uri = format!("{}/device", s.config.sso.base_url.trim_end_matches('/'));
+            let uri = verification_uri(s);
             return Ok(
                 json!({"device_code":raw,"user_code":display,"verification_uri":uri,
                 "verification_uri_complete":format!("{uri}#user_code={display}"),"expires_in":600,"interval":5}),

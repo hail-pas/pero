@@ -1,7 +1,15 @@
+#[path = "support/client_diagnostics.rs"]
+mod client_diagnostics;
 #[path = "support/database.rs"]
 mod database;
 #[path = "support/diagnostics.rs"]
 mod diagnostics;
+#[path = "support/operations.rs"]
+mod operations;
+#[path = "support/portal.rs"]
+mod portal;
+#[path = "support/portal_inbox_workflows.rs"]
+mod portal_inbox_workflows;
 #[path = "support/upgrade_workflow.rs"]
 mod upgrade_workflow;
 
@@ -17,8 +25,12 @@ use tower::ServiceExt;
 use user_center::{config::AppConfig, state::app::AppState};
 use uuid::Uuid;
 
+#[path = "support/access_diagnostics.rs"]
+mod access_diagnostics;
 #[path = "support/delivery_governance.rs"]
 mod delivery_governance;
+#[path = "support/inbox.rs"]
+mod inbox;
 #[path = "support/tenant_admission.rs"]
 mod tenant_admission;
 // Keep integration workloads below the credential worker limit.
@@ -1397,9 +1409,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        Self::build(false).await
+        Self::build(None).await
     }
-    async fn build(upgrade_from_002: bool) -> Self {
+    async fn build(previous: Option<usize>) -> Self {
         let permit = TEST_JOBS.acquire().await.unwrap();
         let database = database::DatabaseFixture::new().await;
         let config:AppConfig=serde_json::from_value(json!({
@@ -1410,8 +1422,8 @@ impl Fixture {
             "notification":{"endpoint":"https://notifications.example.test","bearer_token":"test-gateway-secret"},
             "password_reset":{"signing_key":"workflow-test-reset-key-long-enough"}
         })).unwrap();
-        let (db, guard) = if upgrade_from_002 {
-            upgrade_workflow::previous_release(&config).await
+        let (db, guard) = if let Some(version) = previous {
+            upgrade_workflow::previous_release(&config, version).await
         } else {
             let pair = user_center::db::init::init_db(&config).await.unwrap();
             database.migrate(&pair.0).await;
@@ -2276,6 +2288,8 @@ async fn organization_only_apps_reject_self_service_enrollment_from_the_portal()
         f.app,
         app::AppUpdate {
             name: "Before".into(),
+            category_id: None,
+            portal_revision: 0,
             description: None,
             homepage_url: None,
             logo_url: None,
@@ -4180,12 +4194,12 @@ async fn assisted_recovery_and_admin_session_interventions() {
     f.sql("UPDATE user_mfa SET assisted_recovery_expires_at=now()-interval '1 second' WHERE user_id=$1",vec![f.user.into()]).await;
     use user_center::service::mfa::{Action, change};
     assert!(
-        change(&f.state, &session, Action::Recover, code, "")
+        change(&f.state, &session, Action::Recover, code)
             .await
             .is_err()
     );
     f.sql("UPDATE user_mfa SET assisted_recovery_expires_at=now()+interval '15 minutes' WHERE user_id=$1",vec![f.user.into()]).await;
-    let recovered = change(&f.state, &session, Action::Recover, code, "")
+    let recovered = change(&f.state, &session, Action::Recover, code)
         .await
         .unwrap();
     assert!(
@@ -4203,13 +4217,11 @@ async fn assisted_recovery_and_admin_session_interventions() {
         .unwrap();
     assert!(current.recovery_pending);
     assert!(
-        change(&f.state, &current, Action::Recover, code, "")
+        change(&f.state, &current, Action::Recover, code)
             .await
             .is_err()
     );
-    change(&f.state, &current, Action::Setup, "", "")
-        .await
-        .unwrap();
+    change(&f.state, &current, Action::Setup, "").await.unwrap();
     let draft = security::factor(&f.state.db, f.user)
         .await
         .unwrap()
@@ -4218,7 +4230,7 @@ async fn assisted_recovery_and_admin_session_interventions() {
         .unwrap()
         .generate_current()
         .to_string();
-    let enabled = change(&f.state, &current, Action::Enable, &otp, "")
+    let enabled = change(&f.state, &current, Action::Enable, &otp)
         .await
         .unwrap();
     assert_eq!(enabled.codes.unwrap().len(), 8);

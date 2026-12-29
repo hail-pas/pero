@@ -89,6 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_handle = user_center::service::account_sync::start(state.clone());
     let resync_handle = user_center::service::resync::start(state.db.clone());
     let logout_handle = user_center::service::backchannel::start(state.clone());
+    let monitor = state.monitor.clone();
+    let publisher = monitor.start();
     let app = router::build(state);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -128,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))),
             None => server.await,
         };
+        monitor.shutdown(publisher).await;
         db_guard.shutdown().await;
         result
     };

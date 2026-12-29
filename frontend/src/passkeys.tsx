@@ -14,6 +14,7 @@ import {
   Step,
   StepLabel,
   Stepper,
+  TextField,
   Typography,
 } from "@mui/material";
 import AddRounded from "@mui/icons-material/AddRounded";
@@ -71,16 +72,21 @@ function usePasskey(mutate: Actions["mutate"]) {
   function start(
     values: Values,
     onRegistrationStep?: (step: RegistrationStep) => void,
+    reauth?: { code: string; onFinish: () => void },
   ) {
     return run(async () => {
       const register = !!onRegistrationStep;
+      const endpoint = reauth ? "/account/reauth/passkey" : "/sso/passkey";
       const { signal } = (controller.current = new AbortController());
       const challenge = await request(
-        register ? path : "/sso/passkey/start",
+        register ? path : `${endpoint}/start`,
         values,
         { signal },
-      );
-      if (signal.aborted) return;
+      ).catch((error: unknown) => {
+        if (signal.aborted) return;
+        throw error;
+      });
+      if (!challenge || signal.aborted) return;
       if (!challenge.view && challenge.redirect) {
         window.location.assign(challenge.redirect);
         return;
@@ -121,10 +127,11 @@ function usePasskey(mutate: Actions["mutate"]) {
       if (signal.aborted) return;
       if (!credential) throw new RequestError("passkey_cancelled");
       onRegistrationStep?.("save");
+      reauth?.onFinish();
       await mutate(
-        register ? path : "/sso/passkey/finish",
+        register ? path : `${endpoint}/finish`,
         {
-          action: "finish",
+          ...(reauth ? { code: reauth.code } : { action: "finish" }),
           ceremony_id,
           credential: JSON.stringify(credential),
         },
@@ -133,6 +140,105 @@ function usePasskey(mutate: Actions["mutate"]) {
     });
   }
   return { ...status, start, cancel: () => controller.current?.abort() };
+}
+
+export function PasskeyReauth({
+  data,
+  mutate,
+  disabled,
+  onBusyChange,
+}: {
+  data: ViewDataMap["SecurityView"];
+  mutate: Actions["mutate"];
+  disabled: boolean;
+  onBusyChange: (busy: boolean) => void;
+}) {
+  const { busy, start, cancel, error, errorCode } = usePasskey(mutate);
+  const [finishing, setFinishing] = useState(false);
+  const code = useRef<HTMLInputElement>(null);
+  const [otp, setOtp] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const restart = useRef<HTMLButtonElement>(null);
+  // Another tab can rotate the session while this page or the authenticator
+  // is open. Retrying with the same CSRF token cannot recover that session.
+  const expired =
+    errorCode === "mfa_challenge_expired" ||
+    errorCode === "invalid_csrf" ||
+    errorCode === "unauthorized" ||
+    errorCode === "401";
+  if (!supported) return null;
+  return (
+    <Stack
+      component="form"
+      spacing={1.5}
+      sx={{ mb: 3 }}
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (disabled || busy || expired) return;
+        onBusyChange(true);
+        try {
+          await start(
+            {
+              csrf_token: data.csrf_token,
+              redirect: data.redirect,
+              mfa_challenge: data.mfa_verification?.token,
+            },
+            undefined,
+            {
+              code: otp,
+              onFinish: () => setFinishing(true),
+            },
+          );
+        } finally {
+          setOtp("");
+          onBusyChange(false);
+          setFinishing(false);
+          requestAnimationFrame(() =>
+            (restart.current ?? code.current ?? trigger.current)?.focus(),
+          );
+        }
+      }}
+    >
+      {data.reauth_mfa_required && (
+        <TextField
+          name="passkey_code"
+          inputRef={code}
+          required
+          autoComplete="one-time-code"
+          value={otp}
+          onChange={(event) => setOtp(event.target.value)}
+          label={t("验证器验证码（通行密钥验证）")}
+          disabled={disabled || busy || expired}
+        />
+      )}
+      {expired ? (
+        <Button
+          ref={restart}
+          type="button"
+          onClick={() => window.location.reload()}
+        >
+          {t("重新发起验证")}
+        </Button>
+      ) : (
+        <Button
+          ref={trigger}
+          type="submit"
+          disabled={disabled || busy}
+          variant="outlined"
+          startIcon={<FingerprintOutlined />}
+          sx={{ minHeight: 44 }}
+        >
+          {t("使用通行密钥验证")}
+        </Button>
+      )}
+      {busy && !finishing && (
+        <Button type="button" onClick={cancel}>
+          {t("取消验证")}
+        </Button>
+      )}
+      {error && <Alert severity="error">{error}</Alert>}
+    </Stack>
+  );
 }
 
 export function PasskeyLogin({

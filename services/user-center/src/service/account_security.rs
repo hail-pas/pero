@@ -192,6 +192,8 @@ pub(super) async fn lock_account<C: ConnectionTrait>(
     )
     .await?
     .ok_or(ManagementError::Invalid("unauthorized"))?;
+    super::security::RecentAuthPolicy::from(config)
+        .require_live(&session, OffsetDateTime::now_utc())?;
     Ok((user, session))
 }
 
@@ -286,6 +288,14 @@ pub async fn leave_app(
     if !super::access::blocked(&access) {
         super::access::revoke_explicit(&txn, session.user_id, app_id, "membership_withdrawn")
             .await?;
+    } else {
+        // An already blocked grant is not updated, so the cleanup trigger will not run.
+        super::security::execute(
+            &txn,
+            "DELETE FROM user_portal_spaces WHERE user_id=$1 AND app_id=$2",
+            vec![session.user_id.into(), app_id.into()],
+        )
+        .await?;
     }
     delete_app_consents(&txn, session.user_id, app_id).await?;
     super::security::execute(&txn,"INSERT INTO audit_events(actor_id,actor_username,action,target,outcome,http_status) SELECT id,username,'membership_withdrawn',$2,'success',200 FROM users WHERE id=$1",vec![session.user_id.into(),app_id.to_string().into()]).await?;

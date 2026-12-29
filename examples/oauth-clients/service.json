@@ -1,0 +1,10 @@
+{
+  "issuer": "https://id.example.org",
+  "client_id": "lab-jobs",
+  "token_endpoint_auth_method": "client_secret_basic",
+  "scope": "svc.jobs.read svc.jobs.write",
+  "grant_types": ["client_credentials"],
+  "subject": "service:00000000-0000-0000-0000-000000000001",
+  "audience": "urn:pero:app:00000000-0000-0000-0000-000000000002",
+  "expires_in": 300
+}

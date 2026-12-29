@@ -1,4 +1,5 @@
 pub mod access;
+pub(crate) mod access_diagnostics;
 pub mod access_group;
 pub mod account;
 pub mod account_security;
@@ -18,10 +19,12 @@ pub mod keys;
 pub mod login;
 pub mod logout;
 pub mod mfa;
+pub mod monitor;
 pub mod notify;
 pub mod oauth;
 pub mod passkey;
 pub mod password;
+pub(crate) mod portal;
 pub mod provider;
 pub mod recovery;
 pub mod resync;

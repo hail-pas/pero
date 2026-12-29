@@ -9,7 +9,7 @@ use crate::{
         entity::apps,
         enums::{CommonStatus, OauthClientType},
     },
-    service::ManagementError,
+    service::{ManagementError, client, device},
     state::app::AppState,
     web::util,
 };
@@ -36,6 +36,10 @@ struct Check {
     passed: bool,
 }
 #[derive(Serialize)]
+struct GrantChecks {
+    verification_uri: String,
+}
+#[derive(Serialize)]
 struct IntegrationView {
     layout: DashboardLayout,
     csrf_token: String,
@@ -47,6 +51,7 @@ struct IntegrationView {
     issuer: String,
     callback_uri: String,
     checks: Vec<Check>,
+    grant_checks: GrantChecks,
     test: String,
     test_ready: bool,
     test_success: bool,
@@ -107,6 +112,7 @@ async fn page(
         },
     ];
     let callback_uri = callback_uri(state);
+    let verification_uri = device::verification_uri(state);
     let mut diagnostic_tenants = Vec::new();
     if let Some(c) = selected {
         checks.push(Check {
@@ -115,11 +121,65 @@ async fn page(
         });
     }
     if let Some(c) = selected.filter(|c| {
+        c.purpose == "service" || c.grant_types.iter().any(|s| s == client::DEVICE_GRANT)
+    }) {
+        checks.extend([
+            Check {
+                code: "discovery",
+                passed: pero_utils::redirect::is_valid_service_base_url(&state.config.oidc.issuer),
+            },
+            Check {
+                code: "credentials",
+                passed: match c.r#type {
+                    OauthClientType::Public => {
+                        c.secret_hash.is_none() && c.previous_secret_hash.is_none()
+                    }
+                    OauthClientType::Confidential => {
+                        c.secret_hash.as_ref().is_some_and(|s| !s.is_empty())
+                    }
+                },
+            },
+        ]);
+        if c.purpose == "service" {
+            checks.extend([
+                Check {
+                    code: "service_grant",
+                    passed: !app.system
+                        && c.r#type == OauthClientType::Confidential
+                        && c.grant_types == [client::SERVICE_GRANT],
+                },
+                Check {
+                    code: "service_scopes",
+                    passed: !c.scopes.is_empty()
+                        && c.scopes.iter().all(|s| client::service_scope(s)),
+                },
+                Check {
+                    code: "service_ttl",
+                    passed: client::service_ttl(c.access_token_ttl_seconds),
+                },
+            ]);
+        } else {
+            checks.extend([
+                Check {
+                    code: "device_grant",
+                    passed: !app.system && c.purpose == "user",
+                },
+                Check {
+                    code: "device_scopes",
+                    passed: client::device_scopes(&c.scopes),
+                },
+                Check {
+                    code: "verification_uri",
+                    passed: pero_utils::redirect::is_valid_service_base_url(
+                        &state.config.sso.base_url,
+                    ),
+                },
+            ]);
+        }
+    }
+    if let Some(c) = selected.filter(|c| {
         c.purpose == "user"
-            && (!c
-                .grant_types
-                .iter()
-                .any(|s| s == crate::service::client::DEVICE_GRANT)
+            && (!c.grant_types.iter().any(|s| s == client::DEVICE_GRANT)
                 || c.grant_types.iter().any(|s| s == "authorization_code"))
     }) {
         if !app.system
@@ -207,6 +267,7 @@ async fn page(
             issuer: state.config.oidc.issuer.clone(),
             callback_uri,
             checks,
+            grant_checks: GrantChecks { verification_uri },
             test,
             test_ready,
             diagnostic_tenants,

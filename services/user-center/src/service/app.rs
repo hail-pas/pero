@@ -1,4 +1,5 @@
 use super::permissions::{self, Actor, Permission as P};
+use super::portal::management::assign_category;
 // Application policy mutations hold the policy lock through grant revocation.
 use super::ManagementError;
 use crate::db::{entity::apps, enums::CommonStatus};
@@ -9,6 +10,8 @@ use sea_orm::{
 
 pub struct AppUpdate {
     pub name: String,
+    pub category_id: Option<String>,
+    pub portal_revision: i64,
     pub description: Option<String>,
     pub homepage_url: Option<String>,
     pub logo_url: Option<String>,
@@ -16,6 +19,52 @@ pub struct AppUpdate {
     pub organization_access: String,
     pub organization_auto_access: bool,
     pub max_sessions: i32,
+}
+
+/// Public portal links must never carry credentials. Keep the parsed URL for
+/// both the host preview and an ASCII Location header, including Unicode paths.
+pub(crate) fn homepage(raw: &str) -> Option<url::Url> {
+    let url = pero_utils::redirect::parse_public_http_url(raw).ok()?;
+    let sensitive = |key: &str| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "code"
+                | "authorization_code"
+                | "code_verifier"
+                | "device_code"
+                | "access_token"
+                | "id_token"
+                | "id_token_hint"
+                | "refresh_token"
+                | "token"
+                | "client_secret"
+                | "client_assertion"
+                | "password"
+        )
+    };
+    if url.query_pairs().any(|(key, _)| sensitive(&key))
+        || url.fragment().is_some_and(|fragment| {
+            fragment.split('?').any(|part| {
+                url::form_urlencoded::parse(part.as_bytes()).any(|(key, _)| sensitive(&key))
+            })
+        })
+    {
+        return None;
+    }
+    Some(url)
+}
+
+#[test]
+fn portal_homepage_rejects_credentials_in_query_or_fragment() {
+    for suffix in [
+        "?code=test",
+        "?%74oken=x",
+        "#access_token=x",
+        "#/login?next=/&Client_Secret=x",
+    ] {
+        assert!(homepage(&format!("https://example.org/{suffix}")).is_none());
+    }
+    assert!(homepage("https://example.org/?product_code=abc#help").is_some());
 }
 
 impl AppUpdate {
@@ -35,7 +84,14 @@ impl AppUpdate {
         if self.name.trim().is_empty() {
             return Err(ManagementError::Invalid("name_required"));
         }
-        for url in [&self.homepage_url, &self.logo_url].into_iter().flatten() {
+        if self
+            .homepage_url
+            .as_deref()
+            .is_some_and(|url| homepage(url).is_none())
+        {
+            return Err(ManagementError::Invalid("invalid_url"));
+        }
+        if let Some(url) = &self.logo_url {
             pero_utils::redirect::validate_public_http_url(url)
                 .map_err(|_| ManagementError::Invalid("invalid_url"))?;
         }
@@ -58,7 +114,7 @@ pub async fn create(
     db: &DatabaseConnection,
     actor: &Actor,
     code: &str,
-    input: AppUpdate,
+    mut input: AppUpdate,
 ) -> Result<(), ManagementError> {
     if code.is_empty() || input.name.is_empty() {
         return Err(ManagementError::Invalid("code_and_name_required"));
@@ -86,14 +142,18 @@ pub async fn create(
         created_at: Set(time::OffsetDateTime::now_utc()),
         ..Default::default()
     };
+    let category = input.category_id.take();
     input.apply(&mut active);
-    active.insert(&txn).await.map_err(|error| {
+    let app = active.insert(&txn).await.map_err(|error| {
         if crate::db::error::is_unique_violation(&error) {
             ManagementError::Invalid("code_exists")
         } else {
             error.into()
         }
     })?;
+    if let Some(value) = category {
+        assign_category(&txn, app.id, &value, 0).await?;
+    }
     txn.commit().await?;
     Ok(())
 }
@@ -151,6 +211,9 @@ pub async fn update(
         || old.organization_auto_access != input.organization_auto_access;
     if changed && !access.super_admin {
         return Err(ManagementError::Invalid("forbidden"));
+    }
+    if let Some(value) = &input.category_id {
+        assign_category(&txn, id, value, input.portal_revision).await?;
     }
     if old.tenant_mode != input.tenant_mode && input.tenant_mode == "organization" {
         close_personal_admission(&txn, id).await?;

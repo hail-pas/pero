@@ -1,6 +1,16 @@
 # Passkey 无密码登录
 
-**当前实现**　`/account/security` 提供通行密钥的添加、重命名、移除、最近使用时间。管理操作使用 `POST /account/passkeys` 和 `action=start|finish|rename|remove`。账户及 OAuth 登录共用 `POST /sso/passkey/start` 和 `/sso/passkey/finish`。采用 `webauthn-rs`、Redis 一次性挑战和原 SSO 会话流程。RP ID 从 `sso.base_url` 主机派生，支持 HTTPS 域名及本地 localhost，无独立配置。敏感操作再认证仍使用密码或已绑定的 OIDC 身份。
+**当前实现**　`/account/security` 提供通行密钥的添加、重命名、移除、最近使用时间。管理操作使用 `POST /account/passkeys` 和 `action=start|finish|rename|remove`。账户及 OAuth 登录共用 `POST /sso/passkey/start` 和 `/sso/passkey/finish`。采用 `webauthn-rs`、Redis 一次性挑战和原 SSO 会话流程。RP ID 从 `sso.base_url` 主机派生，支持 HTTPS 域名及本地 localhost，无独立配置。
+
+### 敏感操作再认证（当前契约）
+
+主身份过期且已有通行密钥时，`/account/reauth` 的 `SecurityView.passkey_reauth=true` 启用“使用通行密钥验证”。它只替代密码或绑定的 OIDC 身份，不替代验证器。两项均过期时，在通行密钥选项内填写动态码再进行设备验证；仅 MFA 过期时仍只补验 MFA。待完成登录 MFA、恢复中的会话不能走此路径。取消、浏览器不支持或设备丢失时可选原有方式；没有可用备用身份时按账户恢复流程处理。验证成功后只返回原页面，由本人重新确认，不重放原操作。
+
+- 两个接口都用表单 POST 和 `csrf_token`。`/account/reauth/passkey/start` 提交 `redirect`，需要 MFA 时提交页面原有的 `mfa_challenge`。返回 `data.ceremony_id` 和 `data.publicKey`。`/account/reauth/passkey/finish` 提交 `ceremony_id`、`credential`（WebAuthn JSON 字符串）及必要的 `code`；站内返回目标只取开始时服务端校验的值。单段 `POST /account/reauth/{provider}` 不变。
+- `passkey:reauth:v1` 与绑定、登录分开，Redis 原子取出并删除，最长 120 秒；验证器挑战按页面签发时的 `sso.mfa_challenge_ttl_seconds`（默认 300 秒）独立过期，不随重试延长。开始每用户每 5 分钟最多 10 次，完成沿用验证器操作限流。失败重试总是新开通行密钥挑战，动态码挑战超时应刷新验证页。
+- 账户和会话锁内复核状态、凭据所有者及允许列表，使用最新公钥和计数器验证来源、签名和用户验证结果。凭据使用记录、必要的动态码防重用标记、`security:reauth` 审计、清除待用 OIDC 证明、会话轮换和旧授权撤销同事务提交。浏览器交互期间不持锁。认证监控分别记录主身份和 MFA 决策；主身份验证通过不表示整个操作已获授权。
+- 无新增数据库迁移或配置。先发布服务再切换前端；旧页面继续使用原入口，新页面没有显式能力时不显示按钮。仅密钥查询故障时 `passkey_reauth=null` 提示暂不可用，保留其余方式。旧挑战不转换用途；切换服务导致挑战不可读时重新开始，Redis 故障恢复前不放宽验证。原登录与绑定流程的缓存格式不变。
+- 独立 PostgreSQL、Redis 和已构建前端上按 README 的 `PERO_BROWSER_TEST=1` 运行 `account_features` 中的 `passkey_sensitive_actions`；Chromium 虚拟认证器不代表实际用户等待时间。测试分列服务端 `x-process-time-ms` 和浏览器 `navigator.credentials.get` 耗时，输出样本数和 P95，不输出凭据材料。
 
 ---
 

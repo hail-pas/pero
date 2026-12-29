@@ -709,10 +709,11 @@ async fn resolve_authorization_inner(
     };
 
     if has_consent {
-        match oauth
+        let issued = oauth
             .issue_auth_code_with_consent(auth_request.id, &session, false, false)
-            .await
-        {
+            .await;
+        state.monitor.authorization(&issued);
+        match issued {
             Ok(code) => {
                 let redirect = pero_utils::oauth::url::build_code_redirect_url(
                     &auth_request.redirect_uri,

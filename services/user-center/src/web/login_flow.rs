@@ -76,7 +76,7 @@ pub async fn authenticate_password_form(
     let login_svc = LoginService::new(&state.db, &state.cache).with_user_agent(user_agent);
     let session_svc = state.session_service();
 
-    login_svc
+    let result = login_svc
         .password_login(
             &session_svc,
             ip,
@@ -86,7 +86,21 @@ pub async fn authenticate_password_form(
             expected_user,
         )
         .await
-        .map_err(LoginFormError::from)
+        .map_err(LoginFormError::from);
+    use crate::service::monitor::{Outcome, Stage};
+    state.monitor.record(
+        Stage::Primary,
+        match &result {
+            Ok(_) => Outcome::Success,
+            Err(LoginFormError::RateLimited) => Outcome::RateLimited,
+            Err(LoginFormError::AccountLocked) => Outcome::Restricted,
+            Err(LoginFormError::ServiceUnavailable | LoginFormError::Internal) => {
+                Outcome::Dependency
+            }
+            Err(_) => Outcome::Rejected,
+        },
+    );
+    result
 }
 
 pub async fn verify_password_for_user(
@@ -459,7 +473,7 @@ pub(crate) async fn client_login_target(
 ) -> Result<Option<String>, sea_orm::DbErr> {
     use crate::db::{entity::apps, enums::CommonStatus};
     use sea_orm::EntityTrait;
-    let Some(mut uri) = client
+    let Some(uri) = client
         .login_uri
         .filter(|uri| crate::service::client::valid_login_uri(uri))
     else {
@@ -473,11 +487,19 @@ pub(crate) async fn client_login_target(
     {
         return Ok(None);
     }
+    Ok(Some(login_target(uri, tenant_id, status)))
+}
+
+pub(crate) fn login_target(
+    mut uri: String,
+    tenant_id: Option<uuid::Uuid>,
+    status: Option<&str>,
+) -> String {
     if let Some(status) = status {
         pero_utils::encode::append_query_param(&mut uri, "enrollment_status", status);
     }
     if let Some(tenant) = tenant_id {
         pero_utils::encode::append_query_param(&mut uri, "tenant_id", &tenant.to_string());
     }
-    Ok(Some(uri))
+    uri
 }

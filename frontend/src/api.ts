@@ -87,10 +87,15 @@ export async function readJson(response: Response): Promise<unknown> {
 export async function request(
   path: string,
   values?: Values,
-  options: { signal?: AbortSignal; returnTo?: string } = {},
+  options: {
+    signal?: AbortSignal;
+    returnTo?: string;
+    portalRefresh?: boolean;
+  } = {},
 ): Promise<Envelope> {
   const headers = new Headers();
   if (options.returnTo) headers.set("X-Pero-Return-To", options.returnTo);
+  if (options.portalRefresh) headers.set("X-Pero-Portal-Refresh", "1");
   let body: BodyInit | undefined;
   if (values && path.endsWith("/permissions")) {
     headers.set("Content-Type", "application/json");

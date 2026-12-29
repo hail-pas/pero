@@ -33,7 +33,9 @@ import { t, useLocale, type Message } from "./i18n";
 import { Layout } from "./layout";
 import { AuthLayout } from "./components/auth-layout";
 import { PageContent } from "./page-content";
+import { portalRefreshAt } from "./application-portal";
 import { usePendingApprovals } from "./pending-approvals";
+import { inboxChanged } from "./use-inbox-summary";
 import { canReviewAppRequests } from "./permissions";
 import { isStandaloneSecurity } from "./security-center";
 import type { Actions } from "./shared";
@@ -47,18 +49,37 @@ function documentNavigation(url: URL) {
   );
 }
 
+// Only the query input remains editable while replacing catalogue results.
+function searchOnly(current: string, destination: string) {
+  const from = new URLSearchParams(current);
+  const to = new URLSearchParams(destination);
+  if (from.has("app") || to.has("app") || from.get("q") === to.get("q"))
+    return false;
+  for (const params of [from, to]) {
+    params.delete("q");
+    params.delete("page");
+  }
+  return from.toString() === to.toString();
+}
+
 // The router commits a location only after the server has resolved access and
 // redirects. Existing content and its layout stay mounted while this runs.
 let loaderSequence = 0;
-export async function pageLoader({ request: navigation }: LoaderFunctionArgs) {
+export async function pageLoader(
+  { request: navigation }: LoaderFunctionArgs,
+  revalidating: boolean,
+) {
   const sequence = ++loaderSequence;
   try {
     const url = new URL(navigation.url);
     // The two delivery queues load their own filtered pages.
     if (url.pathname === "/dashboard/notifications")
       url.searchParams.set("include_history", "false");
+    const portal = url.pathname === "/account/applications";
+    if (portal) url.searchParams.set("portal_version", "1");
     const result = await request(url.pathname + url.search, undefined, {
       signal: navigation.signal,
+      portalRefresh: portal && revalidating,
     });
     if (!result.view && result.redirect) {
       const target = new URL(result.redirect, window.location.origin);
@@ -67,7 +88,11 @@ export async function pageLoader({ request: navigation }: LoaderFunctionArgs) {
         : redirect(target.pathname + target.search);
     }
     if (!result.view) throw new RequestError("invalid_response");
-    return { payload: result, sequence };
+    const refreshAt =
+      result.view === "AdmissionView" && result.data.portal_version === 1
+        ? portalRefreshAt(result.data, url.searchParams.get("tab") === "recent")
+        : undefined;
+    return { payload: result, sequence, refreshAt };
   } catch (error) {
     if (navigation.signal.aborted) throw error;
     return { failure: error, sequence };
@@ -95,6 +120,7 @@ export function App() {
     navigate = useNavigate();
   const loaded = useLoaderData<typeof pageLoader>();
   const pendingRequests = useRef(0);
+  const [writing, setWriting] = useState(false);
   const navigation = useNavigation();
   const revalidator = useRevalidator();
   const activeRoute = useRef({ key: location.key });
@@ -191,30 +217,75 @@ export function App() {
   const approvals = approvalQueue?.approvals;
   const showingRecoveryCodes =
     payload?.view === "SecurityView" && payload.data.codes.length > 0;
-  // Re-read server permissions when returning from another tab or application.
+  // Resume and deadline refreshes share one guard. Navigation, a modal or a
+  // newer payload can replace the timer without restarting the server delay.
+  const refreshAt = currentUpdate ? undefined : loaded.refreshAt;
+  const resumePending = useRef(false);
   useEffect(() => {
+    if (
+      navigation.state !== "idle" ||
+      modal ||
+      showingRecoveryCodes ||
+      !(
+        path === "/" ||
+        path.startsWith("/account") ||
+        path.startsWith("/dashboard")
+      )
+    ) {
+      resumePending.current = false;
+      return;
+    }
+    let timer: number | undefined;
+    let requested = false;
     const revalidate = () => {
-      if (
-        document.visibilityState === "visible" &&
-        navigation.state === "idle" &&
-        revalidator.state === "idle" &&
-        !modal &&
-        pendingRequests.current === 0 &&
-        !showingRecoveryCodes &&
-        (path === "/" ||
-          path.startsWith("/account") ||
-          path.startsWith("/dashboard"))
-      ) {
-        revalidator.revalidate();
+      // A timer or focus event can fire before React commits the pending state.
+      if (document.visibilityState !== "visible") return;
+      if (busy || writing || pendingRequests.current || requested) {
+        // Another tab may have changed the session or permissions after the
+        // in-flight read started. Coalesce resume events until it completes.
+        resumePending.current = true;
+        return;
       }
+      resumePending.current = false;
+      requested = true;
+      void revalidator.revalidate();
     };
+    const schedule = () => {
+      if (refreshAt === undefined || document.visibilityState !== "visible")
+        return;
+      const remaining = refreshAt - performance.now();
+      if (remaining <= 0) revalidate();
+      else
+        timer = window.setTimeout(
+          schedule,
+          Math.min(2147483647, Math.ceil(remaining)),
+        );
+    };
+    const visibility = () => {
+      window.clearTimeout(timer);
+      revalidate();
+    };
+    if (!busy && !writing) {
+      if (resumePending.current) revalidate();
+      else schedule();
+    }
     window.addEventListener("focus", revalidate);
-    document.addEventListener("visibilitychange", revalidate);
+    document.addEventListener("visibilitychange", visibility);
     return () => {
+      window.clearTimeout(timer);
       window.removeEventListener("focus", revalidate);
-      document.removeEventListener("visibilitychange", revalidate);
+      document.removeEventListener("visibilitychange", visibility);
     };
-  }, [path, navigation.state, revalidator, modal, showingRecoveryCodes]);
+  }, [
+    path,
+    navigation.state,
+    busy,
+    writing,
+    revalidator,
+    modal,
+    showingRecoveryCodes,
+    refreshAt,
+  ]);
 
   const follow = useCallback(
     (target: string) => {
@@ -243,7 +314,19 @@ export function App() {
       } as ViewEnvelope);
     }
   }
-  const mutate: Actions["mutate"] = async (
+  // Suspend passive reads through the write's own refresh or navigation. If
+  // the write fails, the original deadline is still due when the last one ends.
+  const mutate: Actions["mutate"] = async (...args) => {
+    pendingRequests.current++;
+    if (pendingRequests.current === 1) setWriting(true);
+    try {
+      await submit(...args);
+    } finally {
+      pendingRequests.current--;
+      if (!pendingRequests.current) setWriting(false);
+    }
+  };
+  const submit: Actions["mutate"] = async (
     endpoint,
     values = {},
     after,
@@ -261,7 +344,6 @@ export function App() {
       clearViewError();
     }
     let result;
-    pendingRequests.current++;
     try {
       result = await request(
         endpoint,
@@ -284,10 +366,9 @@ export function App() {
         setPayload({ view: "ForbiddenView", data: { code: "forbidden" } });
       }
       throw error;
-    } finally {
-      pendingRequests.current--;
     }
     if (approvalScope) setApprovalRevision((revision) => revision + 1);
+    if (layout && !result.view && !result.error) inboxChanged();
     if (activeRoute.current !== sourceRoute || isCurrent?.() === false) return;
     if (!result.view && result.redirect) {
       await follow(result.redirect);
@@ -378,7 +459,7 @@ export function App() {
   else if (payload)
     content = (
       <PageContent
-        key={routeKey + payload.view}
+        key={`${payload.view === "AdmissionView" ? "" : routeKey}:${payload.view}:${layout?.inbox_scope ?? layout?.user_username ?? ""}`}
         page={payload}
         actions={actions}
         follow={follow}
@@ -387,7 +468,16 @@ export function App() {
     );
   content = (
     <Box
-      inert={navigation.state !== "idle"}
+      inert={
+        navigation.state !== "idle" &&
+        !(
+          payload?.view === "AdmissionView" &&
+          payload.data.portal_version === 1 &&
+          path === "/account/applications" &&
+          navigation.location.pathname === path &&
+          searchOnly(location.search, navigation.location.search)
+        )
+      }
       aria-busy={busy}
       onChangeCapture={clearViewError}
     >
@@ -410,6 +500,7 @@ export function App() {
       {managed ? (
         <Layout
           layout={layout ?? undefined}
+          inboxScope={csrfToken}
           approvals={approvals}
           onLogout={() =>
             ask(

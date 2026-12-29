@@ -6,8 +6,8 @@ use crate::db::{
     enums::{CommonStatus, OauthClientType},
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -18,6 +18,17 @@ pub(crate) const SUPPORTED_GRANT_TYPES: &[&str] = &[
     DEVICE_GRANT,
     SERVICE_GRANT,
 ];
+
+pub(crate) fn device_scopes(scopes: &[String]) -> bool {
+    !scopes.is_empty()
+        && scopes
+            .iter()
+            .all(|s| super::scope::valid_token(s) && !s.starts_with("svc."))
+}
+
+pub(crate) fn service_ttl(seconds: i32) -> bool {
+    (60..=900).contains(&seconds)
+}
 
 pub fn service_scope(scope: &str) -> bool {
     scope.strip_prefix("svc.").is_some_and(|s| {
@@ -98,6 +109,40 @@ pub(crate) async fn save_security_change(
     // Hashing runs before this transaction; do not overwrite a concurrent policy edit.
     if current.as_ref() != Some(expected) {
         return Err(ManagementError::Invalid("policy_conflict"));
+    }
+    // The portal sends tenant_id to this URI. Binding and client edits share
+    // the policy lock, so a delegated editor cannot replace a reviewed target.
+    if !access.super_admin
+        && active.login_uri.as_ref() != &expected.login_uri
+        && txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT 1 FROM app_portal_settings WHERE app_id=$1 AND launch_client_id=$2",
+                [expected.app_id.into(), expected.id.into()],
+            ))
+            .await?
+            .is_some()
+    {
+        return Err(ManagementError::Invalid("forbidden"));
+    }
+    // As on issuance, lock the client before checking the application. Disabling
+    // an app must not race a new device grant; unrelated edits stay possible.
+    let adds_device = active
+        .grant_types
+        .as_ref()
+        .iter()
+        .any(|g| g == DEVICE_GRANT)
+        && !expected.grant_types.iter().any(|g| g == DEVICE_GRANT);
+    if (adds_device
+        || (*active.service_introspection_enabled.as_ref()
+            && !expected.service_introspection_enabled))
+        && apps::Entity::find_by_id(expected.app_id)
+            .lock_shared()
+            .one(&txn)
+            .await?
+            .is_none_or(|app| app.system || app.status != CommonStatus::Active)
+    {
+        return Err(ManagementError::Invalid("invalid_app"));
     }
     if !active.is_changed() {
         return Ok(());
@@ -186,7 +231,7 @@ impl ClientInput {
             {
                 return Err(ManagementError::Invalid("invalid_request"));
             }
-            if !(60..=900).contains(&self.access_token_ttl) {
+            if !service_ttl(self.access_token_ttl) {
                 return Err(ManagementError::Invalid("invalid_token_ttl"));
             }
             if self.scopes.is_empty()
@@ -271,6 +316,9 @@ pub async fn create(
     let access = permissions::authorize(&txn, actor).await?;
     permissions::app(&txn, &access, app_id, P::ClientsManage).await?;
     input.validate()?;
+    if input.device() && !device_scopes(&input.scopes) {
+        return Err(ManagementError::Invalid("invalid_scope"));
+    }
     if (input.service() || input.service_introspection_enabled == Some(true)) && !access.super_admin
     {
         return Err(ManagementError::Invalid("forbidden"));
@@ -279,6 +327,7 @@ pub async fn create(
         return Err(ManagementError::Invalid("identifier_required"));
     }
     if apps::Entity::find_by_id(app_id)
+        .lock_shared()
         .one(&txn)
         .await?
         .is_none_or(|app| {
@@ -331,13 +380,11 @@ pub async fn update(
 ) -> Result<Option<String>, ManagementError> {
     input.validate()?;
     let current = find(db, id).await?;
-    if (input.device() || input.service_introspection_enabled == Some(true))
-        && apps::Entity::find_by_id(current.app_id)
-            .one(db)
-            .await?
-            .is_none_or(|app| app.system)
-    {
-        return Err(ManagementError::Invalid("invalid_app"));
+    let scopes_changed = !same_set(&input.scopes, &current.scopes);
+    let grants_changed = !same_set(&input.grant_types, &current.grant_types);
+    // Preserve unrelated edits to legacy mixed clients with browser-only scopes.
+    if input.device() && (grants_changed || scopes_changed) && !device_scopes(&input.scopes) {
+        return Err(ManagementError::Invalid("invalid_scope"));
     }
     let public = input.client_type == OauthClientType::Public;
     let generates_secret =
@@ -345,8 +392,8 @@ pub async fn update(
     let changed = (input.service() && input.access_token_ttl != current.access_token_ttl_seconds)
         || current.r#type != input.client_type
         || generates_secret
-        || !same_set(&current.scopes, &input.scopes)
-        || !same_set(&current.grant_types, &input.grant_types)
+        || scopes_changed
+        || grants_changed
         || current.redirect_uris != input.redirect_uris
         || current.require_pkce != (input.require_pkce || public);
     let mut active: oauth_clients::ActiveModel = current.clone().into();
@@ -376,7 +423,9 @@ pub async fn update(
 }
 
 fn same_set(left: &[String], right: &[String]) -> bool {
-    left.iter().all(|value| right.contains(value)) && right.iter().all(|value| left.contains(value))
+    use std::collections::HashSet;
+
+    left == right || left.iter().collect::<HashSet<_>>() == right.iter().collect::<HashSet<_>>()
 }
 
 pub async fn reset_secret(

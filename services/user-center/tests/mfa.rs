@@ -1627,14 +1627,20 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         .key(&user.to_string())
         .unwrap();
     state.cache.set(login_fail.clone(), &4u32).await.unwrap();
-    let (_, rejected) = browser
-        .call(
-            &app,
-            "/account/reauth",
-            Some(&[("action", "reauth"), ("password", "incorrect")]),
-        )
-        .await;
-    assert_eq!(rejected["data"]["error"], "invalid_credentials");
+    // Two tabs must observe the same five-failure boundary, even when both
+    // requests arrive before the first password check finishes.
+    let mut other = Browser {
+        cookies: browser.cookies.clone(),
+        csrf: browser.csrf.clone(),
+    };
+    let attempt = [("action", "reauth"), ("password", "incorrect")];
+    let ((_, first), (_, second)) = tokio::join!(
+        browser.call(&app, "/account/reauth", Some(&attempt)),
+        other.call(&app, "/account/reauth", Some(&attempt)),
+    );
+    let mut errors = [&first, &second].map(|r| r["data"]["error"].as_str().unwrap());
+    errors.sort();
+    assert_eq!(errors, ["account_locked", "invalid_credentials"]);
     use user_center::db::{entity::login_events, enums::LoginEventType};
     assert_eq!(
         login_events::Entity::find()
@@ -1643,7 +1649,7 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
             .count(&db)
             .await
             .unwrap(),
-        1,
+        2,
     );
     assert_eq!(
         state.cache.get::<u32>(login_fail.clone()).await.unwrap(),
@@ -1658,6 +1664,15 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         .await;
     assert_eq!(locked["data"]["error"], "account_locked");
     state.cache.del(login_fail).await.unwrap();
+    state
+        .cache
+        .del(
+            user_center::cache::key::mfa_attempt
+                .key(&user.to_string())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let (_, verified) = browser
         .call(
             &app,

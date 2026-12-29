@@ -87,8 +87,10 @@ pub async fn run(
             return response;
         }
     };
-    let permission_change =
-        target.starts_with("/dashboard/admins/") && target.ends_with("/permissions");
+    let transactional_details = (target.starts_with("/dashboard/admins/")
+        && target.ends_with("/permissions"))
+        || target == "/dashboard/portal/categories"
+        || target.ends_with("/portal");
     let result = audit_events::ActiveModel {
         id: Set(event.id),
         target: resolved_target.map_or(sea_orm::ActiveValue::NotSet, |target| Set(target.0)),
@@ -99,7 +101,7 @@ pub async fn run(
         }
         .into()),
         http_status: Set(Some(status.as_u16() as i32)),
-        details: if permission_change {
+        details: if transactional_details {
             sea_orm::ActiveValue::NotSet
         } else {
             Set(changes(before, after))
@@ -275,8 +277,12 @@ async fn snapshot(
         return Ok(serde_json::json!({}));
     };
     let sql = match parts.get(2).copied() {
+        Some("apps") if parts.get(4) == Some(&"portal") => return Ok(serde_json::json!({})),
         Some("apps") if parts.get(4) != Some(&"members") => {
-            "SELECT jsonb_build_object('name',name,'code',code,'status',status,'homepage_url',homepage_url) AS value FROM apps WHERE id=$1"
+            // A legacy homepage can carry credentials even when the new edit removes them.
+            "SELECT jsonb_build_object('name',name,'code',code,'status',status,
+                'homepage_url',substring(homepage_url FROM '^[^?#]*'),
+                'category_id',s.category_id) AS value FROM apps a LEFT JOIN app_portal_settings s ON s.app_id=a.id WHERE a.id=$1"
         }
         Some("users") => {
             "SELECT jsonb_build_object('username',username,'nickname',nickname,'status',status,'email_verified',email_verified_at IS NOT NULL,'phone_verified',phone_verified_at IS NOT NULL) AS value FROM users WHERE id=$1"

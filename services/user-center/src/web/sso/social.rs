@@ -1,3 +1,4 @@
+use crate::service::monitor::{Outcome, Stage};
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -218,6 +219,27 @@ pub async fn login(
         .into_response()
 }
 
+fn provider_outcome(error: &str) -> Outcome {
+    match error {
+        "access_denied" => Outcome::Cancelled,
+        "server_error" | "temporarily_unavailable" => Outcome::Dependency,
+        "invalid_scope" | "unauthorized_client" => Outcome::Restricted,
+        "login_required" | "interaction_required" | "consent_required" | "invalid_request" => {
+            Outcome::Rejected
+        }
+        _ => Outcome::Unknown,
+    }
+}
+
+// The upstream adapters return strings. Match only their fixed identity
+// validation failures; transport errors must not look like bad credentials.
+fn userinfo_outcome(error: &str) -> Outcome {
+    match error {
+        "upstream subject mismatch" | "wechat userinfo subject mismatch" => Outcome::Rejected,
+        _ => Outcome::Dependency,
+    }
+}
+
 pub async fn callback(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -264,7 +286,13 @@ pub async fn callback(
     let recovery_session = cb_state.social_value.mfa_recovery_session;
     let reauth_session = cb_state.social_value.reauth_session;
     let oauth_login = cb_state.auth_request_id.filter(|_| !return_to_registration);
-    let callback_error = |jar, code| {
+    let record_failure = |outcome| {
+        if cb_state.social_value.account_link.is_none() && !return_to_registration {
+            state.monitor.record(Stage::Primary, outcome);
+        }
+    };
+    let callback_error = |jar, code, outcome| {
+        record_failure(outcome);
         let retry = if recovery_session.is_some() {
             Some(mfa::recovery_login_url(registration_redirect))
         } else if let Some(request_id) = oauth_login {
@@ -278,20 +306,20 @@ pub async fn callback(
             social_error(jar, return_to_registration, code)
         }
     };
-    if params.error.is_some() || params.code.is_none() {
-        let error = if params.error.is_some() {
-            "provider_error"
-        } else {
-            "missing_code"
-        };
-        return callback_error(jar, error);
+    if let Some(error) = &params.error {
+        return callback_error(jar, "provider_error", provider_outcome(error));
     }
-    let code = params.code.as_deref().unwrap_or_default();
+    let Some(code) = params.code.as_deref() else {
+        return callback_error(jar, "missing_code", Outcome::Rejected);
+    };
     let recovery_user = if let Some(id) = recovery_session {
         match crate::web::session::extract_browser_session(&state, &jar).await {
             Ok(Some(session)) if session.id == id => Some(session.user_id),
-            Ok(_) => return callback_error(jar, "existing_identity_required"),
-            Err(status) => return (jar, status).into_response(),
+            Ok(_) => return callback_error(jar, "existing_identity_required", Outcome::Rejected),
+            Err(status) => {
+                record_failure(Outcome::Dependency);
+                return (jar, status).into_response();
+            }
         }
     } else {
         None
@@ -306,11 +334,10 @@ pub async fn callback(
         .await
     {
         Ok(t) => t,
-        Err(SocialLoginError::TokenExchangeFailed(e)) => {
-            tracing::error!("Token exchange: {e}");
-            return callback_error(jar, "token_exchange_failed");
+        Err(_) => {
+            tracing::error!("Upstream token exchange failed");
+            return callback_error(jar, "token_exchange_failed", Outcome::Dependency);
         }
-        Err(_) => return callback_error(jar, "token_exchange_failed"),
     };
 
     let user_info = match svc
@@ -330,22 +357,30 @@ pub async fn callback(
                 || oauth_login.is_some()
                 || reauth_session.is_some()
             {
-                return callback_error(jar, "service_unavailable");
+                return callback_error(jar, "service_unavailable", Outcome::Dependency);
             }
+            record_failure(Outcome::Dependency);
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         Err(SocialLoginError::UserinfoFailed(e)) => {
-            tracing::error!("Userinfo: {e}");
-            return callback_error(jar, "userinfo_failed");
+            tracing::error!("Upstream userinfo request failed");
+            return callback_error(jar, "userinfo_failed", userinfo_outcome(&e));
         }
-        Err(_) => return callback_error(jar, "userinfo_failed"),
+        // At this point TokenExchangeFailed means ID token validation failed.
+        Err(SocialLoginError::TokenExchangeFailed(_)) => {
+            return callback_error(jar, "userinfo_failed", Outcome::Rejected);
+        }
+        Err(_) => return callback_error(jar, "userinfo_failed", Outcome::Unknown),
     };
 
     if let Some(session_id) = reauth_session {
         let session = match crate::web::session::extract_browser_session(&state, &jar).await {
             Ok(Some(s)) if s.id == session_id => s,
-            Ok(_) => return callback_error(jar, "unauthorized"),
-            Err(e) => return (jar, e).into_response(),
+            Ok(_) => return callback_error(jar, "unauthorized", Outcome::Rejected),
+            Err(e) => {
+                record_failure(Outcome::Dependency);
+                return (jar, e).into_response();
+            }
         };
         let token = match crate::service::mfa::record_oidc_reauthentication(
             &state,
@@ -357,14 +392,15 @@ pub async fn callback(
         .await
         {
             Ok((token, _)) => token,
-            Err(crate::service::ManagementError::Invalid(code)) => {
-                return callback_error(jar, code);
+            Err(error @ crate::service::ManagementError::Invalid(code)) => {
+                return callback_error(jar, code, Outcome::management(&error));
             }
             Err(error) => {
                 tracing::error!(%error, "OIDC reauthentication unavailable");
-                return callback_error(jar, "service_unavailable");
+                return callback_error(jar, "service_unavailable", Outcome::Dependency);
             }
         };
+        state.monitor.record(Stage::Primary, Outcome::Success);
         return (
             jar.add(cookies.build_session_cookie(&token)),
             mfa::redirect_to("/account/reauth", &cb_state.social_value.redirect),
@@ -443,9 +479,13 @@ pub async fn callback(
     {
         Ok(r) => r,
         Err(SocialLoginError::Internal(error)) => {
+            record_failure(Outcome::Dependency);
             return (jar, crate::web::util::dependency_error(error)).into_response();
         }
-        Err(_) => return callback_error(jar, "identity_error"),
+        Err(SocialLoginError::IdentityUnavailable) => {
+            return callback_error(jar, "identity_error", Outcome::Restricted);
+        }
+        Err(_) => return callback_error(jar, "identity_error", Outcome::Unknown),
     };
 
     match resolution {
@@ -481,7 +521,7 @@ pub async fn callback(
         }
         IdentityResolution::NeedsRegistration => {
             if expected_user.is_some() {
-                return callback_error(jar, "existing_identity_required");
+                return callback_error(jar, "existing_identity_required", Outcome::Rejected);
             }
             if existing_only {
                 return social_error(jar, true, "existing_identity_required");
@@ -773,11 +813,17 @@ async fn finish_social_login(
     {
         Ok(r) => r,
         Err(e) => {
+            if !registration {
+                state.monitor.record(Stage::Primary, Outcome::Dependency);
+            }
             tracing::error!("Session: {e}");
             return social_error(jar, registration, "internal_error");
         }
     };
 
+    if !registration {
+        state.monitor.record(Stage::Primary, Outcome::Success);
+    }
     resume_social_login(state, jar, &token, &ctx.redirect, ctx.request).await
 }
 
@@ -874,4 +920,24 @@ fn login_error_url(error: &str) -> String {
     let mut url = "/sso/login".to_owned();
     pero_utils::encode::append_query_param(&mut url, "error", error);
     url
+}
+
+#[test]
+fn callback_outcomes_distinguish_validation_from_provider_outages() {
+    assert_eq!(provider_outcome("access_denied"), Outcome::Cancelled);
+    assert_eq!(provider_outcome("server_error"), Outcome::Dependency);
+    assert_eq!(provider_outcome("custom_provider_error"), Outcome::Unknown);
+    assert_eq!(userinfo_outcome("connection refused"), Outcome::Dependency);
+    assert_eq!(
+        userinfo_outcome("missing userinfo subject"),
+        Outcome::Dependency
+    );
+    assert_eq!(
+        userinfo_outcome("upstream subject mismatch"),
+        Outcome::Rejected
+    );
+    assert_eq!(
+        userinfo_outcome("wechat userinfo subject mismatch"),
+        Outcome::Rejected
+    );
 }

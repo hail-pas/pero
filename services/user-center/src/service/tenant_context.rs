@@ -35,6 +35,29 @@ const TENANT_ADMISSION: &str = "FROM tenants t
 const ACTIVE_ACCESS: &str = "ua.status='active' AND (ua.admission_origin='explicit'
     OR (ua.admission_origin='organization' AND a.organization_auto_access AND t.kind='organization'))";
 
+/// A launch that does not need labels only distinguishes zero, one and several.
+pub(super) async fn launch_choices<C: ConnectionTrait>(
+    db: &C,
+    user: Uuid,
+    app: Uuid,
+) -> Result<Vec<Uuid>, DbErr> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!("SELECT t.id {TENANT_ADMISSION} AND ({ACTIVE_ACCESS}) LIMIT 2"),
+        [user.into(), app.into()],
+    ))
+    .await?
+    .into_iter()
+    .map(|row| row.try_get("", "id"))
+    .collect()
+}
+
+/// Correlate with the page's application, without materializing tenant names.
+pub(super) fn portal_has_space() -> String {
+    let admission = TENANT_ADMISSION.replace("$2", "page.id");
+    format!("EXISTS (SELECT 1 {admission} AND ({ACTIVE_ACCESS}))")
+}
+
 pub async fn choices<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
@@ -62,6 +85,20 @@ async fn load_choices<C: ConnectionTrait>(
     .await
 }
 
+const ORGANIZATION_FIRST_ACCESS: &str = "t.kind='organization' AND a.organization_auto_access
+         AND (ua.user_id IS NULL OR ua.admission_origin='none')
+         AND EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)";
+
+/// A diagnostic must explain even a missing admission. Join this projection
+/// to the requested space without changing the predicates used for issuance.
+pub(super) fn admission_preview_sql() -> String {
+    format!(
+        "SELECT t.id, ({ACTIVE_ACCESS}) IS TRUE AS active,
+                ({ORGANIZATION_FIRST_ACCESS}) IS TRUE AS candidate
+         {TENANT_ADMISSION}"
+    )
+}
+
 /// Preview only the first-access paths actually available in this space.
 pub(crate) async fn interactive_choices<C: ConnectionTrait>(
     db: &C,
@@ -76,9 +113,7 @@ pub(crate) async fn interactive_choices<C: ConnectionTrait>(
         // first_login_policy already excludes past grants, denials and emergency stops.
         "t.kind='personal' OR a.organization_auto_access"
     } else {
-        "t.kind='organization' AND a.organization_auto_access
-         AND (ua.user_id IS NULL OR ua.admission_origin='none')
-         AND EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)"
+        ORGANIZATION_FIRST_ACCESS
     };
     load_choices(db, user, app, first_access).await
 }

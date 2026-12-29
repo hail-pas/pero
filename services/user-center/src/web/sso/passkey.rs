@@ -39,13 +39,13 @@ pub struct Start {
     mfa_recovery: bool,
 }
 
-struct ChallengeId(String);
+pub(crate) struct ChallengeId(pub(crate) String);
 
 impl ChallengeId {
-    fn hash(&self, csrf: &str) -> String {
+    pub(crate) fn hash(&self, csrf: &str) -> String {
         sha256_hex(&format!("{}:{csrf}", self.0))
     }
-    fn response(&self, options: serde_json::Value) -> Response {
+    pub(crate) fn response(&self, options: serde_json::Value) -> Response {
         pero_api_axum::json_ok_with_data(json!({"ceremony_id":self.0,"publicKey":options}))
     }
 }
@@ -190,6 +190,14 @@ pub async fn finish(
         })
     }
     .await;
+    use crate::service::monitor::{Outcome, Stage};
+    state.monitor.record(
+        Stage::Primary,
+        match &result {
+            Ok(_) => Outcome::Success,
+            Err(error) => Outcome::management(error),
+        },
+    );
     result.unwrap_or_else(|e| util::management_response(Err(e)))
 }
 

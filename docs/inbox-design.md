@@ -1,6 +1,16 @@
 # 站内消息中心
 
-**当前实现**　顶栏铃铛每 30 秒刷新本人未读数。收件箱支持查看、未读筛选、全部已读、归档及恢复。安全变更由服务事务写入，组织邀请和审批决定由数据库触发器写入，限期授权由到期任务生成提醒。数据以 `inbox_messages` 和 `account_messages` 视图为准，采用 UUIDv7 游标和 90 天保留期。列表与操作共用 `/account/messages`，POST 提交 `id` 和 `action=read|read_all|archive|restore`。摘要仅返回未读数。站内到期提醒通过 `user_app_access.inbox_reminded_until` 跟踪已通知的截止时间，和外部通知分开去重。改期后重新判断，恢复到曾通知过的截止时间时复用原消息。无需独立配置。
+**当前实现**　页面可见时，顶栏铃铛每 30 秒刷新本人未读数。收件箱支持查看、未读筛选、全部已读、归档及恢复。安全变更由服务事务写入，组织邀请和审批决定由数据库触发器写入，限期授权由到期任务生成提醒。数据以 `inbox_messages` 和 `account_messages` 视图为准，采用 UUIDv7 游标和 90 天保留期。列表与操作共用 `/account/messages`，POST 提交 `id` 和 `action=read|read_all|read_snapshot|archive|restore`。摘要只返回计数和账户范围标记。站内到期提醒通过 `user_app_access.inbox_reminded_until` 跟踪已通知的截止时间，和外部通知分开去重。改期后重新判断，恢复到曾通知过的截止时间时复用原消息。无需独立配置。
+
+### 直达与兼容升级
+
+[迁移 004](../services/user-center/migrations/004_application_portal_and_inbox.sql) 记录应用或组织恢复启用、限期资格重新生效的事务。恢复可见的旧提醒或邀请不会被恢复前的“全部已读”误标。升级前打开的签名确认需要刷新，原 `read_all` 表单仍按原语义处理。
+
+- 列表保留 `current`（业务是否仍有效）和 `unread`，增加 `target` 和 `target_id`。仅当前消息提供固定入口：`invitation` → `/account/requests?invitation=<邀请 ID>`，`request` → `/account/requests?request=<原申请 ID>`，`application` → `/account/applications?app=<应用 ID>&reminder=<消息 ID>`。安全事件指向会话、身份、个人资料、改密或账户安全设置。未知类型无入口；已失效事件保留历史，不再返回业务标识、名称和期限。退组后组织申请结果和对应未读数不可见。
+- 定位查询只返回当前收件人的原记录，不按名称匹配，不加载其他申请或邀请；不带参数仍为原列表。原页确认接受邀请或申请续期。从提醒申请使用 `reminder_renew`、`reminder_direct` 或 `reminder_join` 并携带 `reminder_id`，旧服务无法误当普通申请；服务端在资格锁内重新核对截止，已改期返回 `409 reminder_changed`。查看列表、定位、已读和归档不会触发办理。已读写入失败时可选“继续查看”，返回时保留原消息筛选与游标。
+- 有内容的非归档首页增加 `snapshot`。新页面提交 `action=read_snapshot`、第一条消息 `id`、`snapshot` 及 CSRF。签名绑定会话和游标，有效一小时；失效后刷新再操作。写入同时检查当前可见性、游标和发布事务在列表快照中的可见性，即使更早分配 UUID 的消息较晚提交也保持未读。旧版 `read_all` 不带快照，仍按当前可见性与 UUID 上界处理；新页面遇到旧服务保留旧操作，不根据消息种类猜测记录。
+- 铃铛摘要包含未读数及用于核对当前账户的 `inbox_scope`，不含消息内容，不刷新空闲时限。可见页面每 30 秒、重新聚焦和操作后更新；跨标签只发送刷新信号。问号表示未知，临时故障保留同一会话的上次数字并给出警示，恢复后自动更新。
+- 迁移 004 在同一事务中对 `inbox_messages`、`tenant_members`、`apps`、`tenants` 和 `user_app_access` 短暂加排他锁，分步增加可空发布事务号和新行默认值，另由触发器记录加入或重新加入组织的事务。旧确认不会误读重新入组后才可见的消息。存量行不改写；保留原消息、已读、归档和去重状态。先完成迁移再切换服务和静态资源；旧二进制拒绝新历史，不混跑。按[迁移恢复步骤](database-migrations.md)优先向前修复，不删除迁移或重置消息。
 
 ---
 

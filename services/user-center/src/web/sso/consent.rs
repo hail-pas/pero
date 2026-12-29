@@ -229,10 +229,16 @@ pub async fn post(
     let jar = clear_matching_request_cookie(&state, jar, &form.request_token);
 
     let oauth = state.oauth_service();
+    use crate::service::monitor::{Outcome, Stage};
     if form.action == "deny" {
         match oauth.deny_authorization_request(&request, &session).await {
-            Ok(()) => {}
+            Ok(()) => state
+                .monitor
+                .record(Stage::Authorization, Outcome::Cancelled),
             Err(OAuthError::Internal(error)) => {
+                state
+                    .monitor
+                    .record(Stage::Authorization, Outcome::Dependency);
                 return crate::web::util::dependency_error(error);
             }
             Err(_) => return Redirect::to("/sso/error?code=invalid_request").into_response(),
@@ -251,7 +257,7 @@ pub async fn post(
         return Redirect::to("/sso/error?code=invalid_action").into_response();
     }
 
-    let raw_code = match oauth
+    let issued = oauth
         .issue_confirmed_code(
             request.id,
             &session,
@@ -259,8 +265,9 @@ pub async fn post(
             form.action == "allow_takeover",
             first,
         )
-        .await
-    {
+        .await;
+    state.monitor.authorization(&issued);
+    let raw_code = match issued {
         Ok(code) => code,
         Err(OAuthError::LoginRequired) => {
             return (

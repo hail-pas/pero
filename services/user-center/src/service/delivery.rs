@@ -1,5 +1,5 @@
 mod history;
-pub(crate) use history::{Event, Filter, Queue, SYNC_CLIENT};
+pub(crate) use history::{Event, Filter, Queue, SYNC_CLIENT, Summary};
 
 use std::{future::Future, time::Duration};
 

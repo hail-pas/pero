@@ -29,6 +29,13 @@ fn escape_like(s: &str) -> String {
 
 // === Apps ===
 
+#[derive(sea_orm::FromQueryResult)]
+pub struct AppWithCategory {
+    #[sea_orm(nested)]
+    pub app: apps::Model,
+    pub category: Option<String>,
+}
+
 pub async fn list_apps(
     db: &DatabaseConnection,
     page: u64,
@@ -36,7 +43,7 @@ pub async fn list_apps(
     status: &str,
     access: &Access,
     pending_for: Option<Uuid>,
-) -> Result<(Vec<apps::Model>, u64), DbErr> {
+) -> Result<(Vec<AppWithCategory>, u64), DbErr> {
     let mut query = apps::Entity::find().order_by_desc(apps::Column::CreatedAt);
     if !access.super_admin || pending_for.is_some() {
         query = query.filter(apps::Column::System.eq(false));
@@ -76,7 +83,24 @@ pub async fn list_apps(
         );
     }
 
-    pero_db_seaorm::paginate!(query, db, page, DASHBOARD_PAGE_SIZE)
+    let pages = query
+        .expr_as(
+            Expr::cust(
+                "(SELECT c.name::text FROM app_portal_settings s
+                  JOIN portal_categories c ON c.id=s.category_id AND c.enabled
+                  WHERE s.app_id=apps.id)",
+            ),
+            "category",
+        )
+        .into_model::<AppWithCategory>()
+        .paginate(db, DASHBOARD_PAGE_SIZE);
+    let total = pages.num_pages().await?;
+    let rows = if page <= total {
+        pages.fetch_page(page.saturating_sub(1)).await?
+    } else {
+        vec![]
+    };
+    Ok((rows, total))
 }
 
 pub async fn find_app_by_id(

@@ -144,8 +144,7 @@ pub(super) fn reauth_return_to(path: &str) -> Option<&str> {
         "/account/profile/change-email" | "/account/profile/change-phone" => {
             Some("/account/profile")
         }
-        "/account/passkeys" => Some("/account/security"),
-        "/account/close" => Some("/account/applications"),
+        "/account/passkeys" | "/account/close" => Some("/account/security"),
         _ if path.starts_with("/account/applications/") && path.ends_with("/mfa") => {
             Some("/account/applications")
         }

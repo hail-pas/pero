@@ -179,11 +179,15 @@ async fn personal_policy<C: ConnectionTrait>(db: &C, app: Option<Uuid>) -> Resul
         .ok_or_else(invalid)
 }
 
-pub(super) fn email_domain_allowed(domains: &[String], address: &str) -> bool {
+pub(super) fn email_domain(address: &str) -> Option<String> {
     address
         .rsplit_once('@')
         .and_then(|(_, domain)| url::Host::parse(domain).ok())
-        .is_some_and(|host| domains.contains(&host.to_string()))
+        .map(|host| host.to_string())
+}
+
+pub(super) fn email_domain_allowed(domains: &[String], address: &str) -> bool {
+    email_domain(address).is_some_and(|host| domains.contains(&host))
 }
 
 fn eligible(

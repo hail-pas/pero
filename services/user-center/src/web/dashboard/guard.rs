@@ -80,7 +80,10 @@ pub async fn require_admin_middleware(
     // Background polls must not keep an unattended dashboard signed in.
     let record_activity = !matches!(
         req.uri().path(),
-        super::approvals::SUMMARY_PATH | super::RESYNC_PREVIEW_PATH
+        super::approvals::SUMMARY_PATH
+            | super::RESYNC_PREVIEW_PATH
+            | "/dashboard/access-diagnostics"
+            | "/dashboard/monitor"
     );
     let account = match req.extensions_mut().remove::<BrowserAccount>() {
         Some(account) => account.primary(&state, record_activity).await,
@@ -144,8 +147,10 @@ fn render_forbidden(code: &str) -> Response {
 #[derive(Clone, Copy)]
 enum Policy {
     Dashboard,
+    Monitor,
     Global(crate::service::permissions::Permission),
     UserEdit,
+    MemberDiagnostics,
     App(crate::service::permissions::Permission),
     Client(crate::service::permissions::Permission),
     SubmittedApp,
@@ -160,9 +165,11 @@ fn policy(path: &str, read: bool) -> Option<Policy> {
         | ("/dashboard/apps", true)
         | ("/dashboard/approvals", true)
         | (super::approvals::SUMMARY_PATH, true) => Policy::Dashboard,
+        ("/dashboard/monitor", true) => Policy::Monitor,
         ("/dashboard/users", true) | ("/dashboard/users/{id}", true) => {
             Policy::Global(P::UsersRead)
         }
+        ("/dashboard/access-diagnostics", true) => Policy::MemberDiagnostics,
         ("/dashboard/users/new", _) => Policy::Global(P::UsersCreate),
         ("/dashboard/users/{id}/edit", _) => Policy::UserEdit,
         ("/dashboard/users/{id}/tenant-policy", false) => Policy::Super,
@@ -172,9 +179,10 @@ fn policy(path: &str, read: bool) -> Option<Policy> {
         | ("/dashboard/users/{id}/revoke-app", false)
         | ("/dashboard/clients/new", false) => Policy::SubmittedApp,
         ("/dashboard/apps/{id}", true) => Policy::App(P::AppsRead),
-        ("/dashboard/apps/{id}/edit", _) | ("/dashboard/apps/{id}/set-enabled", false) => {
-            Policy::App(P::AppsManage)
-        }
+        ("/dashboard/portal/categories", _) => Policy::Super,
+        ("/dashboard/apps/{id}/portal", _)
+        | ("/dashboard/apps/{id}/edit", _)
+        | ("/dashboard/apps/{id}/set-enabled", false) => Policy::App(P::AppsManage),
         ("/dashboard/apps/{id}/members", true) => Policy::App(P::AppsMembersRead),
         ("/dashboard/apps/{id}/members", false) => Policy::App(P::AppsMembersManage),
         ("/dashboard/clients/{id}/edit", false)
@@ -268,6 +276,16 @@ pub async fn require_permission(
         match policy(path, read).ok_or(ManagementError::Invalid("forbidden"))? {
             Policy::Dashboard | Policy::SubmittedApp => {} // mutation services check submitted application IDs
             Policy::Global(p) => access.require_global(p)?,
+            Policy::Monitor => {
+                if !access.can_global(P::EventsRead) && !access.can_global(P::NotificationsRead) {
+                    return Err(ManagementError::Invalid("forbidden"));
+                }
+            }
+            Policy::MemberDiagnostics => {
+                if !access.has_app_permission(P::AppsMembersRead) {
+                    return Err(ManagementError::Invalid("forbidden"));
+                }
+            }
             Policy::UserEdit => {
                 if !access.can_global(P::UsersUpdate) && !access.can_global(P::UsersContactUpdate) {
                     return Err(ManagementError::Invalid("forbidden"));

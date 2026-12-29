@@ -36,6 +36,58 @@ export interface AccessSummary {
   direct_until: string | null;
   groups: { name: string | null; until: string | null }[];
 }
+export interface DiagnosticChoice {
+  id: string;
+  label: string;
+  system: boolean;
+}
+export interface AccessReport {
+  checked_at: string;
+  session: "unknown";
+  app_active: boolean;
+  blocked: boolean;
+  decision: "allowed" | "conditional" | "apply" | "denied" | "member_only";
+  origin: "explicit" | "organization" | "none";
+  direct: string | null;
+  direct_active: boolean;
+  direct_until: string | null;
+  explicit_until: string | null;
+  groups: {
+    name: string | null;
+    enabled: boolean;
+    live: boolean;
+    deadline: string | null;
+    member_until: string | null;
+    binding_until: string | null;
+  }[];
+  more_groups: boolean;
+  group_page: number;
+  account_active?: boolean;
+  tenant_mode?: "personal" | "organization" | "both";
+  organization_access?: "open" | "restricted";
+  organization_auto_access?: boolean;
+  space?: {
+    id: string;
+    name: string;
+    kind: "personal" | "organization";
+    status: string;
+    membership: string | null;
+    role: string | null;
+    granted: boolean;
+    request: string | null;
+  } | null;
+  eligible?: boolean;
+  active?: boolean;
+  organization_fallback?: boolean;
+  first_login?: "super_admin" | "organization" | "personal" | null;
+  mfa_required?: boolean;
+  withdrawn?: boolean;
+  policy?: "managed" | "open" | "approval";
+  paused?: boolean;
+  email_condition?: string | null;
+  request?: string | null;
+  can_apply?: boolean;
+}
 export interface GroupItem {
   id: string;
   name: string;
@@ -54,10 +106,12 @@ export interface GroupImpact {
   admin: boolean;
 }
 export interface UserLayout {
+  inbox_scope?: string;
   user_name: string;
   user_username: string;
   user_avatar_url: string;
   can_access_dashboard: boolean;
+  operations_monitor?: boolean;
   has_visible_apps?: boolean;
   admin_access?: AdminAccess | null;
 }
@@ -143,6 +197,50 @@ export interface ProfileUser {
   pending_phone_nonce: string;
   pending_phone_value: string;
 }
+export interface PortalCategory {
+  id: string;
+  name: string;
+  enabled: boolean;
+  revision: number;
+}
+export interface PortalApp {
+  id: string;
+  name: string;
+  code: string;
+  description: string | null;
+  homepage_url: string | null;
+  logo_url: string | null;
+  status: string | null;
+  access: AccessSummary | null;
+  favorite?: boolean;
+  last_opened_at?: string | null;
+  organization_admission: boolean;
+  organization_only: boolean;
+  self_service_open?: boolean;
+  opens_immediately?: boolean;
+  admission_error?: string | null;
+  request_id: string | null;
+  request_status?: string | null;
+  request_reason?: string | null;
+  require_mfa: boolean;
+  request_intent?: string | null;
+  request_until?: string | null;
+  request_expiry?: string | null;
+  request_retry_at?: string | null;
+  category?: string | null;
+  notice?: string | null;
+  notice_change?: string | null;
+  expiring?: boolean;
+  has_space?: boolean;
+  uses_client?: boolean;
+  entry_host?: string | null;
+  default_tenant_id?: string | null;
+  space_reselection_required?: boolean;
+  spaces?: { id: string; name: string; kind: string; role: string }[];
+}
+export type PortalListing = Omit<PortalApp, "access"> & {
+  access: Pick<AccessSummary, "until" | "direct_until" | "organization"> | null;
+};
 interface CsrfPage {
   csrf_token: string;
 }
@@ -198,6 +296,35 @@ export interface ProgressList {
   pending_count: number;
 }
 export type ApprovalQueueData = AccountPage & Approvals;
+export interface StageReport {
+  stage: "primary" | "mfa" | "authorization" | "device" | "token";
+  terminals: number;
+  success_rate: number | null;
+  success: number;
+  rejected: number;
+  restricted: number;
+  rate_limited: number;
+  dependency: number;
+  expired: number;
+  cancelled: number;
+  unknown: number;
+  pending: number;
+  slow_down: number;
+}
+export interface BacklogReport {
+  pending: number;
+  overdue: number;
+  failing: number;
+  oldest_seconds: number;
+}
+export interface EndpointReport {
+  path: string;
+  requests: number;
+  errors: number;
+  p50: number;
+  p95: number;
+  p99: number;
+}
 export interface SignInDay {
   day: string;
   success: number;
@@ -216,8 +343,28 @@ export interface ViewDataMap {
     } | null;
   };
   ApprovalQueueView: ApprovalQueueData;
+  MonitorView: AccountPage & {
+    observed_at: number;
+    coverage?: {
+      from: number;
+      started: number;
+      local_started: number;
+      instances: number;
+      shared: boolean;
+      missing_minutes: number;
+      partial: boolean;
+    };
+    stages: StageReport[] | null;
+    routes: EndpointReport[] | null;
+    sessions: { browser: number; device: number; clients: number } | null;
+    queues: Record<
+      "notifications" | "sync" | "logout",
+      BacklogReport | null
+    > | null;
+  };
   SecurityView: {
     passkey_enabled?: boolean;
+    passkey_reauth?: boolean | null;
     passkeys?: {
       id: string;
       name: string;
@@ -251,7 +398,7 @@ export interface ViewDataMap {
     };
     reauth_mfa_required: boolean;
     oidc_reauth_ready: boolean;
-    providers: { key: string; name: string }[];
+    providers: LoginPage["providers"];
   };
   UserSecurityView: RowsPage<ViewDataMap["SessionListView"]["rows"][number]> & {
     user: UserSummary;
@@ -263,10 +410,19 @@ export interface ViewDataMap {
       retry_after_seconds: number;
     };
   };
+  AccessDiagnosticsView: AccountPage & {
+    app: DiagnosticChoice | null;
+    user: DiagnosticChoice | null;
+    tenant: DiagnosticChoice | null;
+    options: DiagnosticChoice[];
+    more: boolean;
+    result: AccessReport | null;
+  };
   IntegrationView: AccountPage & {
     app: AppSummary;
     clients: ClientSummary[];
     selected_client: string | null;
+    grant_checks?: { verification_uri: string };
     diagnostic_tenants?: ViewDataMap["TenantChoiceView"]["choices"];
     test_tenant_id?: string | null;
     issuer: string;
@@ -455,12 +611,24 @@ export interface ViewDataMap {
       can_invite: boolean;
     };
   AccountMessagesView: AccountPage & {
+    snapshot?: string | null;
     archived: boolean;
     unread: boolean;
     more: boolean;
     rows: {
       id: string;
       kind: string;
+      target?:
+        | "invitation"
+        | "request"
+        | "application"
+        | "sessions"
+        | "identities"
+        | "profile"
+        | "password"
+        | "security"
+        | null;
+      target_id?: string | null;
       app_name: string | null;
       tenant_name: string | null;
       current: boolean;
@@ -470,8 +638,10 @@ export interface ViewDataMap {
     }[];
   };
   AccountRequestsView: AccountPage & {
+    target_id?: string | null;
     progress: ProgressList;
     applications: {
+      id?: string;
       intent: string | null;
       until: string | null;
       app_id: string;
@@ -491,31 +661,32 @@ export interface ViewDataMap {
       expires_at: string;
     }[];
   };
-  AdmissionView: AccountPage & {
-    mfa_enabled: boolean;
-    username: string;
-    rows: {
+  PortalCategoriesView: AccountPage & { categories: PortalCategory[] };
+  PortalSettingsView: AccountPage & {
+    settings: {
       id: string;
       name: string;
-      code: string;
-      description: string | null;
-      homepage_url: string | null;
-      logo_url: string | null;
-      status: string | null;
-      access: AccessSummary | null;
-      favorite?: boolean;
-      last_opened_at?: string | null;
-      organization_admission: boolean;
-      organization_only: boolean;
-      self_service_open?: boolean;
-      opens_immediately?: boolean;
-      admission_error?: string | null;
-      request_id: string | null;
-      request_status?: string | null;
-      request_reason?: string | null;
-      require_mfa: boolean;
-    }[];
+      revision: number;
+      notice: string | null;
+      notice_from: string | null;
+      notice_until: string | null;
+      launch_client_id?: string;
+      clients?: { id: string; identifier: string; login_uri: string }[];
+    };
   };
+  AdmissionView: AccountPage & {
+    observed_at?: string;
+    mfa_enabled: boolean;
+    username: string;
+    selected_app?: PortalApp | null;
+    reminder_id?: string | null;
+    page?: number;
+    has_next?: boolean;
+    categories?: PortalCategory[];
+  } & (
+      | { portal_version?: null; rows: PortalApp[] }
+      | { portal_version: 1; rows: PortalListing[] }
+    );
   ForgotPasswordView: CsrfPage & {
     error: string;
     success: boolean;
@@ -580,7 +751,7 @@ export interface ViewDataMap {
     change_type: string;
   };
   AppListView: ListPage & {
-    apps: AppSummary[];
+    apps: (AppSummary & { category: string | null })[];
     q: string;
     status_filter: string;
   };
@@ -590,7 +761,7 @@ export interface ViewDataMap {
     status_filter: string;
   };
   ProviderListView: ListPage & { providers: ProviderSummary[] };
-  AppFormView: FormPage & { app_id: string };
+  AppFormView: FormPage & { app_id: string; categories: PortalCategory[] };
   UserFormView: FormPage & {
     user_id: string;
     invitation_domains: string[] | null;
@@ -794,6 +965,7 @@ export type ActionResponse = {
       | PublicKeyCredentialCreationOptionsJSON
       | PublicKeyCredentialRequestOptionsJSON;
     unread_count?: number;
+    inbox_scope?: string;
     users?: UserOption[];
     options?: GroupItem[];
     before?: GroupImpact[];

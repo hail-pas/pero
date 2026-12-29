@@ -2,6 +2,10 @@
 
 **当前实现。** [TokenService](../services/user-center/src/service/token/mod.rs) 支持授权码、刷新令牌、设备授权和服务调用。已有的账户同步和对账接口直接认证客户端，继续沿用原有契约。服务客户端通过已有令牌端点获取机器访问令牌，遵循 [RFC 6749 第 4.4 节](https://www.rfc-editor.org/rfc/rfc6749#section-4.4)、[RFC 9068](https://www.rfc-editor.org/rfc/rfc9068) 和 [OAuth 安全最佳实践](https://www.rfc-editor.org/rfc/rfc9700)。
 
+超级管理员从应用详情的“接入向导与诊断”选择服务调用模板，默认有效期 300 秒，必须显式填写最小 `svc.` 权限。选择已建客户端后，检查类型、授权、密钥状态、签名密钥与期限，复制不含密钥的配置。`IntegrationView.data.grant_checks` 缺失时升级服务端并刷新，不改变原客户端。检查不依赖新表、内部浏览器诊断票据或用户授权。
+
+[独立 Python 服务端](../examples/oauth-clients/README.md) 从服务环境读取密钥，检查受信 Discovery 并完成最小授权、自查、单枚撤销和失效验证。核对 `service:<客户端 UUID>`、应用受众、实际 scope 和 TTL。网络或内省故障一律不按成功处理，先排查再手工发起。
+
 ## 接入边界
 
 以游戏结算为例，赛季结算任务需要读取对局结果并写入奖励队列。超级管理员在游戏应用下为该任务单独创建服务客户端，只授予 `svc.matches.read` 和 `svc.rewards.enqueue`。任务用自己的密钥取令牌，奖励 API 只接受本应用、指定服务主体以及包含写队列权限的令牌。API 自行校验赛季、区服和可操作的数据范围。玩家登录继续走授权码或[设备授权](device-authorization-design.md)。

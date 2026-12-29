@@ -15,6 +15,7 @@ pub struct AppState {
     pub http_client: HttpClientHandle,
     pub signing_keys: Arc<super::signing_key::SigningKeyCache>,
     pub upstream_jwks: Arc<crate::service::social::JwksCache>,
+    pub monitor: Arc<crate::service::monitor::Monitor>,
 }
 
 impl AppState {
@@ -26,6 +27,10 @@ impl AppState {
     ) -> Self {
         Self {
             webauthn: crate::service::passkey::relying_party(&config.sso).map(Arc::new),
+            monitor: Arc::new(crate::service::monitor::Monitor::new(
+                &config.oidc.issuer,
+                &config.redis,
+            )),
             config: Arc::new(config),
             db,
             cache: Arc::new(cache),

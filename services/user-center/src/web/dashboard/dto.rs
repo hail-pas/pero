@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use crate::db::entity::{apps, identity_provider_keys, identity_providers, oauth_clients, users};
+use crate::db::helper::admin::AppWithCategory;
 pub use crate::web::navigation::UserLayout as DashboardLayout;
 
 #[derive(Deserialize)]
@@ -22,11 +23,27 @@ pub struct ForbiddenView {
 pub struct AppListView {
     pub layout: DashboardLayout,
     pub csrf_token: String,
-    pub apps: Vec<AppSummary>,
+    pub apps: Vec<AppListItem>,
     pub page: u64,
     pub total_pages: u64,
     pub q: String,
     pub status_filter: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct AppListItem {
+    #[serde(flatten)]
+    pub app: AppSummary,
+    pub category: Option<String>,
+}
+
+impl From<AppWithCategory> for AppListItem {
+    fn from(row: AppWithCategory) -> Self {
+        Self {
+            app: row.app.into(),
+            category: row.category,
+        }
+    }
 }
 
 // === App Form ===
@@ -38,6 +55,7 @@ pub struct AppFormView {
     pub mode: String,
     pub app_id: String,
     pub form: AppFormData,
+    pub(crate) categories: Vec<crate::service::portal::management::Category>,
     pub error: String,
 }
 
@@ -48,6 +66,9 @@ pub struct AppFormData {
     pub csrf_token: String,
     pub code: String,
     pub name: String,
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub portal_revision: i64,
     pub description: String,
     pub homepage_url: String,
     pub logo_url: String,
@@ -487,7 +508,9 @@ impl From<apps::Model> for AppSummary {
             code: model.code,
             name: model.name,
             description: model.description,
-            homepage_url: model.homepage_url,
+            homepage_url: model
+                .homepage_url
+                .filter(|v| crate::service::app::homepage(v).is_some()),
             logo_url: model.logo_url,
             status: model.status.to_string(),
             system: model.system,

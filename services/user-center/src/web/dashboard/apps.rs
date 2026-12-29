@@ -1,4 +1,5 @@
 use crate::service::permissions::Permission as P;
+use crate::service::portal::management;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
@@ -79,6 +80,10 @@ pub async fn new_form(
         layout,
         csrf_token,
         mode: "create".to_owned(),
+        categories: match management::categories(&state.db, false).await {
+            Ok(items) => items,
+            Err(error) => return util::management_response(Err(error)),
+        },
         app_id: String::new(),
         form: AppFormData {
             max_sessions: 1,
@@ -180,15 +185,22 @@ pub async fn edit_form(
         return Redirect::to(&format!("/dashboard/apps/{}", app.id)).into_response();
     }
 
+    let settings = match management::settings(&state.db, id, false).await {
+        Ok(settings) => settings,
+        Err(error) => return util::management_response(Err(error)),
+    };
     let tpl = AppFormView {
         layout,
         csrf_token,
         mode: "edit".to_owned(),
+        categories: settings.categories,
         app_id: app.id.to_string(),
         form: AppFormData {
             csrf_token: String::new(),
             code: app.code.clone(),
             name: app.name.clone(),
+            category_id: settings.category_id.map(|id| id.to_string()),
+            portal_revision: settings.revision,
             description: app.description.unwrap_or_default(),
             homepage_url: app.homepage_url.unwrap_or_default(),
             logo_url: app.logo_url.unwrap_or_default(),
@@ -227,6 +239,8 @@ pub async fn update(
 fn app_input(form: &AppFormData) -> AppUpdate {
     AppUpdate {
         name: form.name.trim().to_owned(),
+        category_id: form.category_id.clone(),
+        portal_revision: form.portal_revision,
         description: util::empty_or_opt(&form.description),
         homepage_url: util::empty_or_opt(&form.homepage_url),
         logo_url: util::empty_or_opt(&form.logo_url),

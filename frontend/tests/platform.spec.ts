@@ -112,7 +112,9 @@ test("home and all main navigation routes render without runtime errors", async 
     const { origin, pathname } = new URL(url);
     return origin + pathname;
   };
-  expect(assetUrl(await brandLogo.evaluate((image) => image.src))).toBe(
+  expect(
+    assetUrl(await brandLogo.evaluate((image: HTMLImageElement) => image.src)),
+  ).toBe(
     assetUrl(await favicon.evaluate((link: HTMLLinkElement) => link.href)),
   );
   await expect
@@ -2716,6 +2718,73 @@ test("reauthentication with only stale MFA asks for the authenticator code", asy
   await expect(page).toHaveURL(redirect);
 });
 
+test("OIDC reauthentication uses the provider icon and submits independently of the password form", async ({
+  page,
+}) => {
+  const redirect = "/account/profile";
+  await mock(page, {
+    "/account/reauth": {
+      view: "SecurityView",
+      data: {
+        layout,
+        csrf_token: "csrf-test",
+        has_password: true,
+        providers: [
+          { key: "work", name: "Deloitte", icon: "oidc" },
+          { key: "other", name: "Partner", icon: "" },
+        ],
+        codes: [],
+        redirect,
+        mfa_verification: { token: "challenge", mfa_only: false },
+        reauth_mfa_required: true,
+      },
+    },
+  });
+  await page.route("**/account/reauth/work", (route) =>
+    route.fulfill({ status: 400, json: { error: "provider_error" } }),
+  );
+  await page.goto("/account/reauth");
+  const password = page.getByRole("region", { name: "密码验证" });
+  const oidc = page.getByRole("region", { name: "OIDC 账号验证" });
+  const work = oidc.getByRole("button", { name: "Deloitte" });
+  await expect(page.getByText("或", { exact: true })).toBeVisible();
+  for (const [name, icon] of [
+    ["Deloitte", "oidc"],
+    ["Partner", "default"],
+  ]) {
+    const src = await page.evaluate(
+      async (path) => (await import(path)).default as string,
+      `/src/assets/provider-icons/${icon}.svg?url`,
+    );
+    await expect(
+      oidc.getByRole("button", { name }).locator("img"),
+    ).toHaveAttribute("src", src);
+  }
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const submit = await password
+      .getByRole("button", { name: "验证并继续" })
+      .boundingBox();
+    expect(await work.boundingBox()).toMatchObject({
+      x: submit!.x,
+      width: submit!.width,
+      height: submit!.height,
+    });
+  }
+  await password.getByLabel("当前密码").fill("local-only");
+  const request = page.waitForRequest("**/account/reauth/work");
+  await work.click();
+  expect(
+    Object.fromEntries(new URLSearchParams((await request).postData()!)),
+  ).toEqual({
+    csrf_token: "csrf-test",
+    redirect,
+  });
+  await expect(oidc.getByRole("alert")).toContainText("第三方授权未完成");
+  await expect(password.getByRole("alert")).toHaveCount(0);
+  await expect(password.getByLabel("当前密码")).toHaveValue("local-only");
+});
+
 test("reauthentication submits the same challenge with the password and OTP", async ({
   page,
 }) => {
@@ -2753,7 +2822,7 @@ test("reauthentication submits the same challenge with the password and OTP", as
   await page.goto("/account/reauth");
   await page.getByLabel("当前密码").fill("Password123!");
   await page.getByLabel("验证器验证码").fill("123456");
-  await page.getByRole("button", { name: "保存更改" }).click();
+  await page.getByRole("button", { name: "验证并继续" }).click();
   await expect(page).toHaveURL(redirect);
 });
 
@@ -2812,7 +2881,7 @@ test("first administrator enrollment can refresh expired proof and resume its de
   await expect(page).toHaveURL(/\/account\/reauth\?/);
   expect(new URL(page.url()).searchParams.get("redirect")).toBe(challenge);
   await page.locator('[name="password"]').fill("Password123!");
-  await page.getByRole("button", { name: "保存更改", exact: true }).click();
+  await page.getByRole("button", { name: "验证并继续", exact: true }).click();
   await expect(page).toHaveURL(new RegExp("/sso/mfa\\?"));
   expect(new URL(page.url()).searchParams.get("redirect")).toBe(destination);
   await page.getByRole("button", { name: "开始设置" }).click();

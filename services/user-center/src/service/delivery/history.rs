@@ -42,12 +42,12 @@ pub(crate) struct Event {
     created_at: OffsetDateTime,
 }
 
-#[derive(Serialize, FromQueryResult)]
-struct Summary {
-    pending: i64,
-    overdue: i64,
-    failing: i64,
-    oldest_seconds: i64,
+#[derive(Clone, Serialize, FromQueryResult)]
+pub(crate) struct Summary {
+    pub(crate) pending: i64,
+    pub(crate) overdue: i64,
+    pub(crate) failing: i64,
+    pub(crate) oldest_seconds: i64,
 }
 #[derive(Serialize)]
 pub(crate) struct Page {
@@ -166,7 +166,7 @@ impl Queue {
         txn.commit().await?;
         Ok(())
     }
-    async fn summary(self, db: &DatabaseConnection) -> Result<Summary, DbErr> {
+    pub(crate) async fn summary(self, db: &impl ConnectionTrait) -> Result<Summary, DbErr> {
         let sql = format!(
             "SELECT count(*) AS pending,
                     count(*) FILTER (WHERE {AVAILABLE} AND d.next_attempt_at<now()-interval '5 minutes') AS overdue,

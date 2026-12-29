@@ -1,4 +1,9 @@
-use crate::service::mfa::{self, Action, Change};
+use crate::service::{
+    mfa::{self, Action, Change, Primary},
+    monitor::{Outcome, Stage},
+    passkey,
+};
+use crate::web::sso::passkey::ChallengeId;
 use crate::{
     db::entity::{sso_sessions, users},
     service::{ManagementError, security as sec},
@@ -89,6 +94,7 @@ struct CurrentDevice {
 #[derive(Serialize)]
 struct SecurityView {
     passkey_enabled: bool,
+    passkey_reauth: Option<bool>,
     passkeys: Vec<crate::service::passkey::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_device: Option<CurrentDevice>,
@@ -305,6 +311,17 @@ async fn page(
     } else {
         vec![]
     };
+    let passkey_reauth = if target.is_reauth() && passkey::can_reauthenticate(state, s) {
+        match passkey::has_key(state, s.user_id).await {
+            Ok(available) => Some(available),
+            Err(_) => {
+                tracing::error!("Passkey availability lookup failed");
+                None
+            }
+        }
+    } else {
+        Some(false)
+    };
     let oidc_reauth_ready = target.is_reauth() && policy.pending_oidc_proof(s, now).is_some();
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
     util::view_response(
@@ -312,6 +329,7 @@ async fn page(
         SecurityView {
             passkeys,
             passkey_enabled: state.webauthn.is_some(),
+            passkey_reauth,
             current_device: (target.path == "/account/security" && !pending && !s.recovery_pending)
                 .then(|| CurrentDevice {
                     user_agent: s.user_agent.clone(),
@@ -404,25 +422,31 @@ pub async fn get(
     page(&state, jar, &s, target, None, vec![], error).await
 }
 
+fn challenge_expiry(
+    state: &AppState,
+    token: Option<&str>,
+    session_id: uuid::Uuid,
+    target: &Target<'_>,
+) -> Option<time::OffsetDateTime> {
+    token
+        .and_then(|token| decode_signed_json::<MfaChallenge>(token, challenge_key(state)).ok())
+        .filter(|challenge| {
+            challenge.mfa_session_id == session_id
+                && challenge.path == target.path
+                && challenge.redirect == target.redirect
+        })
+        .map(|challenge| challenge.expires_at)
+}
+
 fn action(
     state: &AppState,
-    input: &Input,
+    input: &mut Input,
     session_id: uuid::Uuid,
     target: &Target<'_>,
     ip: Option<ipnetwork::IpNetwork>,
 ) -> Result<Action, ManagementError> {
-    let challenge_expiry = || {
-        input
-            .mfa_challenge
-            .as_deref()
-            .and_then(|token| decode_signed_json::<MfaChallenge>(token, challenge_key(state)).ok())
-            .filter(|challenge| {
-                challenge.mfa_session_id == session_id
-                    && challenge.path == target.path
-                    && challenge.redirect == target.redirect
-            })
-            .map(|challenge| challenge.expires_at)
-    };
+    let challenge_expiry =
+        || challenge_expiry(state, input.mfa_challenge.as_deref(), session_id, target);
     Ok(match input.action.as_str() {
         "verify" => Action::Verify {
             expires_at: challenge_expiry()
@@ -431,7 +455,14 @@ fn action(
         },
         "recover" => Action::Recover,
         "reauth" if target.is_reauth() => Action::Reauth {
-            ip,
+            primary: if input.password.is_empty() {
+                Primary::Oidc
+            } else {
+                Primary::Password {
+                    ip,
+                    password: std::mem::take(&mut input.password),
+                }
+            },
             challenge_expires_at: challenge_expiry(),
         },
         "setup" => Action::Setup,
@@ -447,7 +478,7 @@ pub async fn post(
     jar: CookieJar,
     ClientIp(ip): ClientIp,
     uri: axum::http::Uri,
-    Form(input): Form<Input>,
+    Form(mut input): Form<Input>,
 ) -> Response {
     if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
         return r;
@@ -458,9 +489,16 @@ pub async fn post(
         Ok(s) => s,
         Err(r) => return *r,
     };
-    let result = match action(&state, &input, s.id, &target, ip) {
-        Ok(action) => mfa::change(&state, &s, action, &input.code, &input.password).await,
-        Err(error) => Err(error),
+    let result = match action(&state, &mut input, s.id, &target, ip) {
+        Ok(action) => mfa::change(&state, &s, action, &input.code).await,
+        Err(error) => {
+            if input.action == "verify" {
+                state
+                    .monitor
+                    .record(Stage::Mfa, Outcome::management(&error));
+            }
+            Err(error)
+        }
     };
     let jar = match result.as_ref().ok().and_then(|r| r.token.as_deref()) {
         Some(token) => jar.add(state.cookie_factory().build_session_cookie(token)),
@@ -509,6 +547,129 @@ pub async fn post(
             page(&state, jar, &s, target, token, vec![], code).await
         }
         Err(e) => util::dependency_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyStart {
+    csrf_token: String,
+    #[serde(default)]
+    redirect: String,
+    mfa_challenge: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyFinish {
+    csrf_token: String,
+    ceremony_id: String,
+    credential: String,
+    #[serde(default)]
+    code: String,
+}
+
+async fn passkey_session(
+    state: &AppState,
+    jar: &CookieJar,
+) -> Result<sso_sessions::Model, Box<Response>> {
+    crate::web::session::extract_browser_session(state, jar)
+        .await
+        .map_err(|status| Box::new(status.into_response()))?
+        .ok_or_else(|| {
+            Box::new(util::management_response(Err(ManagementError::Invalid(
+                "unauthorized",
+            ))))
+        })
+}
+
+pub async fn passkey_start(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(input): Form<PasskeyStart>,
+) -> Response {
+    if let Some(response) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
+        return response;
+    }
+    let session = match passkey_session(&state, &jar).await {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    let target = Target::new("/account/reauth", &input.redirect);
+    let expiry = challenge_expiry(&state, input.mfa_challenge.as_deref(), session.id, &target);
+    let result = async {
+        let (options, proof) =
+            passkey::start_reauthentication(&state, &session, target.redirect, expiry).await?;
+        let id = ChallengeId(pero_utils::crypto::generate_token());
+        state
+            .cache
+            .set(
+                crate::cache::passkey_reauth.key(&id.hash(&input.csrf_token))?,
+                &proof,
+            )
+            .await?;
+        Ok(id.response(options))
+    }
+    .await;
+    result.unwrap_or_else(|e| {
+        state.monitor.record(
+            if matches!(e, ManagementError::Invalid("mfa_challenge_expired")) {
+                Stage::Mfa
+            } else {
+                Stage::Primary
+            },
+            Outcome::management(&e),
+        );
+        util::management_response(Err(e))
+    })
+}
+
+pub async fn passkey_finish(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(input): Form<PasskeyFinish>,
+) -> Response {
+    if let Some(response) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
+        return response;
+    }
+    let session = match passkey_session(&state, &jar).await {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    let result = async {
+        let hash = ChallengeId(input.ceremony_id).hash(&input.csrf_token);
+        state
+            .cache
+            .take(crate::cache::passkey_reauth.key(&hash)?)
+            .await?
+            .ok_or(ManagementError::Invalid("passkey_expired"))
+    }
+    .await;
+    let mut proof = match result {
+        Ok(p) => p,
+        Err(e) => {
+            state
+                .monitor
+                .record(Stage::Primary, Outcome::management(&e));
+            return util::management_response(Err(e));
+        }
+    };
+    let redirect = std::mem::take(&mut proof.redirect);
+    let action = Action::Reauth {
+        challenge_expires_at: proof.mfa_deadline,
+        primary: Primary::Passkey {
+            proof: Box::new(proof),
+            credential: input.credential,
+        },
+    };
+    match mfa::change(&state, &session, action, &input.code).await {
+        Ok(Change {
+            token: Some(token), ..
+        }) => (
+            jar.add(state.cookie_factory().build_session_cookie(&token)),
+            Redirect::to(&redirect),
+        )
+            .into_response(),
+        Ok(_) => util::dependency_error("missing session rotation"),
+        Err(error) => util::management_response(Err(error)),
     }
 }
 

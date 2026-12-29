@@ -62,7 +62,7 @@ session_idle_ttl_seconds = 7200
 session_touch_interval_seconds = 10
 # MFA challenge lifetime in seconds from issuance. An active session can start a new challenge after expiry.
 mfa_challenge_ttl_seconds = 300
-# Maximum age in seconds of the last password or verified OIDC authentication for sensitive operations.
+# Maximum age of the last password, passkey or verified OIDC proof for sensitive operations.
 primary_auth_max_age_seconds = 1800
 # Maximum age in seconds of the last successful MFA verification. Also returned as mfa_valid_for_seconds.
 mfa_max_age_seconds = 1800
