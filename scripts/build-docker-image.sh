@@ -42,12 +42,13 @@ mkdir -p "$ROOT/deploy"
 STAGE="$(mktemp -d "$ROOT/deploy/.pero-image.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 docker image save --platform linux/amd64 "$IMAGE" | gzip > "$STAGE/$ARCHIVE"
-mv -f "$STAGE/$ARCHIVE" "$ROOT/deploy/$ARCHIVE"
 printf 'PERO_IMAGE_TAG=%s\n' "$IMAGE_TAG" > "$STAGE/pero-image.env"
+# The ECS receiver accepts a single checksum for the image archive.
+(cd "$STAGE" && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
+mv -f "$STAGE/$ARCHIVE" "$ROOT/deploy/$ARCHIVE"
 mv -f "$STAGE/pero-image.env" "$ROOT/deploy/pero-image.env"
-(cd "$ROOT/deploy" && shasum -a 256 "$ARCHIVE" pero-image.env pero/compose.yaml > "$STAGE/$ARCHIVE.sha256")
 mv -f "$STAGE/$ARCHIVE.sha256" "$ROOT/deploy/$ARCHIVE.sha256"
 echo "Image: $IMAGE ($PLATFORM)"
 echo "Archive: $ROOT/deploy/$ARCHIVE"
 cat "$ROOT/deploy/$ARCHIVE.sha256"
-echo 'Upload the archive, checksum, deploy/pero-image.env and deploy/pero/compose.yaml; load the image on the server. Existing production config is reused.'
+echo 'Ready for SSH deployment. The server uses its own Compose file and configuration.'

@@ -16,7 +16,7 @@ bash scripts/build-docker-image.sh
 
 ### [deploy-docker-over-ssh.py](deploy-docker-over-ssh.py)
 
-`python3 scripts/deploy-docker-over-ssh.py deploy` 复用上述构建，校验文件覆盖归档、标签和 Compose。`--check` 只读检查，`--resume` 完成中断切换，`--rollback` 仅在镜像、实际迁移和配置兼容时执行。SSH 配置、备份引用、停服窗口和恢复步骤见[部署指南](../deploy/pero/README.md#更新现有部署)。远端执行的 `release-manager.py` 由该入口传送，不单独运行。
+`python3 scripts/deploy-docker-over-ssh.py deploy` 从产物目录读取镜像归档、仅含镜像 SHA-256 的校验文件和 `pero-image.env`，搭配当前仓库的 `deploy/pero/compose.yaml` 打成未压缩的 tar 流，通过 SSH 发送给服务器固定部署命令。运行目录和生效的 Compose 文件由服务器管理。发布前由人工确认数据库和配置已准备好，详见[部署指南](../deploy/pero/README.md#更新现有部署)。
 
 ### [package-production-config.sh](package-production-config.sh)
 

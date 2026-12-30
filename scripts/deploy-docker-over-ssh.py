@@ -1,55 +1,53 @@
 #!/usr/bin/env python3
-"""Stream one verified build to the locked release manager, or operate on its snapshots."""
+"""Send a Pero release to the deployment command bound to the project's SSH key."""
 
 import argparse
-import hashlib
-import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
 
 ARCHIVE = 'pero-user-center-linux-amd64.tar.gz'
-HERE = Path(__file__).resolve().parent
+CHECKSUM = ARCHIVE + '.sha256'
+ARTIFACTS = (ARCHIVE, CHECKSUM, 'pero-image.env')
+DEPLOY = Path(__file__).resolve().parents[1] / 'deploy'
+COMPOSE = 'pero/compose.yaml'
 
 
-def package(release):
-    paths = (ARCHIVE, 'pero-image.env', 'pero/compose.yaml')
-    archive = release / ARCHIVE
-    checksums = (release / (ARCHIVE + '.sha256')).read_text().splitlines()
-    if len(checksums) != len(paths):
-        raise ValueError
-    for name, line in zip(paths, checksums):
-        if not re.fullmatch(r'[0-9a-f]{64}  ' + re.escape(name), line):
-            raise ValueError
-    env, compose = [(release / p).read_bytes() for p in paths[1:]]
-    for data, line in zip((env, compose), checksums[1:]):
-        if hashlib.sha256(data).hexdigest() != line[:64]:
-            raise ValueError
-    if not re.fullmatch(rb'PERO_IMAGE_TAG=git-[0-9a-f]{12,40}\n', env):
-        raise ValueError
-    if compose != (HERE.parent / 'deploy/pero/compose.yaml').read_bytes():
-        raise ValueError
-    if not archive.is_file() or archive.is_symlink():
-        raise ValueError
-    return {'env': env.decode(), 'compose': compose.decode(), 'sha256': checksums[0][:64]}
+def package(release, bundle):
+    for name in (*ARTIFACTS, COMPOSE):
+        path = (DEPLOY if name == COMPOSE else release) / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            sys.exit(f'Missing or invalid release file: {path}')
+
+    # Reject old multi-file manifests. The server verifies the image digest.
+    checksum = release / CHECKSUM
+    pattern = rb'[0-9a-f]{64}[ \t]+' + re.escape(ARCHIVE.encode()) + rb'\r?\n?'
+    if checksum.stat().st_size > 256 or not re.fullmatch(pattern, checksum.read_bytes()):
+        sys.exit(f'Expected one image checksum in {CHECKSUM}. Rebuild with scripts/build-docker-image.sh.')
+
+    # Always take Compose from the checkout. Ignore ambient tar options and macOS metadata.
+    tar = ['tar', '--format=ustar', '-cf', '-', '-C', release, *ARTIFACTS, '-C', DEPLOY, COMPOSE]
+    tar_env = {'PATH': os.environ.get('PATH', os.defpath), 'COPYFILE_DISABLE': '1'}
+    result = subprocess.run(tar, stdout=bundle, env=tar_env)
+    if result.returncode:
+        sys.exit(f'Release packaging failed (tar exit {result.returncode}).')
+    bundle.seek(0)
 
 
-def deploy(action, release):
+def deploy(release):
     host = os.environ['PERO_SSH_HOST']
     user = os.environ['PERO_SSH_USER']
-    directory = os.environ['PERO_DEPLOY_DIR']
     key = os.environ.pop('PERO_SSH_PRIVATE_KEY')
     known_hosts = os.environ.pop('PERO_SSH_KNOWN_HOSTS')
-    if not all((host, user, key, known_hosts)) or not directory.startswith('/'):
-        raise ValueError
-    payload = package(release) if release else {}
-    remote = shlex.join(['python3', '-I', '-c', (HERE / 'release-manager.py').read_text(),
-                         directory, action, json.dumps(payload)])
-    with tempfile.TemporaryDirectory() as temporary:
+    if not all(value.strip() for value in (host, user, key, known_hosts)):
+        sys.exit('Missing SSH host, user, private key or known hosts.')
+
+    # The receiver may switch the running service as soon as it gets a complete tar.
+    with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile(dir=temporary) as bundle:
+        package(release, bundle)
         key_file = Path(temporary) / 'key'
         key_file.write_text(key.rstrip('\n') + '\n')
         known_hosts_file = Path(temporary) / 'known_hosts'
@@ -61,22 +59,24 @@ def deploy(action, release):
             '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known_hosts_file}',
             '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=15',
             '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
-            '--', host, remote,
+            # The forced command replaces "false". Without it, never feed tar to a login shell.
+            '--', host, 'false',
         ]
-        with (release / ARCHIVE if release else Path(os.devnull)).open('rb') as stream:
-            subprocess.run(ssh, stdin=stream, timeout=635, check=True, stderr=subprocess.DEVNULL)
+        result = subprocess.run(ssh, stdin=bundle, timeout=635)
+        if result.returncode:
+            sys.exit(f'SSH deployment failed (exit {result.returncode}).')
 
 
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('release', type=Path, nargs='?')
-    for mode in ('check', 'rollback', 'resume'):
-        group.add_argument('--' + mode, action='store_const', dest='action', const=mode)
+    parser.add_argument('release', type=Path, help='directory containing the image, checksum and tag')
     args = parser.parse_args()
     try:
-        deploy(args.action or 'deploy', args.release)
-    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
-        sys.exit('Release failed: check package, verified SSH settings and remote phase. '
-                 'Run --check before recovery; see deploy/pero/README.md.')
+        deploy(args.release)
+    except KeyError as error:
+        sys.exit(f'Missing environment variable: {error.args[0]}')
+    except subprocess.TimeoutExpired:
+        sys.exit('SSH deployment timed out. Verify the running service before retrying.')
+    except OSError as error:
+        sys.exit(f'Deployment failed: {error}')

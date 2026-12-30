@@ -263,7 +263,6 @@ jobs:
           PERO_SSH_HOST: ${{ vars.PERO_SSH_HOST }}
           PERO_SSH_USER: ${{ vars.PERO_SSH_USER }}
           PERO_SSH_PORT: ${{ vars.PERO_SSH_PORT || '22' }}
-          PERO_DEPLOY_DIR: ${{ vars.PERO_DEPLOY_DIR }}
           PERO_SSH_PRIVATE_KEY: ${{ secrets.PERO_SSH_PRIVATE_KEY }}
           PERO_SSH_KNOWN_HOSTS: ${{ secrets.PERO_SSH_KNOWN_HOSTS }}
         run: python3 scripts/deploy-docker-over-ssh.py deploy

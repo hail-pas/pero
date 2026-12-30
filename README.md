@@ -77,7 +77,7 @@ UI 源码与公共资源位于 `frontend/`。本地配置示例让 Rust 服务�
 
 已有本地数据库、Redis、密钥及 `services/user-center/config/local.toml` 配置并完成迁移和 bootstrap 后，可在仓库根目录执行 `make dev`。命令构建前端并启动 user-center，默认通过 `http://localhost:8080` 查看，按 Ctrl+C 停止；数据库和 Redis 使用本地配置中的地址。此命令只监听本机回环地址，不重复初始化数据。
 
-GitHub Actions 在 `main` 检查通过后构建 Linux amd64 镜像，并通过 SSH 发布到阿里云 ECS 上的 Docker Compose。[自动发布配置](deploy/pero/README.md#github-actions-自动发布) · [手动部署和回退](deploy/pero/README.md)
+GitHub Actions 在 `main` 检查通过后构建 Linux amd64 镜像，通过 SSH 将发布包交给 ECS 的固定部署命令。推送前由发布人确认数据库基线和生产配置已就绪。[自动发布配置](deploy/pero/README.md#github-actions-自动发布) · [更新现有部署](deploy/pero/README.md#更新现有部署)
 
 本地开发、发布和 CI 的脚本清单见 [脚本说明](scripts/README.md)。
 
@@ -145,7 +145,7 @@ python3 scripts/check-osv.py # Python 3.11+
 pnpm --dir frontend audit
 ```
 
-专库回归在每个场景的独立 schema 中初始化完整基线。`management_workflows` 验证按组织撤权、设备授权、诊断和投递隔离、分页目录、消息快照、审批、用户生命周期和密钥轮换。`release_acceptance` 使用独立账号和客户端走真实业务回调。生产发布执行只读探针。浏览器验证命令见[发布前检查](docs/access-and-governance.md#发布前检查)。
+专库回归在每个场景的独立 schema 中初始化完整基线。`management_workflows` 验证按组织撤权、设备授权、诊断和投递隔离、分页目录、消息快照、审批、用户生命周期和密钥轮换。`release_acceptance` 使用独立账号和客户端走真实业务回调。生产发布等待 Compose 健康检查通过。浏览器验证命令见[发布前检查](docs/access-and-governance.md#发布前检查)。
 
 依赖审计保留完整报告。`.github/security/advisory-policy.json` 按公告、包名和确切版本记录已核实的告警及复核期限，审计时仍输出这些告警。当前跟踪 `chrono 0.4.45` 的停止维护公告。该版本仅出现在依赖锁文件中，当前工作区的构建未启用它。未评估告警、撤包、复核期限到期或 OSV 返回不完整结果均令 CI 失败。前端主题源码保留 Minimal MIT 许可，构建锁定依赖版本。
 

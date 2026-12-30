@@ -6,12 +6,14 @@
 
 ## GitHub Actions 自动发布
 
-推送到 `main` 会触发 CI 检查。隔离的浏览器业务验收通过后，GitHub Actions 复用已构建前端，构建一次 Linux amd64 镜像，通过 SSH 传到阿里云 ECS。服务器在运行目录持有排他锁，先校验制品、镜像和生产配置，再切换并执行只读验收。运行目录需已完成下文的初始化部署，服务启动时按现有流程执行数据库迁移。涉及迁移的发布必须先登记备份。
+推送到 `main` 会触发 CI。检查通过后，GitHub Actions 构建 Linux amd64 镜像并通过 SSH 发送发布包。服务器根据项目密钥执行固定命令 `github-action-deploy pero`，校验并加载镜像，使用服务器上的 `compose.yaml` 启动服务，等待健康检查通过后更新 `.env`。
+
+**推送前由发布人确认数据库、配置和备份已就绪。** 当前 [001 基线](../../docs/database-migrations.md) 与旧版迁移历史不兼容。服务器不会在替换容器前预检数据库，旧库直接部署会导致新服务启动失败。
 
 ### 一次性配置
 
-1. 确认安全组允许发布 runner 连接 SSH 端口。发布账户需要能直接运行 `docker compose`，独占可信的运行目录，能读取 `config/default.toml` 和 `config/production.toml`。服务器需要 Python 3.9+、curl、Docker Compose V2（含 `--wait`）、tar 和 sha256sum，且有足够空间保留归档和镜像。不要在同一主机不同目录重复部署固定容器名；手动调整配置、迁移或维护容器时暂停自动发布。
-2. 生成专用 SSH 密钥，将公钥加入服务器发布账户的 `~/.ssh/authorized_keys`。工作流以非交互模式连接，使用无口令的专用密钥。
+1. 确认 ECS 已配置项目接收程序和运行目录，已完成下文的初始化部署，且允许发布 runner 连接 SSH 端口。服务器维护运行目录、Compose 文件、`config/` 和 `logs/`。
+2. 为 Pero 生成专用密钥，由服务器管理员将公钥绑定到 `github-action` 账户的 Pero 固定部署命令。工作流仅需发送文件，无需交互式登录或直接访问 Docker。
 
    ```bash
    ssh-keygen -t ed25519 -f ~/.ssh/pero_github_actions -C pero-github-actions -N ''
@@ -24,20 +26,17 @@
    ssh-keygen -lf pero_known_hosts
    ```
 
-4. 在 GitHub 仓库的 **Settings → Environments** 创建 `production`，将部署分支限制为 `main`。如果希望全程自动发布，保持审核人为空。在该环境中添加以下配置。
+4. 在 GitHub 仓库的 **Settings → Environments** 创建 `production`，将部署分支限制为 `main`。在该环境中添加以下配置。
 
    | 类型 | 名称 | 值 |
    | --- | --- | --- |
    | Variable | `PERO_SSH_HOST` | ECS 公网 IP 或域名，与 `known_hosts` 中的地址一致 |
-   | Variable | `PERO_SSH_USER` | ECS 上的发布账户 |
+   | Variable | `PERO_SSH_USER` | 绑定项目部署命令的账户 `github-action` |
    | Variable | `PERO_SSH_PORT` | SSH 端口，省略时用 `22` |
-   | Variable | `PERO_DEPLOY_DIR` | 包含 `compose.yaml`、`.env`、`config/` 和 `logs/` 的绝对路径，例如 `/root/projects/pero/runtime` |
    | Secret | `PERO_SSH_PRIVATE_KEY` | `~/.ssh/pero_github_actions` 的完整内容 |
    | Secret | `PERO_SSH_KNOWN_HOSTS` | 验证过指纹的 `pero_known_hosts` 的完整内容 |
 
 5. 工作流合入 `main` 后会随推送自动触发，也可在 **Actions → Checks → Run workflow** 选择 `main` 手动触发。部署日志位于 **Deploy to Alibaba Cloud ECS** 步骤。
-
-自动发布沿用服务器现有的 `config/` 和 `logs/`。回退和人工发布均使用下文的同一 SSH 入口，不手工拼接文件或直接执行旧镜像。
 
 ## 构建与加载
 
@@ -91,30 +90,26 @@ tar -xzf ./pero-config.tar.gz &&
 
 ## 更新现有部署
 
-1. **当前版本使用全新的 [001 基线](../../docs/database-migrations.md)。** 自动发布只接受与当前清单匹配的数据库。不同基线不能直接覆盖部署。
-2. 备份数据库、配置、加密密钥和镜像，在隔离副本验证能恢复。涉及新迁移时，在服务器运行目录用 `umask 077` 创建或更新 `.pero-backup-ref`（权限 `0600`，仅写入已验收的备份目录编号，1–128 位字母、数字、`_ . : -`；不要填 URL 或凭据）。每次升级前更新编号，人工确认时间点、WAL 和配置配套。脚本会拒绝复用已记录的上次升级编号。迁移尚未提交时，恢复发布也要核对已登记的编号。脚本不创建或证明外部备份。
-3. 用可信构建机和同一次构建的文件。使用上表的 SSH 环境变量，保持主机验证。校验和防损坏，不代替受信的构建和发布权限。对新增迁移在隔离副本演练后，再安排停写、排空流量的单实例窗口。
-4. 下列命令按情形**任选一条**，均在仓库根执行。互斥冲突立即失败。首次登记要求容器健康、镜像 ID 和标签一致。未通过发布验收的镜像没有可用的回退记录。
+人工发布和 CI 使用同一入口。确认数据库基线兼容、生产配置与备份已准备好后，在仓库根目录使用上表的 SSH 环境变量执行以下命令。参数 `deploy` 是本地构建产物目录。旧构建若包含多条校验记录，请先运行 `bash scripts/build-docker-image.sh` 重新构建。
 
 ```bash
-python3 scripts/deploy-docker-over-ssh.py deploy      # 发布或用修复版本向前切换
-python3 scripts/deploy-docker-over-ssh.py --check      # 只读检查，未完成切换返回失败
-python3 scripts/deploy-docker-over-ssh.py --resume     # 重新校验并完整安装未完成的目标
-python3 scripts/deploy-docker-over-ssh.py --rollback   # 中断时恢复最近成功版，否则回到上一版
+python3 scripts/deploy-docker-over-ssh.py deploy
 ```
 
-发布使用宿主机网络和固定容器名，不并跑两版。预检只启动不监听端口的镜像内 `migrate --release-check`，使用相同配置与数据库搜索路径，先以 2 秒超时检查 Redis PING，再在只读事务中核对迁移历史。清单完整匹配时还会执行启动时的结构验收；有待执行迁移时，结构验收留到迁移事务内。预检失败不停止服务。切换从停止现有容器开始，重新核对提交后的历史，成对重写文件，再启动目标。迁移提交后不能只回退镜像。回退前、停服后及启动后均要求实际文件名、SHA-256 和目标镜像内清单完全一致，生产配置摘要不得漂移。配置变更应单独备份并用新发布登记，禁止为通过检查临时更换数据库。
+脚本先在本机临时目录生成未压缩的 tar 包，打包成功后才通过 SSH 发送。临时空间需略大于镜像归档，脚本退出时自动清理。发布包只包含以下四个文件。
 
-镜像检查还在只读事务内用生产 `database.encrypt_key` 解密当前有效签名私钥，在内存中验证公私钥配对，不签发业务令牌、不推进签发记录。验收要求 JWKS 中该 `kid` 唯一，且公钥参数与预检得到的有效签名公钥完全一致。请勿在工单中上传配置、密钥或原始响应。
-`.pero-release/state.json` 存最近成功、上一成功和至多一个未完成目标（含 Compose、`.env`、镜像 ID、配置摘要、迁移清单及升级备份引用）；目录 `0700`，文件 `0600`。保留对应 `pero-release:` 镜像标签，清理仅限该专用命名空间；业务文件、原构建标签及外部数据库备份由管理员管理。不要执行镜像全量 prune。断连或异常先用 `--check` 看容器和文件分别匹配哪一版；有未完成记录时不要裸跑 Compose。修复依赖后 `--resume`，或按[恢复决策](../../docs/database-migrations.md#运行环境恢复)处理。失败不会自动降级。
+- `pero-user-center-linux-amd64.tar.gz`
+- `pero-user-center-linux-amd64.tar.gz.sha256`，仅含镜像归档的一条校验记录
+- `pero-image.env`
+- `pero/compose.yaml`，始终取自当前检出的仓库版本 `deploy/pero/compose.yaml`，即使指定了其他构建产物目录
 
-镜像 ID、Compose、`.env` 或配置摘要任一变化，验收通过后都会保留切换前的版本；重复发布完全相同的版本不会挤掉上一版。摘要不能还原生产配置，配置不匹配时禁止回退。若向前修复再次中断，脚本还会暂留实际容器所用的镜像标签，待切换成功后清理。
+现有 ECS 接收程序读取包内的 Compose 文件后将其丢弃，仍使用运行目录中的 `compose.yaml`。若仓库中的 Compose 有更新，发布前由管理员确认服务器已同步。SSH 入口只发送发布包，不执行自动回退。
 
-`/ready` 仍只检查 PostgreSQL 和 Redis。只读验收核对运行镜像、健康状态、已提交历史、Discovery 的 issuer 与端点、JWKS、公有登录页 JSON、HTML 和入口脚本（含 JSON、HTML 与脚本的响应类型）；不代表真实登录或公网代理通过。每个 HTTP 请求最多 3 秒（进程 4 秒），最多 3 轮，退避 1、2 秒，6 项总预算 75 秒。远端从取锁起总计 600 秒，含上传、加载（120 秒）、停服（55 秒）、Compose（150 秒，内部健康等待 120 秒）和复验；SSH 总计 635 秒。阶段日志为累计秒数，超时后可能仍有 Docker 守护进程操作，先核实实际状态再继续。
+发布失败时查看 **Deploy to Alibaba Cloud ECS** 步骤中的 SSH 和服务器报错。连接中断或健康检查失败时，运行中的镜像可能已变更。先在运行目录用 `docker compose ps pero` 和 `docker inspect --format '{{.Config.Image}}' pero-user-center` 核对实际状态，再按[恢复指南](../../docs/database-migrations.md#运行环境恢复)处理。
 
 ### 隔离演练
 
-`python3 tests/docker_deploy_test.py ProductionDeployTest` 在临时目录模拟 SSH、Docker、curl，覆盖前置失败、文件中断、提交竞态、回退及复验失败。可用 `PERO_DRILL_TIMINGS=1 python3 tests/docker_deploy_test.py ProductionDeployTest.test_compatible_rollback_after_failed_candidate_and_reused_tag` 记录各阶段用时；模拟不替代真实主机演练。另在独占测试主机、独立 PostgreSQL 18 和 Redis 上初始化测试实例，使用仅指向该主机的 SSH 变量依次发布两个同清单的不同镜像，执行 `--rollback`、`--check` 并记录阶段时间；再用增加迁移的版本确认 `--rollback` 在停服前拒绝。不要在现网演练。
+`python3 tests/docker_deploy_test.py ProductionDeployTest` 需要 Python 3.11+。测试在临时目录中模拟 Docker 和 SSH，验证发布包格式与失败处理，不连接服务器。
 
 真实业务验收独立运行：按仓库 README 准备专用回环数据库、Redis、前端构建产物和 Chromium，执行 `PERO_BROWSER_TEST=1 cargo test -p user-center --locked --test logout -- --ignored --exact release_acceptance::browser_oauth_roundtrip`。CI 的 `logout` 浏览器测试用临时账号、独立客户端与回调监听器完成登录、同意、PKCE、ID Token 验签、刷新、在线撤销和 SSO 退出，任何阶段失败均阻断部署。
 
