@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 use pero_cache_redis::{RateLimitError, enforce_rate_limit};
 
-use crate::service::recovery;
+use crate::service::accounts::recovery;
 use crate::state::app::AppState;
 use crate::web::sso::dto::{ForgotPasswordForm, ForgotPasswordView};
 use pero_cache_redis::rate_limit_key::{rl_reset, rl_reset_ip};

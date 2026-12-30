@@ -100,7 +100,8 @@ fn invalid_peer_counters_mark_partial_without_polluting_live_results() {
     let mut errors = Sample::default();
     errors.routes[0].errors = 1;
     for sample in [counters, histogram, errors] {
-        let payload = serde_json::json!({"at":6000, "started":6000, "sample":sample});
+        let payload =
+            serde_json::json!({"at":6000, "started":6000, "sealed":false, "sample":sample});
         let rows = vec![Value::Array(vec![
             Value::Bulk(Uuid::now_v7().to_string().into_bytes()),
             Value::Bulk(serde_json::to_vec(&payload).unwrap()),
@@ -163,7 +164,7 @@ fn peer_coverage_is_independent_of_local_heartbeats() {
     assert!(report(46, previous, &[(boundary - 2, Some(true)), current]).stale);
     assert!(report(46, previous, &[(boundary - 1, Some(false)), current]).stale);
     assert!(report(46, previous, &[(previous + 10, None), current]).stale);
-    assert!(!report(46, previous, &[(boundary - 1, None), current]).stale);
+    assert!(report(46, previous, &[(boundary - 1, None), current]).stale);
     assert!(report(46, previous - 60, &[sealed, current]).stale);
     assert!(!report(46, boundary + 30, &[current]).stale);
     let full: Vec<_> = (1..WINDOW)
@@ -282,4 +283,29 @@ async fn instance_restart_does_not_duplicate_a_republished_minute() {
     let local = offline.aggregate().await;
     assert!(!local.shared);
     assert_eq!(local.total.stage(Stage::Token).terminals, 1);
+}
+
+#[test]
+fn client_diagnostics_are_bounded_local_and_age_out() {
+    let mut ring = Window::default();
+    let client = Uuid::now_v7();
+    let sample = ring.sample(5);
+    sample.client(client, Outcome::Success);
+    sample.client(client, Outcome::Pending);
+    assert!(
+        !serde_json::to_string(sample)
+            .unwrap()
+            .contains(&client.to_string())
+    );
+    for _ in 0..256 {
+        sample.client(Uuid::now_v7(), Outcome::Rejected);
+    }
+    assert_eq!(sample.clients.len(), 256);
+    assert!(ring.client(Uuid::now_v7(), 6).is_none());
+    let report = ring.client(client, 6).unwrap();
+    assert_eq!(
+        (report.terminals, report.success, report.pending),
+        (1, 1, 1)
+    );
+    assert_eq!(ring.client(client, 20).unwrap().terminals, 0);
 }

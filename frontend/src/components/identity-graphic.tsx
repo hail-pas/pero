@@ -1,6 +1,6 @@
+import "./identity-graphic.css";
 import { Fragment, useId, type CSSProperties } from "react";
-import medallion from "../assets/identity-medallion.svg";
-import "../styles/identity-graphic.css";
+import medallion from "@/assets/identity-medallion.svg";
 
 const orbits = [
   {

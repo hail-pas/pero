@@ -1,7 +1,10 @@
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QuerySelect,
+    RelationTrait,
+};
 
-use crate::db::entity::{user_app_access, users};
-use crate::db::enums::UserStatus;
+use crate::db::entity::{identities, user_app_access, users};
+use crate::db::enums::{IdentityKind, UserStatus};
 
 /// Read the live grant, preserving the entity alias for joins and pagination.
 pub(crate) fn effective_app_access() -> sea_orm::Select<user_app_access::Entity> {
@@ -12,11 +15,7 @@ pub(crate) fn effective_app_access() -> sea_orm::Select<user_app_access::Entity>
     query
 }
 
-pub async fn find_by_identifier<C: ConnectionTrait>(
-    db: &C,
-    identifier_type: &str,
-    identifier: &str,
-) -> Result<Option<users::Model>, sea_orm::DbErr> {
+fn active_account(identifier_type: &str, identifier: &str) -> sea_orm::Select<users::Entity> {
     let col = match identifier_type {
         "email" => users::Column::Email,
         "phone" => users::Column::Phone,
@@ -26,6 +25,31 @@ pub async fn find_by_identifier<C: ConnectionTrait>(
         .filter(col.eq(identifier))
         .filter(users::Column::Status.eq(UserStatus::Active))
         .filter(users::Column::DeletedAt.is_null())
+}
+
+pub async fn find_by_identifier<C: ConnectionTrait>(
+    db: &C,
+    identifier_type: &str,
+    identifier: &str,
+) -> Result<Option<users::Model>, sea_orm::DbErr> {
+    active_account(identifier_type, identifier).one(db).await
+}
+
+/// Keep social-only users in the result for failure auditing. Verification
+/// still runs at the normal cost when the account or password is absent.
+pub(crate) async fn password_account(
+    db: &impl ConnectionTrait,
+    identifier_type: &str,
+    identifier: &str,
+) -> Result<Option<(users::Model, Option<identities::Model>)>, sea_orm::DbErr> {
+    let password = users::Relation::Identities.def().on_condition(|_, _| {
+        Condition::all()
+            .add(identities::Column::Kind.eq(IdentityKind::Password))
+            .add(identities::Column::UnboundAt.is_null())
+    });
+    active_account(identifier_type, identifier)
+        .join(JoinType::LeftJoin, password)
+        .select_also(identities::Entity)
         .one(db)
         .await
 }

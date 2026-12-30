@@ -1,12 +1,14 @@
+use crate::{
+    service::oauth2::{
+        scope,
+        token_status::{self, ActiveAccess},
+    },
+    state::app::AppState,
+};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use pero_api_axum::oauth::bearer_error_response;
 use pero_error::protocol::oauth::BearerError;
-
-use crate::{
-    service::token_status::{self, ActiveAccess},
-    state::app::AppState,
-};
 
 /// GET or POST /api/oauth2/userinfo
 pub async fn userinfo(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
@@ -27,10 +29,10 @@ pub async fn userinfo(State(state): State<AppState>, headers: axum::http::Header
     };
 
     let scopes: Vec<String> = claims.scope.split_whitespace().map(String::from).collect();
-    if !crate::service::scope::contains(&scopes, "openid") {
+    if !scope::contains(&scopes, "openid") {
         return bearer_error_response(BearerError::insufficient_scope("openid"));
     }
-    let mut resp = serde_json::to_value(crate::service::scope::user_claims(&user, &scopes))
+    let mut resp = serde_json::to_value(scope::user_claims(&user, &scopes))
         .expect("user claims contain only JSON primitives");
     resp["sub"] = serde_json::json!(user.id.to_string());
     if let Some(context) = tenant {
@@ -38,7 +40,7 @@ pub async fn userinfo(State(state): State<AppState>, headers: axum::http::Header
         resp["tenant_kind"] = serde_json::json!(context.tenant_kind);
         resp["membership_role"] = serde_json::json!(context.membership_role);
     }
-    if crate::service::scope::contains(&scopes, "profile") {
+    if scope::contains(&scopes, "profile") {
         resp["updated_at"] = serde_json::json!(user.updated_at.unix_timestamp());
     }
 

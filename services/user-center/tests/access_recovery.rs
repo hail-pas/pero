@@ -6,11 +6,10 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request, header::SET_COOKIE},
 };
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
+use database::wait_for_lock;
+use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 use serde_json::Value;
-use std::time::Duration;
 use tower::ServiceExt;
-use user_center::{config::AppConfig, service::security::execute, state::app::AppState};
 use uuid::Uuid;
 
 async fn request(app: &Router, cookie: &str, path: &str, body: Option<String>) -> Value {
@@ -59,27 +58,6 @@ fn cookie_pair<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
         .unwrap()
 }
 
-async fn wait_for_lock(db: &DatabaseConnection, blocker: i32) -> i32 {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(row) = db
-                .query_one_raw(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) LIMIT 1",
-                    [blocker.into()],
-                ))
-                .await
-                .unwrap()
-            {
-                return row.try_get("", "pid").unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("transaction waited for the expected database lock")
-}
-
 async fn consent_form(
     app: &Router,
     cookie: &str,
@@ -109,52 +87,32 @@ async fn consent_form(
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     let fixture = database::DatabaseFixture::new().await;
-    let cfg: AppConfig = serde_json::from_value(serde_json::json!({
-        "database":{"url":fixture.url,"encrypt_key":"access-recovery-test-key","min_connections":1},
-        "redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},
-        "sso":{"cookie_signing_secret":"access-recovery-test-signing-secret-long-enough"}
-    }))
-    .unwrap();
-    let (db, guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, guard, state) = fixture.start().await;
     let (user, application, client) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'recovery-member')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
-    execute(
-        &db,
+    .await;
+    database::sql(&db,
         "INSERT INTO apps(id,code,name,tenant_mode) VALUES($1,'recovery-app','Recovery App','both')",
-        vec![application.into()],
-    )
-    .await
-    .unwrap();
-    execute(&db,"INSERT INTO oauth_clients(id,app_id,identifier,type,redirect_uris,scopes,require_pkce) VALUES($1,$2,'recovery-client','public',ARRAY['com.example.app:/callback'],ARRAY['openid'],true)",vec![client.into(),application.into()]).await.unwrap();
-    let (raw, sid) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
-    execute(
+        vec![application.into()]).await;
+    database::sql(&db,"INSERT INTO oauth_clients(id,app_id,identifier,type,redirect_uris,scopes,require_pkce) VALUES($1,$2,'recovery-client','public',ARRAY['com.example.app:/callback'],ARRAY['openid'],true)",vec![client.into(),application.into()]).await;
+    let (raw, sid) = database::create_session(&state, user).await;
+    database::sql(
         &db,
         "UPDATE sso_sessions SET mfa_verified_at=now() WHERE id=$1",
         vec![sid.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let jar = axum_extra::extract::CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
         "pero_sso",
         raw.clone(),
     ));
     let (_, csrf) = state.web_security().ensure_csrf(jar);
     let cookie = format!("pero_sso={raw}; pero_csrf={csrf}");
-    let app = user_center::router::build(state.clone());
+    let app = database::browser(&state, user);
     let pkce = pero_utils::oauth::pkce::PkcePair::generate();
     let start = format!(
         "/oauth2/authorize?client_id=recovery-client&redirect_uri=com.example.app%3A%2Fcallback&response_type=code&scope=openid&state=preserved-state&nonce=preserved-nonce&code_challenge_method=S256&code_challenge={}",
@@ -218,13 +176,9 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     assert_eq!(invalid["error"], "invalid_csrf");
     let tampered = request(&app, &cookie, &format!("{recovery}tampered"), None).await;
     assert_eq!(tampered["data"]["expired"], true);
-    execute(
-        &db,
+    database::sql(&db,
         "INSERT INTO registration_policies(app_id,mode,approval_required) VALUES($1,'self_service',false)",
-        vec![application.into()],
-    )
-    .await
-    .unwrap();
+        vec![application.into()]).await;
     let entry = request(&app, &cookie, &format!("{start}&max_age=60"), None).await;
     let strict_recovery = entry["redirect"].as_str().unwrap();
     let view = request(&app, &cookie, strict_recovery, None).await;
@@ -234,13 +188,12 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         .append_pair("token", view["data"]["token"].as_str().unwrap())
         .append_pair("action", "join")
         .finish();
-    execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET reauthenticated_at=now()-interval '2 minutes' WHERE id=$1",
         vec![sid.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let login_required = "com.example.app:/callback?error=login_required&state=preserved-state";
     assert_eq!(
         request(&app, &cookie, strict_recovery, None).await["redirect"],
@@ -251,7 +204,7 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         login_required
     );
     assert!(
-        user_center::service::access::active_app_access(&db, user, application)
+        user_center::service::admission::access::active_app_access(&db, user, application)
             .await
             .unwrap()
             .is_none()
@@ -269,13 +222,12 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
             .query_pairs()
             .any(|(k, v)| k == "state" && v == "preserved-state")
     );
-    execute(
+    database::sql(
         &db,
         "INSERT INTO user_app_access(user_id,app_id) VALUES($1,$2)",
         vec![user.into(), application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let approved = request(
         &app,
         &cookie,
@@ -284,13 +236,12 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     )
     .await;
     assert_eq!(approved["redirect"], "/sso/consent");
-    execute(
+    database::sql(
         &db,
         "INSERT INTO user_consents(user_id,client_id,scopes) VALUES($1,$2,ARRAY['openid'])",
         vec![user.into(), client.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let completed = request(
         &app,
         &cookie,
@@ -315,13 +266,12 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         request(&app, &cookie, recovery, None).await["data"]["expired"],
         true
     );
-    execute(
+    database::sql(
         &db,
         "DELETE FROM user_app_access WHERE user_id=$1 AND app_id=$2",
         vec![user.into(), application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let cancel_start = request(&app, &cookie, &start, None).await;
     let recovery = cancel_start["redirect"].as_str().unwrap();
     let view = request(&app, &cookie, recovery, None).await;
@@ -337,13 +287,12 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         request(&app, &cookie, recovery, None).await["data"]["expired"],
         true
     );
-    execute(
+    database::sql(
         &db,
         "DELETE FROM user_app_access WHERE user_id=$1 AND app_id=$2",
         vec![user.into(), application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let next = request(&app, &cookie, &start, None).await;
     let next = next["redirect"].as_str().unwrap();
     let view = request(&app, &cookie, next, None).await;
@@ -352,7 +301,7 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         .append_pair("token", view["data"]["token"].as_str().unwrap())
         .append_pair("action", "retry")
         .finish();
-    execute(&db,"UPDATE authorization_requests SET created_at=now()-interval '10 minutes', expires_at=now()-interval '1 second' WHERE completed_at IS NULL",vec![]).await.unwrap();
+    database::sql(&db,"UPDATE authorization_requests SET created_at=now()-interval '10 minutes', expires_at=now()-interval '1 second' WHERE completed_at IS NULL",vec![]).await;
     assert_eq!(
         request(&app, &cookie, next, None).await["data"]["expired"],
         true
@@ -369,29 +318,26 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     );
     // A request for another account's workspace still permits switching identity.
     let other_user = Uuid::now_v7();
-    execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'other-recovery-member')",
         vec![other_user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let workspace = Uuid::now_v7();
-    execute(
+    database::sql(
         &db,
         "INSERT INTO tenants(id,kind,name,slug,created_by)
          VALUES($1,'organization','Other Workspace','other-workspace',$2)",
         vec![workspace.into(), other_user.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,'owner')",
         vec![workspace.into(), other_user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let next = request(
         &app,
         &cookie,
@@ -410,37 +356,32 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
             .append_pair("action", action)
             .finish()
     };
-    execute(
+    database::sql(
         &db,
         "INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,'member')",
         vec![workspace.into(), user.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO user_app_access(user_id,app_id) VALUES($1,$3),($2,$3)",
         vec![user.into(), other_user.into(), application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let path = "/oauth2/authorize/access";
     let entry = request_with_headers(&app, &cookie, path, Some(form("retry"))).await;
     let deny = consent_form(&app, &cookie, entry, "deny").await;
 
     let blocker = db.begin().await.unwrap();
-    let blocker_pid: i32 = blocker
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid FROM authorization_requests
+    let blocker_pid: i32 = database::row(
+        &blocker,
+        "SELECT pg_backend_pid() AS pid FROM authorization_requests
              WHERE client_id=$1 AND tenant_id=$2 AND completed_at IS NULL FOR UPDATE",
-            [client.into(), workspace.into()],
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "pid")
-        .unwrap();
+        [client.into(), workspace.into()],
+    )
+    .await
+    .try_get("", "pid")
+    .unwrap();
     let switch = tokio::spawn({
         let (app, cookie, form) = (app.clone(), cookie.clone(), form("other"));
         async move { request_with_headers(&app, &cookie, path, Some(form)).await }
@@ -464,15 +405,11 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
         true
     );
     let provider = Uuid::now_v7();
-    execute(
-        &db,
+    database::sql(&db,
         "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','https://issuer.example.test')",
-        vec![provider.into()],
-    )
-    .await
-    .unwrap();
+        vec![provider.into()]).await;
     let password = "RecoveryTestPass123!";
-    user_center::service::password::PasswordIdentityService::create(
+    user_center::service::accounts::password::PasswordIdentityService::create(
         &db,
         other_user,
         provider,
@@ -514,28 +451,24 @@ async fn denied_authorization_can_retry_switch_cancel_and_expire_safely() {
     let resume_cookie = format!("{other_cookie}; {nonce}");
     let resumed = request_with_headers(&app, &resume_cookie, resume, None).await;
     let allow = consent_form(&app, &other_cookie, resumed, "allow").await;
-    execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET reauthenticated_at=now()-interval '2 minutes' WHERE user_id=$1",
         vec![other_user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     // Simulate crossing max_age while issuance waits for the authorization row lock.
     let blocker = db.begin().await.unwrap();
-    let pid: i32 = blocker
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE authorization_requests SET max_age=60
+    let pid: i32 = database::row(
+        &blocker,
+        "UPDATE authorization_requests SET max_age=60
              WHERE client_id=$1 AND tenant_id=$2 AND completed_at IS NULL
              RETURNING pg_backend_pid() AS pid",
-            [client.into(), workspace.into()],
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "pid")
-        .unwrap();
+        [client.into(), workspace.into()],
+    )
+    .await
+    .try_get("", "pid")
+    .unwrap();
     let submit = tokio::spawn({
         let app = app.clone();
         async move { request(&app, &other_cookie, "/sso/consent", Some(allow)).await }
@@ -561,51 +494,31 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     };
 
     let fixture = database::DatabaseFixture::new().await;
-    let cfg: AppConfig = serde_json::from_value(serde_json::json!({
-        "database":{"url":fixture.url,"encrypt_key":"auto-grant-test-key","min_connections":1},
-        "redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},
-        "sso":{"cookie_signing_secret":"auto-grant-test-signing-secret-long-enough"}
-    }))
-    .unwrap();
-    let (db, guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, guard, state) = fixture.start().await;
     let (user, application, client) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'auto-grant-admin')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO admin_roles(user_id,role) VALUES($1,'admin')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
-    execute(
-        &db,
+    .await;
+    database::sql(&db,
         "INSERT INTO apps(id,code,name,tenant_mode) VALUES($1,'auto-grant-app','Auto grant app','both')",
-        vec![application.into()],
-    )
-    .await
-    .unwrap();
-    execute(&db,"INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce,account_sync_enabled,account_sync_uri) VALUES($1,$2,'auto-grant-client','hash','confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid'],false,true,'https://client.example.test/sync')",vec![client.into(),application.into()]).await.unwrap();
-    let (raw, session_id) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+        vec![application.into()]).await;
+    database::sql(&db,"INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce,account_sync_enabled,account_sync_uri) VALUES($1,$2,'auto-grant-client','hash','confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid'],false,true,'https://client.example.test/sync')",vec![client.into(),application.into()]).await;
+    let (raw, session_id) = database::create_session(&state, user).await;
     let jar = axum_extra::extract::cookie::CookieJar::new().add(
         axum_extra::extract::cookie::Cookie::new("pero_sso", raw.clone()),
     );
     let (_, csrf) = state.web_security().ensure_csrf(jar);
     let cookie = format!("pero_sso={raw}; pero_csrf={csrf}");
-    let app = user_center::router::build(state.clone());
+    let app = database::browser(&state, user);
     let start = "/oauth2/authorize?client_id=auto-grant-client&redirect_uri=https%3A%2F%2Fclient.example.test%2Fcallback&response_type=code&scope=openid&state=auto-grant-state";
     // A delegated administrator still uses the access recovery page.
     let denied = request(&app, &cookie, start, None).await;
@@ -622,13 +535,12 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .unwrap()
             .is_none()
     );
-    execute(
+    database::sql(
         &db,
         "UPDATE admin_roles SET role='super_admin' WHERE user_id=$1",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let silent = request(&app, &cookie, &format!("{start}&prompt=none"), None).await;
     assert!(
         silent["redirect"]
@@ -636,42 +548,38 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .unwrap()
             .contains("error=access_denied")
     );
-    execute(
+    database::sql(
         &db,
         "UPDATE apps SET tenant_mode='organization' WHERE id=$1",
         vec![application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let no_workspace = request(&app, &cookie, start, None).await;
     let choose_workspace = no_workspace["redirect"].as_str().unwrap();
     assert!(choose_workspace.starts_with("/oauth2/authorize/tenant?"));
     let empty = request(&app, &cookie, choose_workspace, None).await;
     assert_eq!(empty["view"], "TenantChoiceView");
     assert_eq!(empty["data"]["choices"], serde_json::json!([]));
-    execute(
+    database::sql(
         &db,
         "UPDATE apps SET tenant_mode='both' WHERE id=$1",
         vec![application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let factor_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-    execute(
+    database::sql(
         &db,
         "INSERT INTO user_mfa(user_id,secret_enc,enabled)
          VALUES ($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",
         vec![user.into(), factor_secret.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO application_access_requests (id,user_id,app_id) VALUES ($1,$2,$3)",
         vec![Uuid::now_v7().into(), user.into(), application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let workspace = tenants::Entity::find()
         .filter(tenants::Column::OwnerUserId.eq(user))
         .one(&db)
@@ -679,27 +587,24 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .unwrap()
         .unwrap();
     let organization = Uuid::now_v7();
-    execute(
+    database::sql(
         &db,
         "INSERT INTO tenants(id,kind,name,slug) VALUES($1,'organization','OAuth Org','oauth-org')",
         vec![organization.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,'owner')",
         vec![organization.into(), user.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "UPDATE sso_sessions SET created_at=now()-interval '20 minutes' WHERE id=$1",
         vec![session_id.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let choice_start = start.replace("auto-grant-state", "workspace-choice");
     let (challenge, headers) = request_with_headers(&app, &cookie, &choice_start, None).await;
     let pending_cookie = cookie_pair(&headers, "pero_sso_nonce");
@@ -736,10 +641,11 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .find(|(name, _)| name == "redirect")
         .unwrap()
         .1;
-    let code = user_center::service::security::totp(factor_secret, "auto-grant-admin")
-        .unwrap()
-        .generate(time::OffsetDateTime::now_utc().unix_timestamp() as u64)
-        .to_string();
+    let code =
+        user_center::service::authentication::security::totp(factor_secret, "auto-grant-admin")
+            .unwrap()
+            .generate(time::OffsetDateTime::now_utc().unix_timestamp() as u64)
+            .to_string();
     let form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("csrf_token", &csrf)
         .append_pair("action", "verify")
@@ -755,13 +661,9 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     let (verified, headers) = request_with_headers(&app, &cookie, "/sso/mfa", Some(form)).await;
     assert_eq!(verified["redirect"], resume);
     let session_cookie = cookie_pair(&headers, "pero_sso");
-    execute(
-        &db,
+    database::sql(&db,
         "UPDATE sso_sessions SET reauthenticated_at=now()-interval '2 minutes' WHERE user_id=$1 AND revoked_at IS NULL",
-        vec![user.into()],
-    )
-    .await
-    .unwrap();
+        vec![user.into()]).await;
     let stale = request(
         &app,
         &format!("{session_cookie}; {freshness_nonce}"),
@@ -794,18 +696,13 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     let mismatch = request(&app, &other_browser, resume, None).await;
     assert_eq!(mismatch["redirect"], "/account/applications");
     let wrong_user = Uuid::now_v7();
-    execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'wrong-mfa-user')",
         vec![wrong_user.into()],
     )
-    .await
-    .unwrap();
-    let (wrong_session, _) = state
-        .session_service()
-        .create(wrong_user, None, None, None, None)
-        .await
-        .unwrap();
+    .await;
+    let (wrong_session, _) = database::create_session(&state, wrong_user).await;
     let wrong_account = request(
         &app,
         &format!("pero_sso={wrong_session}; {other_cookie}"),
@@ -838,13 +735,9 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .append_pair("token", view["data"]["token"].as_str().unwrap())
         .append_pair("tenant_id", &workspace.id.to_string())
         .finish();
-    execute(
-        &db,
+    database::sql(&db,
         "UPDATE authorization_requests SET max_age=60 WHERE client_id=$1 AND client_state='workspace-choice'",
-        vec![client.into()],
-    )
-    .await
-    .unwrap();
+        vec![client.into()]).await;
     let stale_choice =
         "https://client.example.test/callback?error=login_required&state=workspace-choice";
     assert_eq!(
@@ -861,31 +754,20 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .await["redirect"],
         stale_choice
     );
-    execute(
-        &db,
+    database::sql(&db,
         "UPDATE authorization_requests SET max_age=NULL WHERE client_id=$1 AND client_state='workspace-choice' AND tenant_id IS NULL",
-        vec![client.into()],
-    )
-    .await
-    .unwrap();
+        vec![client.into()]).await;
     let policy_change = db.begin().await.unwrap();
-    let policy_pid: i32 = policy_change
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid",
-        ))
+    let policy_pid: i32 = database::row(&policy_change, "SELECT pg_backend_pid() AS pid", [])
         .await
-        .unwrap()
-        .unwrap()
         .try_get("", "pid")
         .unwrap();
-    execute(
+    database::sql(
         &policy_change,
         "UPDATE oauth_clients SET status='disabled' WHERE id=$1",
         vec![client.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (choice_app, choice_cookie, blocked_choice) = (app.clone(), cookie.clone(), choice.clone());
     let selection = tokio::spawn(async move {
         request(
@@ -899,26 +781,24 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     wait_for_lock(&db, policy_pid).await;
     policy_change.commit().await.unwrap();
     assert_eq!(selection.await.unwrap()["error"], "invalid_request");
-    execute(
+    database::sql(
         &db,
         "UPDATE oauth_clients SET status='active' WHERE id=$1",
         vec![client.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let entry = request_with_headers(&app, &cookie, "/oauth2/authorize/tenant", Some(choice)).await;
     let consent_cookie = cookie_pair(&entry.1, "pero_sso_req").to_owned();
     let consent_request = state
         .cookie_factory()
         .decode_auth_request(consent_cookie.split_once('=').unwrap().1)
         .unwrap();
-    execute(
+    database::sql(
         &db,
         "UPDATE authorization_requests SET max_age=60 WHERE id=$1",
         vec![consent_request.auth_request_id.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (stale_consent, headers) = request_with_headers(
         &app,
         &format!("{cookie}; {consent_cookie}"),
@@ -928,13 +808,12 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     .await;
     assert_eq!(stale_consent["redirect"], stale_choice);
     assert_eq!(cookie_pair(&headers, "pero_sso_req"), "pero_sso_req=");
-    execute(
+    database::sql(
         &db,
         "UPDATE authorization_requests SET max_age=NULL WHERE id=$1",
         vec![consent_request.auth_request_id.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let deny = consent_form(&app, &cookie, entry, "deny").await;
     assert!(
         user_app_access::Entity::find_by_id((user, application))
@@ -944,23 +823,13 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .is_none()
     );
     let policy_change = db.begin().await.unwrap();
-    let policy_pid: i32 = policy_change
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid",
-        ))
+    let policy_pid: i32 = database::row(&policy_change, "SELECT pg_backend_pid() AS pid", [])
         .await
-        .unwrap()
-        .unwrap()
         .try_get("", "pid")
         .unwrap();
-    execute(
-        &policy_change,
+    database::sql(&policy_change,
         "UPDATE oauth_clients SET redirect_uris=ARRAY['https://client.example.test/new-callback'] WHERE id=$1",
-        vec![client.into()],
-    )
-    .await
-    .unwrap();
+        vec![client.into()]).await;
     let (deny_app, deny_cookie, deny_form) = (app.clone(), cookie.clone(), deny.clone());
     let denial = tokio::spawn(async move {
         request(&deny_app, &deny_cookie, "/sso/consent", Some(deny_form)).await
@@ -981,13 +850,9 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .await["redirect"],
         "/sso/error?code=invalid_request"
     );
-    execute(
-        &db,
+    database::sql(&db,
         "UPDATE oauth_clients SET redirect_uris=ARRAY['https://client.example.test/callback'] WHERE id=$1",
-        vec![client.into()],
-    )
-    .await
-    .unwrap();
+        vec![client.into()]).await;
     let rejected = request(&app, &cookie, "/sso/consent", Some(deny)).await;
     assert!(
         rejected["redirect"]
@@ -996,7 +861,7 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .contains("error=access_denied")
     );
     assert_eq!(
-        user_center::service::application_request::current(&db, user, application)
+        user_center::service::admission::application_request::current(&db, user, application)
             .await
             .unwrap()
             .unwrap()
@@ -1013,13 +878,12 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
         .unwrap()
         .unwrap();
     let sid = session.id;
-    execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET mfa_verified_at=NULL WHERE id=$1",
         vec![sid.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let unverified = request(&app, &cookie, "/sso/consent", Some(allow.clone())).await;
     assert_eq!(unverified["redirect"], "/sso/error?code=invalid_request");
     assert!(
@@ -1029,20 +893,18 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .unwrap()
             .is_none()
     );
-    execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET mfa_verified_at=now() WHERE id=$1",
         vec![sid.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "UPDATE registration_policies SET emergency_stop=true WHERE app_id IS NULL",
         vec![],
     )
-    .await
-    .unwrap();
+    .await;
     let paused = request(&app, &cookie, "/sso/consent", Some(allow.clone())).await;
     assert_eq!(paused["redirect"], "/sso/error?code=invalid_request");
     assert!(
@@ -1052,44 +914,36 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .unwrap()
             .is_none()
     );
-    execute(
+    database::sql(
         &db,
         "UPDATE registration_policies SET emergency_stop=false WHERE app_id IS NULL",
         vec![],
     )
-    .await
-    .unwrap();
-    user_center::service::tenant::set_status(
+    .await;
+    user_center::service::organizations::tenant::set_status(
         &db,
-        user_center::service::tenant::Actor::Account(&session, &state.config.sso),
+        user_center::service::organizations::tenant::Actor::Account(&session, &state.config.sso),
         organization,
         "disabled",
     )
     .await
     .unwrap();
     // A former organization activation without a live source must not block the MFA-backed grant.
-    execute(
-        &db,
+    database::sql(&db,
         "INSERT INTO user_app_access(user_id,app_id,admission_origin,organization_activated,direct_source,direct_granted_at)
          VALUES($1,$2,'organization',true,NULL,NULL)",
-        vec![user.into(), application.into()],
-    )
-    .await
-    .unwrap();
+        vec![user.into(), application.into()]).await;
     // Pause approval after it writes the access row, then reactivate another eligible workspace.
     let blocker = db.begin().await.unwrap();
-    let blocker_pid: i32 = blocker
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid FROM authorization_requests
+    let blocker_pid: i32 = database::row(
+        &blocker,
+        "SELECT pg_backend_pid() AS pid FROM authorization_requests
          WHERE client_id=$1 AND tenant_id=$2 AND completed_at IS NULL FOR UPDATE",
-            [client.into(), workspace.id.into()],
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "pid")
-        .unwrap();
+        [client.into(), workspace.id.into()],
+    )
+    .await
+    .try_get("", "pid")
+    .unwrap();
     let approval_app = app.clone();
     let approval_cookie = cookie.clone();
     let approval = tokio::spawn(async move {
@@ -1098,9 +952,12 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     let approval_pid = wait_for_lock(&db, blocker_pid).await;
     let tenant_state = state.clone();
     let activation = tokio::spawn(async move {
-        user_center::service::tenant::set_status(
+        user_center::service::organizations::tenant::set_status(
             &tenant_state.db,
-            user_center::service::tenant::Actor::Account(&session, &tenant_state.config.sso),
+            user_center::service::organizations::tenant::Actor::Account(
+                &session,
+                &tenant_state.config.sso,
+            ),
             organization,
             "active",
         )
@@ -1131,20 +988,19 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     assert_eq!(access.admission_origin, "explicit");
     assert_eq!(access.direct_source.as_deref(), Some("super_admin"));
     assert_eq!(
-        user_center::service::application_request::current(&db, user, application)
+        user_center::service::admission::application_request::current(&db, user, application)
             .await
             .unwrap()
             .unwrap()
             .status,
         "closed"
     );
-    execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET mfa_verified_at=NULL WHERE id=$1",
         vec![sid.into()],
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         request(&app, &cookie, &in_workspace, None).await["redirect"]
             .as_str()
@@ -1153,14 +1009,13 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     );
 
     // Reopening after expiry requires the same MFA challenge as the initial grant.
-    execute(
+    database::sql(
         &db,
         "UPDATE user_app_access SET direct_granted_at=now()-interval '1 day',
              direct_expires_at=now(),explicit_until=now() WHERE user_id=$1 AND app_id=$2",
         vec![user.into(), application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let expired = request(&app, &cookie, &in_workspace, None).await;
     assert!(
         expired["redirect"]
@@ -1170,13 +1025,13 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     );
 
     let administrator = database::management_actor(&db).await;
-    user_center::service::access::manage_grant(
+    user_center::service::admission::access::manage_grant(
         &db,
         &administrator,
         user,
         application,
         "revoke",
-        user_center::service::access::Change {
+        user_center::service::admission::access::Change {
             revision: Some(access.access_revision),
             ..Default::default()
         },
@@ -1198,20 +1053,18 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
     assert_eq!(access.status, CommonStatus::Disabled);
     assert!(access.token_version > 0);
 
-    execute(
+    database::sql(
         &db,
         "DELETE FROM user_app_access WHERE user_id=$1 AND app_id=$2",
         vec![user.into(), application.into()],
     )
-    .await
-    .unwrap();
-    execute(
+    .await;
+    database::sql(
         &db,
         "UPDATE apps SET system=true WHERE id=$1",
         vec![application.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let denied = request(&app, &cookie, start, None).await;
     assert!(
         denied["redirect"]
@@ -1219,18 +1072,17 @@ async fn oauth_opens_super_admin_access_once_and_system_apps_require_mfa() {
             .unwrap()
             .starts_with("/oauth2/authorize/access?")
     );
-    user_center::service::access::grant_app(&db, &administrator, user, application)
+    user_center::service::admission::access::grant_app(&db, &administrator, user, application)
         .await
         .unwrap();
     let mfa = request(&app, &cookie, start, None).await;
     assert!(mfa["redirect"].as_str().unwrap().starts_with("/sso/mfa?"));
-    execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET mfa_verified_at=now() WHERE id=$1",
         vec![sid.into()],
     )
-    .await
-    .unwrap();
+    .await;
     for prompt in ["consent", "none"] {
         let invalid = request(
             &app,

@@ -2,7 +2,7 @@
 # Generate SeaORM entities and apply project-specific post-processing.
 #
 # Usage:
-#   ./scripts/generate-entity.sh <service> <database_url>
+#   ./scripts/generate-entity.sh <service> [database_url]
 #   ./scripts/generate-entity.sh --postprocess-only <service>
 #
 # Requires: sea-orm-cli installed for generation (cargo install sea-orm-cli)
@@ -12,19 +12,19 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  scripts/generate-entity.sh <service> <database_url>
+  scripts/generate-entity.sh <service> [database_url]
   scripts/generate-entity.sh --postprocess-only <service>
 
 Arguments:
   service       Service name under services/ (e.g. user-center)
-  database_url  Database connection URL
+  database_url  Defaults to DATABASE_URL (preferred to keep credentials out of process arguments)
 EOF
 }
 
 require_service() {
     local service="$1"
 
-    if [ -z "$service" ]; then
+    if [[ ! "$service" =~ ^[a-zA-Z0-9_-]+$ ]]; then
         usage
         exit 2
     fi
@@ -45,13 +45,11 @@ require_entity_dir() {
 }
 
 generate_entities() {
-    local db_url="$1"
-    local entity_dir="$2"
-
+    local db_url="${1:-${DATABASE_URL:-}}"
+    : "${db_url:?Set DATABASE_URL for entity generation}"
     echo "==> Generating SeaORM entities for ${SERVICE}..."
-    sea-orm-cli generate entity \
-        --database-url "$db_url" \
-        --output-dir "$entity_dir" \
+    DATABASE_URL="$db_url" sea-orm-cli generate entity \
+        --output-dir "$ENTITY_DIR" \
         --with-serde both \
         --date-time-crate time
 }
@@ -131,10 +129,11 @@ def postprocess_entity_file(path: Path) -> None:
     text = fix_custom_attrs(text)
     text = fix_inet_fields(text)
     # Generated entities must never expose backend credential material through JSON.
-    for field in ("secret_hash", "previous_secret_hash", "client_secret_enc", "private_key_pem_enc"):
-        declaration = f"    pub {field}:"
-        if declaration in text and f"#[serde(skip_serializing)]\n{declaration}" not in text:
-            text = text.replace(declaration, f"    #[serde(skip_serializing)]\n{declaration}")
+    sensitive = r"\w+_(?:hash|hashes|enc|mac)|credential|nonce|client_state|code_challenge"
+    text = re.sub(
+        rf"(?m)(?<!#\[serde\(skip_serializing\)\]\n)(^    pub (?:{sensitive}):)",
+        r"    #[serde(skip_serializing)]\n\1", text,
+    )
     path.write_text(text)
 
 
@@ -180,32 +179,24 @@ format_generated_files() {
     fi
 }
 
-if [ "${1:-}" = "--postprocess-only" ]; then
+case "$#" in
+    1|2) ;;
+    *) usage; exit 2 ;;
+esac
+
+if [ "$1" = "--postprocess-only" ]; then
     SERVICE="${2:-}"
-    require_service "$SERVICE"
-    DB_DIR="services/${SERVICE}/src/db"
-    ENTITY_DIR="${DB_DIR}/entity"
-    require_entity_dir "$ENTITY_DIR"
-    postprocess_entities "$DB_DIR" "$ENTITY_DIR"
-    format_generated_files "$DB_DIR" "$ENTITY_DIR"
-    echo "==> Done. Run 'cargo check -p ${SERVICE}' to verify."
-    exit 0
+else
+    SERVICE="$1"
 fi
-
-if [ "$#" -ne 2 ]; then
-    usage
-    exit 2
-fi
-
-SERVICE="$1"
-DB_URL="$2"
 require_service "$SERVICE"
-
 DB_DIR="services/${SERVICE}/src/db"
 ENTITY_DIR="${DB_DIR}/entity"
-
-generate_entities "$DB_URL" "$ENTITY_DIR"
+if [ "$1" = "--postprocess-only" ]; then
+    require_entity_dir "$ENTITY_DIR"
+else
+    generate_entities "${2:-}"
+fi
 postprocess_entities "$DB_DIR" "$ENTITY_DIR"
 format_generated_files "$DB_DIR" "$ENTITY_DIR"
-
 echo "==> Done. Run 'cargo check -p ${SERVICE}' to verify."

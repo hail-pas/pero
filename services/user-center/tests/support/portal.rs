@@ -6,7 +6,7 @@ async fn scheduled_portal_reads_observe_database_time_without_touching_idle_sess
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (cookies, csrf, sid, _) = f.login(f.user).await;
     let refresh = |path: &str| {
         let request = Request::get(path)
@@ -26,16 +26,11 @@ async fn scheduled_portal_reads_observe_database_time_without_touching_idle_sess
     };
     let times = || async {
         let row = f
-            .state
-            .db
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
+            .row(
                 "SELECT last_seen_at,statement_timestamp() AS db_now FROM sso_sessions WHERE id=$1",
                 [sid.into()],
-            ))
-            .await
-            .unwrap()
-            .unwrap();
+            )
+            .await;
         (
             row.try_get::<OffsetDateTime>("", "last_seen_at").unwrap(),
             row.try_get::<OffsetDateTime>("", "db_now").unwrap(),
@@ -43,7 +38,7 @@ async fn scheduled_portal_reads_observe_database_time_without_touching_idle_sess
     };
     let age = "UPDATE sso_sessions SET last_seen_at=now()-interval '2 minutes' WHERE id=$1";
     f.sql(age, vec![sid.into()]).await;
-    let empty = "/account/applications?portal_version=1&q=absent";
+    let empty = "/account/applications?q=absent";
     let detail = format!("{empty}&app={}", f.app);
     for path in [empty, detail.as_str()] {
         let (seen, before) = times().await;
@@ -123,7 +118,7 @@ async fn scheduled_portal_reads_observe_database_time_without_touching_idle_sess
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn concurrent_settings_and_disabled_grant_cleanup() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, proof) = f.admin_login().await;
     let settings = format!("/dashboard/apps/{}/portal", f.app);
     let invalid_notice = [
@@ -134,13 +129,17 @@ async fn concurrent_settings_and_disabled_grant_cleanup() {
         ("notice_until", "2030-01-01T00:00:00.0000002Z"),
     ];
     assert_eq!(
-        call(&router, &admin, &settings, Some(&invalid_notice))
-            .await
-            .1["error"],
+        post_form(&router, &admin, &settings, &invalid_notice).await["error"],
         "portal_notice_invalid"
     );
     for revision in ["0", "1"] {
-        let form = [("csrf_token", proof.as_str()), ("revision", revision)];
+        let form = [
+            ("csrf_token", proof.as_str()),
+            ("revision", revision),
+            ("notice", ""),
+            ("notice_from", ""),
+            ("notice_until", ""),
+        ];
         let (left, right) = tokio::join!(
             call(&router, &admin, &settings, Some(&form)),
             call(&router, &admin, &settings, Some(&form))
@@ -157,7 +156,10 @@ async fn concurrent_settings_and_disabled_grant_cleanup() {
     ] {
         // A removed workspace is represented by a surviving row with a NULL tenant.
         f.sql(
-            "INSERT INTO user_portal_spaces(user_id,app_id) VALUES($1,$2)",
+            "WITH preference AS (
+               INSERT INTO user_portal_apps(user_id,app_id,favorited_at,last_opened_at) VALUES($1,$2,now(),now())
+             )
+             INSERT INTO user_portal_spaces(user_id,app_id) VALUES($1,$2)",
             vec![f.user.into(), f.app.into()],
         )
         .await;
@@ -167,8 +169,11 @@ async fn concurrent_settings_and_disabled_grant_cleanup() {
             &path,
             Some(&[
                 ("csrf_token", &csrf),
-                ("action", action),
-                ("confirmation", "workflow_user"),
+                if action == "close" {
+                    ("confirmation", "workflow_user")
+                } else {
+                    ("action", action)
+                },
             ]),
         )
         .await;
@@ -181,7 +186,8 @@ async fn concurrent_settings_and_disabled_grant_cleanup() {
                 .db
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
-                    "SELECT 1 FROM user_portal_spaces WHERE user_id=$1",
+                    "SELECT 1 FROM user_portal_spaces WHERE user_id=$1
+                     UNION ALL SELECT 1 FROM user_portal_apps WHERE user_id=$1",
                     [f.user.into()]
                 ))
                 .await
@@ -196,7 +202,7 @@ async fn concurrent_settings_and_disabled_grant_cleanup() {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn portal_scope_redaction_and_independent_history() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, proof) = f.admin_login().await;
     let (cookies, csrf, _, _) = f.login(f.user).await;
     let path = format!("/account/applications/{}", f.app);
@@ -220,6 +226,9 @@ async fn portal_scope_redaction_and_independent_history() {
         ("csrf_token", proof.as_str()),
         ("revision", "0"),
         ("launch_client_id", id.as_str()),
+        ("notice", ""),
+        ("notice_from", ""),
+        ("notice_until", ""),
     ];
     assert_eq!(
         call(
@@ -248,7 +257,7 @@ async fn portal_scope_redaction_and_independent_history() {
         call(&router, &admin, &settings, Some(&bind)).await.0,
         StatusCode::FORBIDDEN
     );
-    let (_, page, _) = call(&router, &admin, &settings, None).await;
+    let page = get_json(&router, &admin, &settings).await;
     assert!(page["data"]["settings"].get("clients").is_none());
     let update = [
         ("csrf_token", proof.as_str()),
@@ -293,10 +302,10 @@ async fn portal_scope_redaction_and_independent_history() {
     )
     .await;
     assert_eq!(
-        call(&router, &cookies, &open, Some(&post)).await.1["redirect"],
+        post_form(&router, &cookies, &open, &post).await["redirect"],
         "https://portal.example.org/%E9%A6%96%E9%A1%B5?ref=%E9%97%A8%E6%88%B7"
     );
-    let (_, page, _) = call(&router, &cookies, &detail, None).await;
+    let page = get_json(&router, &cookies, &detail).await;
     assert_eq!(page["data"]["selected_app"]["notice"], Value::Null);
     assert_eq!(
         page["data"]["selected_app"]["entry_host"],
@@ -329,6 +338,10 @@ async fn portal_scope_redaction_and_independent_history() {
             ("post_logout_redirect_uris", ""),
             ("scopes", "openid"),
             ("grant_types", "authorization_code"),
+            ("require_pkce", "false"),
+            ("access_token_ttl", "7200"),
+            ("refresh_token_ttl", "2592000"),
+            ("id_token_ttl", "7200"),
         ];
         assert_eq!(call(&router, &admin, &edit, Some(&form)).await.0, status);
     }
@@ -337,7 +350,7 @@ async fn portal_scope_redaction_and_independent_history() {
         vec![f.user.into()],
     )
     .await;
-    let (_, page, _) = call(&router, &cookies, &detail, None).await;
+    let page = get_json(&router, &cookies, &detail).await;
     assert_eq!(page["data"]["selected_app"]["status"], "disabled");
     assert!(!page.to_string().contains("portal.example.org"));
     assert_eq!(
@@ -362,7 +375,7 @@ async fn portal_scope_redaction_and_independent_history() {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn app_forms_assign_categories_atomically() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, csrf) = f.admin_login().await;
     let (enabled, disabled) = (Uuid::now_v7(), Uuid::now_v7());
     f.sql(
@@ -372,7 +385,7 @@ async fn app_forms_assign_categories_atomically() {
     .await;
     let (enabled, disabled) = (enabled.to_string(), disabled.to_string());
     let new = "/dashboard/apps/new";
-    let (_, page, _) = call(&router, &admin, new, None).await;
+    let page = get_json(&router, &admin, new).await;
     let options = page["data"]["categories"].as_array().unwrap();
     assert_eq!(options.len(), 1);
     assert_eq!(options[0]["id"], enabled);
@@ -386,6 +399,10 @@ async fn app_forms_assign_categories_atomically() {
             ("logo_url", ""),
             ("category_id", category),
             ("portal_revision", revision),
+            ("tenant_mode", "personal"),
+            ("organization_access", "open"),
+            ("organization_auto_access", "false"),
+            ("max_sessions", "1"),
         ]
     };
     // Retrying with the same code proves a rejected category rolled back creation.
@@ -398,16 +415,16 @@ async fn app_forms_assign_categories_atomically() {
             expected
         );
     }
-    let (_, list, _) = call(&router, &admin, "/dashboard/apps?q=test-category", None).await;
+    let list = get_json(&router, &admin, "/dashboard/apps?q=test-category").await;
     let row = &list["data"]["apps"][0];
     assert_eq!(row["category"], "Tools");
     let id = Uuid::parse_str(row["id"].as_str().unwrap()).unwrap();
     f.sql(
-        "UPDATE apps SET homepage_url='https://old.example.org/?token=legacy-secret' WHERE id=$1",
+        "UPDATE apps SET homepage_url='https://old.example.org/?token=private-query-value' WHERE id=$1",
         vec![id.into()],
     )
     .await;
-    let (_, list, _) = call(&router, &admin, "/dashboard/apps?q=test-category", None).await;
+    let list = get_json(&router, &admin, "/dashboard/apps?q=test-category").await;
     assert!(list["data"]["apps"][0]["homepage_url"].is_null());
     f.sql(
         "UPDATE app_portal_settings SET notice='Planned', notice_from=now(),
@@ -427,7 +444,7 @@ async fn app_forms_assign_categories_atomically() {
     )
     .await;
     let edit = format!("/dashboard/apps/{id}/edit");
-    let (_, page, _) = call(&router, &admin, &edit, None).await;
+    let page = get_json(&router, &admin, &edit).await;
     assert_eq!(page["data"]["form"]["category_id"], enabled);
     assert_eq!(page["data"]["form"]["portal_revision"], 1);
     for (revision, expected) in [("0", StatusCode::CONFLICT), ("1", StatusCode::OK)] {
@@ -438,32 +455,22 @@ async fn app_forms_assign_categories_atomically() {
             expected
         );
     }
-    let (_, page, _) = call(
-        &router,
-        &admin,
-        &format!("/dashboard/apps/{id}/portal"),
-        None,
-    )
-    .await;
+    let page = get_json(&router, &admin, &format!("/dashboard/apps/{id}/portal")).await;
     let saved = &page["data"]["settings"];
-    assert_eq!(saved["category_id"], Value::Null);
+    assert!(saved.get("category_id").is_none());
+    assert!(get_json(&router, &admin, &edit).await["data"]["form"]["category_id"].is_null());
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["notice"], "Planned");
     let audit = f
-        .state
-        .db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
+        .row(
             "SELECT details FROM audit_events WHERE target=$1 AND outcome='success'",
             [edit.into()],
-        ))
+        )
         .await
-        .unwrap()
-        .unwrap()
         .try_get::<Value>("", "details")
         .unwrap();
     assert_eq!(audit["homepage_url"]["before"], "https://old.example.org/");
-    assert!(!audit.to_string().contains("legacy-secret"));
+    assert!(!audit.to_string().contains("private-query-value"));
     f.cleanup().await;
 }
 
@@ -471,7 +478,7 @@ async fn app_forms_assign_categories_atomically() {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn disabled_category_survives_notice_edits_until_explicitly_cleared() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, csrf) = f.admin_login().await;
     let (cookies, _, _, _) = f.login(f.user).await;
     let category = Uuid::now_v7();
@@ -506,11 +513,10 @@ async fn disabled_category_survives_notice_edits_until_explicitly_cleared() {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(error["error"], expected);
     }
-    let (_, page, _) = call(
+    let page = get_json(
         &router,
         &cookies,
-        "/account/applications?portal_version=1&tab=available&page=2",
-        None,
+        "/account/applications?tab=available&page=2",
     )
     .await;
     assert_eq!(page["data"]["rows"], json!([]));
@@ -518,35 +524,70 @@ async fn disabled_category_survives_notice_edits_until_explicitly_cleared() {
     let menu = page["data"]["categories"].as_array().unwrap();
     assert_eq!(menu.len(), 1);
     assert_eq!(menu[0]["name"], "News");
-    for (revision, selection, expected) in [
-        ("1", None, StatusCode::OK),
-        ("2", Some(category.as_str()), StatusCode::OK),
-        ("3", Some(""), StatusCode::OK),
-        ("4", Some(category.as_str()), StatusCode::CONFLICT),
+    let invalid = [
+        ("csrf_token", csrf.as_str()),
+        ("revision", "1"),
+        ("category_id", ""),
+        ("notice", ""),
+        ("notice_from", ""),
+        ("notice_until", ""),
+    ];
+    let (status, rejected, _) = call(&router, &admin, &settings, Some(&invalid)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected["error"], "invalid_request");
+    let notice = [
+        ("csrf_token", csrf.as_str()),
+        ("revision", "1"),
+        ("notice", "Maintenance"),
+        ("notice_from", "2020-01-01T00:00:00Z"),
+        ("notice_until", "2099-01-01T00:00:00Z"),
+    ];
+    assert_eq!(
+        call(&router, &admin, &settings, Some(&notice)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&router, &admin, &settings, Some(&notice)).await.0,
+        StatusCode::CONFLICT
+    );
+    let page = get_json(&router, &admin, &settings).await;
+    let saved = &page["data"]["settings"];
+    assert_eq!(saved["notice"], "Maintenance");
+    assert!(saved.get("category_id").is_none());
+    let edit = format!("/dashboard/apps/{}/edit", f.app);
+    assert_eq!(
+        get_json(&router, &admin, &edit).await["data"]["form"]["category_id"],
+        category
+    );
+    // A partial POST must never silently withdraw the current notice.
+    let incomplete = [("csrf_token", csrf.as_str()), ("revision", "2")];
+    assert_eq!(
+        call(&router, &admin, &settings, Some(&incomplete)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for (revision, value, expected) in [
+        ("2", "", StatusCode::OK),
+        ("3", category.as_str(), StatusCode::CONFLICT),
     ] {
-        let mut form = vec![
+        let form = [
             ("csrf_token", csrf.as_str()),
-            ("revision", revision),
-            ("notice", "Maintenance"),
-            ("notice_from", "2020-01-01T00:00:00Z"),
-            ("notice_until", "2099-01-01T00:00:00Z"),
+            ("code", "workflow-app"),
+            ("name", "Workflow"),
+            ("description", ""),
+            ("homepage_url", ""),
+            ("logo_url", ""),
+            ("category_id", value),
+            ("portal_revision", revision),
+            ("tenant_mode", "personal"),
+            ("organization_access", "open"),
+            ("organization_auto_access", "false"),
+            ("max_sessions", "1"),
         ];
-        if let Some(id) = selection {
-            form.push(("category_id", id));
-        }
-        assert_eq!(
-            call(&router, &admin, &settings, Some(&form)).await.0,
-            expected
-        );
-        let (_, page, _) = call(&router, &admin, &settings, None).await;
-        let saved = &page["data"]["settings"];
-        assert_eq!(saved["notice"], "Maintenance");
-        if matches!(revision, "1" | "2") {
-            assert_eq!(saved["category_id"], category);
-        } else {
-            assert_eq!(saved["category_id"], Value::Null);
-        }
+        assert_eq!(call(&router, &admin, &edit, Some(&form)).await.0, expected);
     }
+    let page = get_json(&router, &admin, &settings).await;
+    assert!(get_json(&router, &admin, &edit).await["data"]["form"]["category_id"].is_null());
+    assert_eq!(page["data"]["settings"]["notice"], "Maintenance");
     f.cleanup().await;
 }
 
@@ -554,17 +595,14 @@ async fn disabled_category_survives_notice_edits_until_explicitly_cleared() {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn bounded_catalogue_and_live_launch() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, proof) = f.admin_login().await;
     let (cookies, csrf, _, _) = f.login(f.user).await;
     let path = format!("/account/applications/{}", f.app);
     let open = format!("{path}/open");
     let pref = format!("{path}/preferences");
     let settings = format!("/dashboard/apps/{}/portal", f.app);
-    let detail = format!(
-        "/account/applications?app={}&portal_version=1&q=Other",
-        f.app
-    );
+    let detail = format!("/account/applications?app={}&q=Other", f.app);
     let post = [("csrf_token", csrf.as_str())];
     let org = Uuid::now_v7();
     f.sql(
@@ -589,37 +627,54 @@ async fn bounded_catalogue_and_live_launch() {
     );
     f.sql("INSERT INTO user_app_access(user_id,app_id,direct_expires_at,explicit_until) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour')",vec![f.user.into(),f.app.into()]).await;
     f.sql("INSERT INTO application_access_requests(id,user_id,app_id,intent,requested_until,renewal_base) SELECT uuidv7(),user_id,app_id,'renew',now()+interval '3 days',direct_expires_at FROM user_app_access WHERE user_id=$1",vec![f.user.into()]).await;
-    let (_, legacy, _) = call(&router, &cookies, "/account/applications", None).await;
-    assert_eq!(legacy["data"]["rows"].as_array().unwrap().len(), 27);
-    assert!(legacy["data"].get("observed_at").is_none());
-    let member = legacy["data"]["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == f.app.to_string())
-        .unwrap();
-    assert!(member["access"]["groups"].is_array());
-    assert_eq!(
-        member["homepage_url"],
-        "https://portal.example.org/path?a=1&b=2"
+    let first = get_json(&router, &cookies, "/account/applications").await;
+    assert_eq!(first["data"]["rows"].as_array().unwrap().len(), 24);
+    assert!(first["data"]["observed_at"].is_string());
+    assert_eq!(first["data"]["has_next"], true);
+    assert!(first["data"].get("portal_version").is_none());
+    let last = get_json(&router, &cookies, "/account/applications?page=2").await;
+    assert_eq!(last["data"]["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(last["data"]["has_next"], false);
+    for page in [&first, &last] {
+        assert!(page["data"]["rows"].as_array().unwrap().iter().all(|r| {
+            r.get("homepage_url").is_none()
+                && r.get("login_uri").is_none()
+                && r["access"].get("groups").is_none()
+        }));
+    }
+    let obsolete = post_form(
+        &router,
+        &cookies,
+        &pref,
+        &[("csrf_token", &csrf), ("action", "open")],
+    )
+    .await;
+    assert_eq!(obsolete["error"], "invalid_request");
+    assert!(
+        f.row("SELECT count(*)=0 AS empty FROM user_portal_apps", [])
+            .await
+            .try_get::<bool>("", "empty")
+            .unwrap()
     );
-    let (_, direct, _) = call(
+    let direct = get_json(
         &router,
         &cookies,
         &format!("/account/applications?app={}", f.app),
-        None,
     )
     .await;
     assert_eq!(direct["data"]["rows"].as_array().unwrap().len(), 24);
     assert_eq!(direct["data"]["selected_app"]["id"], f.app.to_string());
-    let (_, page, _) = call(&router, &cookies, &detail, None).await;
+    let page = get_json(&router, &cookies, &detail).await;
     assert_eq!(page["data"]["rows"].as_array().unwrap().len(), 24);
     let row = &page["data"]["selected_app"];
+    assert!(row.get("homepage_url").is_none());
+    assert_eq!(row["entry_host"], "portal.example.org");
+    assert!(row["access"]["groups"].is_array());
     assert_eq!(row["status"], "active");
     assert_eq!(row["request_status"], "pending");
     assert_eq!(row["expiring"], true);
     assert_eq!(
-        call(&router, &cookies, &open, Some(&post)).await.1["redirect"],
+        post_form(&router, &cookies, &open, &post).await["redirect"],
         "https://portal.example.org/path?a=1&b=2"
     );
     let categories = "/dashboard/portal/categories";
@@ -634,13 +689,31 @@ async fn bounded_catalogue_and_live_launch() {
         call(&router, &admin, categories, Some(&create)).await.0,
         StatusCode::OK
     );
-    let (_, list, _) = call(&router, &admin, categories, None).await;
+    let list = get_json(&router, &admin, categories).await;
     let category = list["data"]["categories"][0]["id"].as_str().unwrap();
+    let edit = format!("/dashboard/apps/{}/edit", f.app);
+    let form = [
+        ("csrf_token", proof.as_str()),
+        ("code", "workflow-app"),
+        ("name", "Workflow"),
+        ("description", ""),
+        ("tenant_mode", "both"),
+        ("organization_access", "open"),
+        ("homepage_url", "https://portal.example.org/path?a=1&b=2"),
+        ("logo_url", ""),
+        ("category_id", category),
+        ("portal_revision", "0"),
+        ("organization_auto_access", "false"),
+        ("max_sessions", "1"),
+    ];
+    assert_eq!(
+        call(&router, &admin, &edit, Some(&form)).await.0,
+        StatusCode::OK
+    );
     let client = f.client.to_string();
     let save = [
         ("csrf_token", proof.as_str()),
-        ("revision", "0"),
-        ("category_id", category),
+        ("revision", "1"),
         ("launch_client_id", &client),
         ("expected_login_uri", "https://portal.example.org/login"),
         ("notice", "<b>maintenance</b>"),
@@ -672,14 +745,14 @@ async fn bounded_catalogue_and_live_launch() {
         call(&router, &admin, &settings, Some(&save)).await.0,
         StatusCode::CONFLICT
     );
-    let (_, page, _) = call(&router, &cookies, &detail, None).await;
+    let page = get_json(&router, &cookies, &detail).await;
     let row = &page["data"]["selected_app"];
     assert_eq!(row["notice"], "<b>maintenance</b>");
     assert_eq!(row["category"], "Tools");
     let dashboard = "/dashboard/apps?q=workflow-app";
-    let (_, list, _) = call(&router, &admin, dashboard, None).await;
+    let list = get_json(&router, &admin, dashboard).await;
     assert_eq!(list["data"]["apps"][0]["category"], "Tools");
-    let (_, empty, _) = call(&router, &cookies, &format!("{detail}&page=3"), None).await;
+    let empty = get_json(&router, &cookies, &format!("{detail}&page=3")).await;
     assert_eq!(empty["data"]["rows"], json!([]));
     assert_eq!(empty["data"]["has_next"], false);
     assert_eq!(empty["data"]["categories"][0]["id"], category);
@@ -700,24 +773,17 @@ async fn bounded_catalogue_and_live_launch() {
         "tab=active".into(),
         "tab=pending".into(),
     ] {
-        let (_, list, _) = call(
-            &router,
-            &cookies,
-            &format!("/account/applications?portal_version=1&{query}"),
-            None,
-        )
-        .await;
+        let list = get_json(&router, &cookies, &format!("/account/applications?{query}")).await;
         let cards = list["data"]["rows"].as_array().unwrap();
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0]["id"], f.app.to_string());
         assert_eq!(cards[0]["access"]["until"], row["access"]["until"]);
         assert!(cards[0]["access"].get("groups").is_none());
     }
-    let (_, last, _) = call(
+    let last = get_json(
         &router,
         &cookies,
-        "/account/applications?portal_version=1&tab=available&page=2",
-        None,
+        "/account/applications?tab=available&page=2",
     )
     .await;
     assert_eq!(last["data"]["rows"].as_array().unwrap().len(), 2);
@@ -734,7 +800,7 @@ async fn bounded_catalogue_and_live_launch() {
         call(&router, &admin, categories, Some(&disable)).await.0,
         StatusCode::OK
     );
-    let (_, list, _) = call(&router, &admin, dashboard, None).await;
+    let list = get_json(&router, &admin, dashboard).await;
     assert_eq!(list["data"]["apps"][0].get("category"), Some(&Value::Null));
     assert_eq!(
         call(&router, &cookies, &open, Some(&post)).await.0,
@@ -748,7 +814,7 @@ async fn bounded_catalogue_and_live_launch() {
     ];
     let target = format!("https://portal.example.org/login?tenant_id={org}");
     assert_eq!(
-        call(&router, &cookies, &open, Some(&remember)).await.1["redirect"],
+        post_form(&router, &cookies, &open, &remember).await["redirect"],
         target
     );
     for action in ["favorite", "favorite", "unfavorite", "unfavorite"] {
@@ -764,13 +830,7 @@ async fn bounded_catalogue_and_live_launch() {
             StatusCode::OK
         );
     }
-    let (_, recent, _) = call(
-        &router,
-        &cookies,
-        "/account/applications?portal_version=1&tab=recent",
-        None,
-    )
-    .await;
+    let recent = get_json(&router, &cookies, "/account/applications?tab=recent").await;
     let card = &recent["data"]["rows"][0];
     assert_eq!(card["id"], f.app.to_string());
     assert_eq!(card["favorite"], false);
@@ -780,21 +840,15 @@ async fn bounded_catalogue_and_live_launch() {
         vec![],
     )
     .await;
-    let (_, recent, _) = call(
-        &router,
-        &cookies,
-        "/account/applications?portal_version=1&tab=recent",
-        None,
-    )
-    .await;
+    let recent = get_json(&router, &cookies, "/account/applications?tab=recent").await;
     assert_eq!(recent["data"]["rows"], json!([]));
-    let (_, page, _) = call(&router, &cookies, &detail, None).await;
+    let page = get_json(&router, &cookies, &detail).await;
     assert!(page["data"]["selected_app"]["last_opened_at"].is_null());
     user_center::db::helper::cleanup::clean_portal_history(&f.state.db)
         .await
         .unwrap();
     assert_eq!(
-        call(&router, &cookies, &open, Some(&post)).await.1["redirect"],
+        post_form(&router, &cookies, &open, &post).await["redirect"],
         target
     );
     f.sql(
@@ -804,7 +858,7 @@ async fn bounded_catalogue_and_live_launch() {
     .await;
     f.sql("UPDATE app_portal_settings SET notice_until=now()", vec![])
         .await;
-    let (_, page, _) = call(&router, &cookies, &detail, None).await;
+    let page = get_json(&router, &cookies, &detail).await;
     let row = &page["data"]["selected_app"];
     assert_eq!(row["category"], Value::Null);
     assert_eq!(row["notice"], Value::Null);
@@ -825,7 +879,7 @@ async fn bounded_catalogue_and_live_launch() {
         StatusCode::OK
     );
     assert!(
-        call(&router, &cookies, &open, Some(&post)).await.1["redirect"]
+        post_form(&router, &cookies, &open, &post).await["redirect"]
             .as_str()
             .unwrap()
             .starts_with("https://portal.example.org/login?tenant_id=")

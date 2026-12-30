@@ -1,3 +1,4 @@
+use crate::service::{ManagementError, oauth2::token::TokenEndpointError};
 pub mod account_sync;
 mod client_auth;
 pub mod health;
@@ -11,6 +12,50 @@ pub mod userinfo;
 
 use axum::Router;
 use axum::routing::{get, post};
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+
+pub type ApiResult<T = Response> = Result<T, ApiError>;
+
+/// Convert errors to HTTP only at the response boundary, including OAuth challenges.
+pub enum ApiError {
+    Status(StatusCode),
+    Client(TokenEndpointError),
+    Management(ManagementError),
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+impl From<TokenEndpointError> for ApiError {
+    fn from(error: TokenEndpointError) -> Self {
+        Self::Client(error)
+    }
+}
+impl From<ManagementError> for ApiError {
+    fn from(error: ManagementError) -> Self {
+        Self::Management(error)
+    }
+}
+impl From<sea_orm::DbErr> for ApiError {
+    fn from(error: sea_orm::DbErr) -> Self {
+        Self::Management(ManagementError::Dependency(error))
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Client(error) => error.into_response(),
+            Self::Management(error) => error.into_response(),
+        }
+    }
+}
 
 pub fn routes() -> Router<crate::state::app::AppState> {
     Router::new()
@@ -33,6 +78,10 @@ pub fn routes() -> Router<crate::state::app::AppState> {
             "/tenants/{id}/invitations/{invitation}/revoke",
             post(tenant_management::revoke_invitation),
         )
+        .route(
+            "/tenants/{id}/email-invitations",
+            post(tenant_management::email_invite),
+        )
         .route("/tenants/{id}/rename", post(tenant_management::rename))
         .route("/tenants/{id}/leave", post(tenant_management::leave))
         .route("/tenants/{id}/status", post(tenant_management::set_status))
@@ -48,7 +97,6 @@ pub fn routes() -> Router<crate::state::app::AppState> {
             "/tenants/membership/sync",
             post(tenant_reconcile::membership),
         )
-        .route_layer(axum::middleware::from_fn(no_store))
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
         .route(
@@ -58,11 +106,13 @@ pub fn routes() -> Router<crate::state::app::AppState> {
         .route("/oauth2/token", post(token::token))
         .route("/oauth2/introspect", post(token_management::introspect))
         .route("/oauth2/revoke", post(token_management::revoke))
-        .route("/oauth2/jwks", get(jwks::jwks))
         .route(
             "/oauth2/userinfo",
             get(userinfo::userinfo).post(userinfo::userinfo),
         )
+        // Include extractor rejections and expired credentials in the no-store policy.
+        .route_layer(axum::middleware::from_fn(no_store))
+        .route("/oauth2/jwks", get(jwks::jwks))
         .route("/providers", get(providers::providers))
 }
 
@@ -82,7 +132,7 @@ async fn no_store(
     response
 }
 
-fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() {

@@ -6,7 +6,7 @@ use axum::{
 };
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 use tower::ServiceExt;
-use user_center::{service::security as sec, state::app::AppState};
+use user_center::{service::authentication::security as sec, state::app::AppState};
 use uuid::Uuid;
 struct Browser {
     cookies: std::collections::BTreeMap<String, String>,
@@ -88,14 +88,6 @@ async fn has_recent_auth(
     sec::RecentAuthPolicy::from(config).allows_sensitive(&session, time::OffsetDateTime::now_utc())
 }
 
-fn browser_router(state: &AppState, user: Uuid) -> axum::Router {
-    use std::net::{Ipv6Addr, SocketAddr};
-    // Keep each fixture's Redis rate limits independent during parallel runs.
-    let source = SocketAddr::from((Ipv6Addr::from(user.as_u128().rotate_left(64)), 0));
-    user_center::router::build(state.clone())
-        .layer(axum::Extension(axum::extract::ConnectInfo(source)))
-}
-
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn github_link_preserves_password_authentication_with_or_without_mfa() {
@@ -105,7 +97,9 @@ async fn github_link_preserves_password_authentication_with_or_without_mfa() {
 }
 
 async fn github_link(needs_mfa: bool) {
-    use user_center::{db::entity::identities, service::password::PasswordIdentityService};
+    use user_center::{
+        db::entity::identities, service::accounts::password::PasswordIdentityService,
+    };
 
     let fixture = database::DatabaseFixture::new().await;
     let config: user_center::config::AppConfig = serde_json::from_value(serde_json::json!({
@@ -115,7 +109,6 @@ async fn github_link(needs_mfa: bool) {
     }))
     .unwrap();
     let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
-    fixture.migrate(&db).await;
     let cache = pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap();
     let state = AppState::new(
         config,
@@ -144,16 +137,12 @@ async fn github_link(needs_mfa: bool) {
             vec![github.into()],
         ),
     ] {
-        sec::execute(&db, sql, values).await.unwrap();
+        database::sql(&db, sql, values).await;
     }
     if needs_mfa {
-        sec::execute(
-            &db,
+        database::sql(&db,
             "INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",
-            vec![user.into(), secret.into()],
-        )
-        .await
-        .unwrap();
+            vec![user.into(), secret.into()]).await;
     }
     let password = "GithubLink123!";
     let password_identity = PasswordIdentityService::create(
@@ -166,7 +155,7 @@ async fn github_link(needs_mfa: bool) {
     )
     .await
     .unwrap();
-    let app = browser_router(&state, user);
+    let app = database::browser(&state, user);
     let mut browser = Browser {
         cookies: Default::default(),
         csrf: String::new(),
@@ -318,32 +307,22 @@ impl pero_http_client_core::HttpClient for GithubHttp {
 async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     let fixture = database::DatabaseFixture::new().await;
     let cfg:user_center::config::AppConfig=serde_json::from_value(serde_json::json!({"database":{"url":fixture.url,"encrypt_key":"mfa-test-key","min_connections":1,"max_connections":8},"redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},"sso":{"cookie_signing_secret":"mfa-test-signing-secret-at-least-32-bytes"}})).unwrap();
-    let (db, guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, guard, state) = database::start(cfg).await;
     let user = Uuid::now_v7();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'mfa-user')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
-    sec::execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO admin_roles(user_id,role) VALUES($1,'super_admin')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
-    let (token, initial_session) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
-    let app = browser_router(&state, user);
+    .await;
+    let (token, initial_session) = database::create_session(&state, user).await;
+    let app = database::browser(&state, user);
     let response = user_center::web::login_flow::finish_login(
         &state,
         axum_extra::extract::CookieJar::new(),
@@ -365,17 +344,16 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     // Forced OIDC authentication must remain reachable before first enrollment.
     let oidc_provider = Uuid::now_v7();
     let oidc_identity = Uuid::now_v7();
-    sec::execute(&db,"INSERT INTO identity_providers(id,code,name,kind,issuer,authorization_endpoint,token_endpoint,userinfo_endpoint,jwks_uri,client_id,scopes) VALUES($1,'enrollment-oidc','OIDC','oidc','https://idp.example.test','https://idp.example.test/authorize','https://idp.example.test/token','https://idp.example.test/userinfo','https://idp.example.test/keys','pero',ARRAY['openid'])",vec![oidc_provider.into()]).await.unwrap();
-    sec::execute(&db,"INSERT INTO identities(id,user_id,provider_id,kind,subject) VALUES($1,$2,$3,'oauth','bound-subject')",vec![oidc_identity.into(),user.into(),oidc_provider.into()]).await.unwrap();
+    database::sql(&db,"INSERT INTO identity_providers(id,code,name,kind,issuer,authorization_endpoint,token_endpoint,userinfo_endpoint,jwks_uri,client_id,scopes) VALUES($1,'enrollment-oidc','OIDC','oidc','https://idp.example.test','https://idp.example.test/authorize','https://idp.example.test/token','https://idp.example.test/userinfo','https://idp.example.test/keys','pero',ARRAY['openid'])",vec![oidc_provider.into()]).await;
+    database::sql(&db,"INSERT INTO identities(id,user_id,provider_id,kind,subject) VALUES($1,$2,$3,'oauth','bound-subject')",vec![oidc_identity.into(),user.into(),oidc_provider.into()]).await;
     let stale_at = time::OffsetDateTime::now_utc()
         - time::Duration::seconds(state.config.sso.primary_auth_max_age_seconds + 60);
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET created_at=$2,reauthenticated_at=$2 WHERE id=$1",
         vec![initial_session.into(), stale_at.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (_, reauth_page) = b.call(&app, "/account/reauth", None).await;
     assert_eq!(
         reauth_page["view"], "SecurityView",
@@ -428,7 +406,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        user_center::service::mfa::record_oidc_reauthentication(
+        user_center::service::authentication::mfa::record_oidc_reauthentication(
             &state,
             &initial,
             oidc_provider,
@@ -449,7 +427,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         ),
     ] {
         assert!(matches!(
-            user_center::service::mfa::record_oidc_reauthentication(
+            user_center::service::authentication::mfa::record_oidc_reauthentication(
                 &state,
                 &initial,
                 oidc_provider,
@@ -463,15 +441,16 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         ));
     }
     let proof_at = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
-    let (rotated_token, rotated_id) = user_center::service::mfa::record_oidc_reauthentication(
-        &state,
-        &initial,
-        oidc_provider,
-        "bound-subject",
-        Some(proof_at),
-    )
-    .await
-    .unwrap();
+    let (rotated_token, rotated_id) =
+        user_center::service::authentication::mfa::record_oidc_reauthentication(
+            &state,
+            &initial,
+            oidc_provider,
+            "bound-subject",
+            Some(proof_at),
+        )
+        .await
+        .unwrap();
     let proof = user_center::db::entity::sso_sessions::Entity::find_by_id(rotated_id)
         .one(&db)
         .await
@@ -558,13 +537,12 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     let secret = setup["data"]["secret"].as_str().unwrap();
     assert!(!secret.is_empty(), "{setup}");
     let otp = sec::totp(secret, "test").unwrap();
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET reauthenticated_at=NULL WHERE id=$1",
         vec![row.id.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (_, stale) = b.call(&app, "/account/security", None).await;
     assert_eq!(stale["data"]["secret"], "");
     let (_, denied) = b
@@ -578,13 +556,12 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         )
         .await;
     assert_eq!(denied["data"]["error"], "reauth_required");
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET reauthenticated_at=$2 WHERE id=$1",
         vec![row.id.into(), proof_at.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
     let code = otp.generate(now).to_string();
     let (_, enabled) = b
@@ -617,11 +594,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         )
         .await
         .unwrap();
-    let (token, pending_id) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    let (token, pending_id) = database::create_session(&state, user).await;
     let (_, sessions) = b.call(&app, "/account/sessions", None).await;
     let pending = sessions["data"]["rows"]
         .as_array()
@@ -702,13 +675,9 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     let login = denied["redirect"].as_str().unwrap();
     assert!(login.starts_with("/account/login?force=1&"));
     let login_path = login;
-    sec::execute(
-        &db,
+    database::sql(&db,
         "INSERT INTO identity_providers(code,name,kind,issuer) VALUES('unbound-oidc','Unbound OIDC','oidc','https://other.example.test')",
-        vec![],
-    )
-    .await
-    .unwrap();
+        vec![]).await;
     let (_, login) = b.call(&app, login_path, None).await;
     assert_eq!(login["data"]["mfa_recovery"], true);
     let providers = login["data"]["providers"].as_array().unwrap();
@@ -716,22 +685,17 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     assert_eq!(providers[0]["key"], "enrollment-oidc");
     let other = Uuid::now_v7();
     let local_provider = Uuid::now_v7();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'other-recovery-user')",
         vec![other.into()],
     )
-    .await
-    .unwrap();
-    sec::execute(
-        &db,
+    .await;
+    database::sql(&db,
         "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','https://issuer.example.test')",
-        vec![local_provider.into()],
-    )
-    .await
-    .unwrap();
+        vec![local_provider.into()]).await;
     let password = "OtherRecoveryPass123!";
-    user_center::service::password::PasswordIdentityService::create(
+    user_center::service::accounts::password::PasswordIdentityService::create(
         &db,
         other,
         local_provider,
@@ -863,11 +827,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     b.call(&app, "/account/security", Some(&[("action", "setup")]))
         .await;
     // A second password-only session cannot take over recovery enrollment.
-    let (other, _) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    let (other, _) = database::create_session(&state, user).await;
     b.cookies.insert("pero_sso".into(), other);
     b.call(&app, "/account/security", None).await;
     let (_, denied) = b
@@ -915,11 +875,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         logged_out.revoked_at.is_some(),
         "Logout must revoke incomplete recovery sessions"
     );
-    let (token, _) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    let (token, _) = database::create_session(&state, user).await;
     b.cookies.insert("pero_sso".into(), token);
     b.call(&app, "/sso/mfa", None).await;
     let third_code = enabled["data"]["codes"][2].as_str().unwrap();
@@ -965,7 +921,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         )
         .await
         .unwrap();
-    user_center::service::password::PasswordIdentityService::create(
+    user_center::service::accounts::password::PasswordIdentityService::create(
         &db,
         user,
         local_provider,
@@ -975,30 +931,24 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     )
     .await
     .unwrap();
-    let (primary, primary_id) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
-    sec::execute(
+    let (primary, primary_id) = database::create_session(&state, user).await;
+    database::sql(
         &db,
         "UPDATE sso_sessions SET reauthenticated_at=NULL WHERE id=$1",
         vec![primary_id.into()],
     )
-    .await
-    .unwrap();
+    .await;
     b.cookies.insert("pero_sso".into(), primary.clone());
     b.call(&app, "/sso/mfa", None).await;
     for action in ["verify", "reauth"] {
         // Reset only the fixture's replay marker so both transitions can use
         // the real current OTP without a wall-clock sleep.
-        sec::execute(
+        database::sql(
             &db,
             "UPDATE user_mfa SET last_step=-1 WHERE user_id=$1",
             vec![user.into()],
         )
-        .await
-        .unwrap();
+        .await;
         let code = new_otp
             .generate(time::OffsetDateTime::now_utc().unix_timestamp() as u64)
             .to_string();
@@ -1067,31 +1017,28 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
             "TOTP alone cannot manufacture a primary credential proof"
         );
     }
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE admin_roles SET role='admin' WHERE user_id=$1",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (status, _) = b.call(&app, "/dashboard/apps", None).await;
     assert_eq!(status, StatusCode::OK);
-    sec::execute(
+    database::sql(
         &db,
         "DELETE FROM admin_roles WHERE user_id=$1",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (status, _) = b.call(&app, "/dashboard/apps", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO admin_roles(user_id,role) VALUES($1,'super_admin')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     b.call(&app, "/dashboard/admins", None).await;
     let (status, v) = b
         .call(
@@ -1103,15 +1050,14 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "cannot_change_own_admin_role");
     let optional = Uuid::now_v7();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'optional-mfa')",
         vec![optional.into()],
     )
-    .await
-    .unwrap();
-    sec::execute(&db,"INSERT INTO user_mfa(user_id,secret_enc) VALUES($1,pgp_sym_encrypt('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')))",vec![optional.into()]).await.unwrap();
-    user_center::service::password::PasswordIdentityService::create(
+    .await;
+    database::sql(&db,"INSERT INTO user_mfa(user_id,secret_enc) VALUES($1,pgp_sym_encrypt('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')))",vec![optional.into()]).await;
+    user_center::service::accounts::password::PasswordIdentityService::create(
         &db,
         optional,
         local_provider,
@@ -1122,7 +1068,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
     .await
     .unwrap();
     let optional_identity = Uuid::now_v7();
-    sec::execute(&db,"INSERT INTO identities(id,user_id,provider_id,kind,subject) VALUES($1,$2,$3,'oauth','optional-subject')",vec![optional_identity.into(),optional.into(),oidc_provider.into()]).await.unwrap();
+    database::sql(&db,"INSERT INTO identities(id,user_id,provider_id,kind,subject) VALUES($1,$2,$3,'oauth','optional-subject')",vec![optional_identity.into(),optional.into(),oidc_provider.into()]).await;
     let (optional_token, optional_id) = state
         .session_service()
         .create_social(optional, optional_identity, oidc_provider, None, None, None)
@@ -1142,15 +1088,16 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
         .unwrap()
         .unwrap();
     let proof_at = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
-    let (rotated_token, _) = user_center::service::mfa::record_oidc_reauthentication(
-        &state,
-        &optional_session,
-        oidc_provider,
-        "optional-subject",
-        Some(proof_at),
-    )
-    .await
-    .unwrap();
+    let (rotated_token, _) =
+        user_center::service::authentication::mfa::record_oidc_reauthentication(
+            &state,
+            &optional_session,
+            oidc_provider,
+            "optional-subject",
+            Some(proof_at),
+        )
+        .await
+        .unwrap();
     b.cookies.insert("pero_sso".into(), rotated_token);
     let (_, proof_ready) = b.call(&app, "/account/reauth", None).await;
     assert_eq!(proof_ready["data"]["has_password"], true);
@@ -1184,7 +1131,7 @@ async fn mfa_enrollment_challenge_recovery_and_admin_boundary() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn password_login_challenges_before_redirect_and_activity_is_visible() {
-    use user_center::service::password::PasswordIdentityService;
+    use user_center::service::accounts::password::PasswordIdentityService;
     let fixture = database::DatabaseFixture::new().await;
     let cfg: user_center::config::AppConfig = serde_json::from_value(serde_json::json!({
         "database":{"url":fixture.url,"encrypt_key":"login-activity-test-key","min_connections":1},
@@ -1197,26 +1144,18 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         }
     }))
     .unwrap();
-    let (db, guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, guard, state) = database::start(cfg).await;
     let user = Uuid::now_v7();
     let provider = Uuid::now_v7();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'activity-user')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
-    sec::execute(
-        &db,
+    .await;
+    database::sql(&db,
         "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','http://localhost:8080')",
-        vec![provider.into()],
-    )
-    .await
-    .unwrap();
+        vec![provider.into()]).await;
     let password = PasswordIdentityService::hash_password("ActivityPass123!")
         .await
         .unwrap();
@@ -1230,16 +1169,15 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
     )
     .await
     .unwrap();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO admin_roles(user_id,role) VALUES($1,'super_admin')",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-    sec::execute(&db,"INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",vec![user.into(),secret.into()]).await.unwrap();
-    let app = browser_router(&state, user);
+    database::sql(&db,"INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",vec![user.into(),secret.into()]).await;
+    let app = database::browser(&state, user);
     let mut browser = Browser {
         cookies: Default::default(),
         csrf: String::new(),
@@ -1276,6 +1214,11 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         .call(&app, gate["redirect"].as_str().unwrap(), None)
         .await;
     assert_eq!(challenge["data"]["pending"], true);
+    assert_eq!(challenge["data"]["required"], true);
+    assert_eq!(challenge["data"]["layout"]["can_access_dashboard"], false);
+    assert!(challenge["data"]["layout"]["admin_access"].is_null());
+    let (_, home) = browser.call(&app, "/", None).await;
+    assert_eq!(home["redirect"], "/sso/mfa?redirect=%2F");
     let (_, update) = browser
         .call(&app, "/account/profile", Some(&[("nickname", "pending")]))
         .await;
@@ -1310,6 +1253,8 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         )
         .await;
     assert_eq!(verified["redirect"], "/dashboard/events");
+    let (_, home) = browser.call(&app, "/", None).await;
+    assert_eq!(home["data"]["layout"]["admin_access"]["super_admin"], true);
     for path in [
         "/account/activity",
         "/dashboard/events?event_type=login_success&q=activity",
@@ -1348,13 +1293,12 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         );
     }
     let other = Uuid::now_v7();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO users(id,username) VALUES($1,'activity-other')",
         vec![other.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (_, results) = browser
         .call(&app, "/dashboard/admins/users?q=activity", None)
         .await;
@@ -1368,21 +1312,19 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
     // Per-user application settings are independent from the mandatory dashboard factor.
     let ordinary_app = Uuid::now_v7();
     let client = Uuid::now_v7();
-    sec::execute(
+    database::sql(
         &db,
         "INSERT INTO apps(id,code,name) VALUES($1,$2,'Personal MFA test')",
         vec![ordinary_app.into(), ordinary_app.to_string().into()],
     )
-    .await
-    .unwrap();
-    sec::execute(
+    .await;
+    database::sql(
         &db,
         "INSERT INTO user_app_access(user_id,app_id) VALUES($1,$2)",
         vec![user.into(), ordinary_app.into()],
     )
-    .await
-    .unwrap();
-    sec::execute(&db,"INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce) VALUES($1,$2,$3,'test-hash','confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid'],false)",vec![client.into(),ordinary_app.into(),client.to_string().into()]).await.unwrap();
+    .await;
+    database::sql(&db,"INSERT INTO oauth_clients(id,app_id,identifier,secret_hash,type,redirect_uris,scopes,require_pkce) VALUES($1,$2,$3,'test-hash','confidential',ARRAY['https://client.example.test/callback'],ARRAY['openid'],false)",vec![client.into(),ordinary_app.into(),client.to_string().into()]).await;
     let (_, applications) = browser.call(&app, "/account/applications", None).await;
     assert_eq!(applications["data"]["mfa_enabled"], true);
     assert_eq!(applications["data"]["rows"][0]["require_mfa"], false);
@@ -1439,13 +1381,12 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
             .starts_with("/oauth2/authorize/resume?continuation=")
     );
     // Ordinary apps without the personal setting continue through consent without MFA.
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE user_app_access SET require_mfa=false WHERE user_id=$1 AND app_id=$2",
         vec![user.into(), ordinary_app.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (_, authorized) = browser.call(&app, &authorize, None).await;
     assert_eq!(authorized["redirect"], "/sso/consent");
     let (_, dashboard) = browser.call(&app, "/dashboard/events", None).await;
@@ -1464,13 +1405,9 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
     assert_eq!(reauth["view"], "SecurityView");
     assert!(reauth["data"]["mfa_verification"]["token"].is_string());
     let primary = browser.cookies.get("pero_sso").unwrap().clone();
-    sec::execute(
-        &db,
+    database::sql(&db,
         "UPDATE sso_sessions SET created_at=now()-interval '47 minutes',reauthenticated_at=now()-interval '11 minutes' WHERE token_hash=$1",
-        vec![pero_utils::crypto::sha256_hex(&primary).into()],
-    )
-    .await
-    .unwrap();
+        vec![pero_utils::crypto::sha256_hex(&primary).into()]).await;
     let target = "/dashboard/events?event_type=login_success";
     let (_, profile) = browser.call(&app, "/account/profile", None).await;
     assert_eq!(
@@ -1568,13 +1505,12 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
 
     let (_, restarted) = browser.call(&app, challenge_url, None).await;
     // The fixture already used the current TOTP in the first dashboard login.
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE user_mfa SET last_step=-1 WHERE user_id=$1",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let code = sec::totp(secret, "activity-user")
         .unwrap()
         .generate(time::OffsetDateTime::now_utc().unix_timestamp() as u64)
@@ -1663,6 +1599,34 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         )
         .await;
     assert_eq!(locked["data"]["error"], "account_locked");
+    // Anonymous login must not disclose whether a locked account's password matched.
+    let mut anonymous = Browser {
+        cookies: Default::default(),
+        csrf: String::new(),
+    };
+    for path in ["/account/login", "/sso/login"] {
+        anonymous.call(&app, path, None).await;
+        for password in ["incorrect", "ActivityPass123!"] {
+            let (status, page) = anonymous
+                .call(
+                    &app,
+                    path,
+                    Some(&[
+                        ("identifier_type", "username"),
+                        ("identifier", "activity-user"),
+                        ("password", password),
+                    ]),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["data"]["error"], "invalid_credentials");
+            assert!(!anonymous.cookies.contains_key("pero_sso"));
+        }
+    }
+    assert_eq!(
+        state.cache.get::<u32>(login_fail.clone()).await.unwrap(),
+        Some(5)
+    );
     state.cache.del(login_fail).await.unwrap();
     state
         .cache
@@ -1693,24 +1657,22 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
         .await
         .unwrap()
         .unwrap();
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE sso_sessions SET mfa_verified_at=now()-interval '8 minutes' WHERE id=$1",
         vec![session.id.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (_, mfa_only) = browser.call(&app, reauth_url, None).await;
     let token = mfa_only["data"]["mfa_verification"]["token"]
         .as_str()
         .unwrap();
-    sec::execute(
+    database::sql(
         &db,
         "UPDATE user_mfa SET last_step=-1 WHERE user_id=$1",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let code = sec::totp(secret, "activity-user")
         .unwrap()
         .generate_current()
@@ -1737,20 +1699,15 @@ async fn password_login_challenges_before_redirect_and_activity_is_visible() {
     assert_eq!(updated.reauthenticated_at, session.reauthenticated_at);
     assert!(has_recent_auth(&db, updated.id, &state.config.sso).await);
 
-    sec::execute(
-        &db,
+    database::sql(&db,
         "UPDATE sso_sessions SET reauthenticated_at=now()-interval '11 minutes',mfa_verified_at=now()-interval '8 minutes' WHERE id=$1",
-        vec![updated.id.into()],
-    )
-    .await
-    .unwrap();
-    sec::execute(
+        vec![updated.id.into()]).await;
+    database::sql(
         &db,
         "UPDATE user_mfa SET last_step=-1 WHERE user_id=$1",
         vec![user.into()],
     )
-    .await
-    .unwrap();
+    .await;
     let (_, combined) = browser.call(&app, reauth_url, None).await;
     let challenge = &combined["data"]["mfa_verification"];
     assert_eq!(challenge["mfa_only"], false);

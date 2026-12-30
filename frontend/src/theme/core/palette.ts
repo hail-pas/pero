@@ -61,22 +61,22 @@ export type GreyExtend = {
 // ----------------------------------------------------------------------
 
 // Primary color
-export const primary = createPaletteChannel(themeConfig.palette.primary);
+const primary = createPaletteChannel(themeConfig.palette.primary);
 
 // Secondary color
-export const secondary = createPaletteChannel(themeConfig.palette.secondary);
+const secondary = createPaletteChannel(themeConfig.palette.secondary);
 
 // Info color
-export const info = createPaletteChannel(themeConfig.palette.info);
+const info = createPaletteChannel(themeConfig.palette.info);
 
 // Success color
-export const success = createPaletteChannel(themeConfig.palette.success);
+const success = createPaletteChannel(themeConfig.palette.success);
 
 // Warning color
-export const warning = createPaletteChannel(themeConfig.palette.warning);
+const warning = createPaletteChannel(themeConfig.palette.warning);
 
 // Error color
-export const error = createPaletteChannel(themeConfig.palette.error);
+const error = createPaletteChannel(themeConfig.palette.error);
 
 // Common color
 export const common = createPaletteChannel(themeConfig.palette.common);
@@ -85,7 +85,7 @@ export const common = createPaletteChannel(themeConfig.palette.common);
 export const grey = createPaletteChannel(themeConfig.palette.grey);
 
 // Text color
-export const text = {
+const text = {
   light: createPaletteChannel({
     primary: grey[800],
     secondary: grey[600],
@@ -99,7 +99,7 @@ export const text = {
 };
 
 // Background color
-export const background = {
+const background = {
   light: createPaletteChannel({
     paper: "#FFFFFF",
     default: grey[100],
@@ -113,7 +113,7 @@ export const background = {
 };
 
 // Base action color
-export const baseAction = {
+const baseAction = {
   hover: varAlpha(grey["500Channel"], 0.08),
   selected: varAlpha(grey["500Channel"], 0.16),
   focus: varAlpha(grey["500Channel"], 0.24),
@@ -124,7 +124,7 @@ export const baseAction = {
 };
 
 // Action color
-export const action = {
+const action = {
   light: { ...baseAction, active: grey[600] },
   dark: {
     ...baseAction,
@@ -136,7 +136,7 @@ export const action = {
 // ----------------------------------------------------------------------
 
 // Base palette
-export const basePalette = {
+const basePalette = {
   primary,
   secondary,
   info,

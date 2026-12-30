@@ -1,3 +1,5 @@
+import { appFields, enrollmentFields } from "./view-fixtures";
+import { waitForPost } from "./requests";
 import { test, expect, type Page } from "@playwright/test";
 
 for (const kind of ["apps", "providers"] as const) {
@@ -7,7 +9,11 @@ for (const kind of ["apps", "providers"] as const) {
     const path = `/dashboard/${kind}/item-1/edit`;
     const form =
       kind === "apps"
-        ? { code: "alpha", name: "Original" }
+        ? {
+            code: "alpha",
+            name: "Original",
+            ...appFields,
+          }
         : {
             code: "oidc",
             name: "Original",
@@ -39,15 +45,13 @@ for (const kind of ["apps", "providers"] as const) {
         exact: true,
       })
       .fill("Renamed");
-    const submitted = page.waitForRequest(
-      (r) => r.method() === "POST" && r.url().endsWith(path),
-    );
+    const submitted = waitForPost(page, path);
     await page.getByRole("button", { name: "保存更改", exact: true }).click();
-    const values = Object.fromEntries(
-      new URLSearchParams((await submitted).postData()!),
-    );
+    const values = (await submitted).postDataJSON();
     expect(values).toMatchObject({
-      ...form,
+      ...Object.fromEntries(
+        Object.entries(form).map(([k, v]) => [k, String(v)]),
+      ),
       name: "Renamed",
       csrf_token: "csrf-test",
     });
@@ -57,6 +61,8 @@ for (const kind of ["apps", "providers"] as const) {
 const layout = {
   user_name: "成员",
   user_username: "member",
+  inbox_scope: "member",
+  has_visible_apps: true,
   can_access_dashboard: true,
   admin_access: {
     super_admin: true,
@@ -67,7 +73,57 @@ const layout = {
 };
 const base = { layout, csrf_token: "csrf-test" };
 
-for (const action of ["批准", "开通", "撤销", "旧服务"]) {
+test("organization and member searches reset only their own pagination", async ({
+  page,
+}) => {
+  const tenant = {
+    id: "team",
+    name: "北方组织",
+    members: 8,
+    max_members: 100,
+    status: "active",
+  };
+  await mock(page, {
+    "/dashboard/tenants": {
+      view: "TenantAdminView",
+      data: {
+        ...base,
+        tenants: {
+          rows: [tenant],
+          q: "",
+          status: "active",
+          page: 1,
+          total_pages: 2,
+        },
+        pending_requests: [],
+        pending_page: 1,
+        pending_total_pages: 0,
+      },
+    },
+    "/dashboard/tenants/team": {
+      view: "TenantAdminDetailView",
+      data: {
+        ...base,
+        tenant,
+        members: { rows: [], total: 0, page: 1, total_pages: 1, q: "" },
+        apps: [],
+      },
+    },
+  });
+  await page.goto("/dashboard/tenants?page=2&status=active");
+  const organizations = page.getByLabel("搜索组织（回车）");
+  await organizations.fill("team");
+  await organizations.press("Enter");
+  await expect(page).toHaveURL("/dashboard/tenants?status=active&q=team");
+
+  await page.goto("/dashboard/tenants/team?member_page=2&page=3");
+  const members = page.getByLabel("搜索成员（回车）");
+  await members.fill("alice");
+  await members.press("Enter");
+  await expect(page).toHaveURL("/dashboard/tenants/team?page=3&member_q=alice");
+});
+
+for (const action of ["批准", "开通", "撤销"]) {
   test(`organization admission confirmation: ${action}`, async ({ page }) => {
     const path = "/dashboard/tenants/team";
     await mock(page, {
@@ -93,34 +149,24 @@ for (const action of ["批准", "开通", "撤销", "旧服务"]) {
               granted: action === "撤销",
               request_status: action === "批准" ? "pending" : null,
               request_id: "r",
+              clients: 3,
+              sessions: action === "撤销" ? 17 : 0,
             },
           ],
-          admission_impact:
-            action === "旧服务"
-              ? undefined
-              : [
-                  {
-                    app_id: "a",
-                    clients: 3,
-                    sessions: action === "撤销" ? 17 : 0,
-                  },
-                ],
         },
       },
     });
     await page.goto(path);
     await page
       .getByRole("button", {
-        name: action === "旧服务" ? "开通" : action,
+        name: action,
         exact: true,
       })
       .click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toContainText("北方组织");
     await expect(dialog).toContainText("财务系统");
-    await expect(dialog).toContainText(
-      action === "旧服务" ? "升级" : "3 个客户端",
-    );
+    await expect(dialog).toContainText("3 个客户端");
     if (action === "撤销")
       await expect(dialog).toContainText("17 个客户端会话");
     await page.keyboard.press("Escape");
@@ -147,9 +193,7 @@ test("editing a user's phone separates the saved number and submits the updated 
   await dialCode.press("Enter");
   await expect(phone).toHaveValue("13800000000");
   await phone.fill("07400123456");
-  const submitted = page.waitForRequest(
-    (request) => request.method() === "POST" && request.url().endsWith(path),
-  );
+  const submitted = waitForPost(page, path);
   await page.getByRole("button", { name: "保存更改" }).click();
   expect(new URLSearchParams((await submitted).postData()!).get("phone")).toBe(
     "+447400123456",
@@ -199,6 +243,7 @@ test("registration completion and flow reset cannot run together", async ({
   const enrollment = {
     view: "EnrollmentView",
     data: {
+      ...enrollmentFields,
       csrf_token: "csrf-test",
       mode: "self_service",
       status: "ready",
@@ -206,10 +251,7 @@ test("registration completion and flow reset cannot run together", async ({
       email: "member@example.test",
     },
   };
-  let release!: () => void;
-  let pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  let { promise: pending, resolve: release } = Promise.withResolvers<void>();
   await page.route("**/*", async (route) => {
     if (!route.request().headers().accept?.includes("application/json"))
       return route.continue();
@@ -230,9 +272,7 @@ test("registration completion and flow reset cannot run together", async ({
   await expect(reset).toBeDisabled();
   release();
   await expect(finalize).toBeEnabled();
-  pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  ({ promise: pending, resolve: release } = Promise.withResolvers<void>());
   await reset.click();
   await expect(finalize).toBeDisabled();
   await expect(
@@ -266,6 +306,7 @@ test("registration translates field guidance and existing errors without clearin
       json: {
         view: "EnrollmentView",
         data: {
+          ...enrollmentFields,
           mode: "self_service",
           status: "ready",
           email: "member@example.test",
@@ -331,6 +372,7 @@ test("phone registration localizes verification, approval, and an unknown resend
   page,
 }) => {
   let data = {
+    ...enrollmentFields,
     csrf_token: "csrf-test",
     flow: "phone-flow",
     mode: "self_service",
@@ -414,6 +456,7 @@ test("stale manual invitations direct the user to the administrator", async ({
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         csrf_token: "csrf-test",
         flow: "invite-flow",
         mode: "invite_only",
@@ -443,6 +486,7 @@ test("social registration localizes callback failures and requires email for ver
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         mode: "self_service",
         social: true,
         status: "",
@@ -482,6 +526,7 @@ test("the invitation registration form submits optional contact details", async 
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         csrf_token: "csrf-test",
         flow: "invite-flow",
         mode: "invite_only",
@@ -510,11 +555,9 @@ test("the invitation registration form submits optional contact details", async 
   await dialCode.fill("中国 +86");
   await dialCode.press("Enter");
   await phone.fill("13800000000");
-  const submitted = page.waitForRequest((r) => r.method() === "POST");
+  const submitted = waitForPost(page);
   await create.click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toMatchObject({
+  expect((await submitted).postDataJSON()).toMatchObject({
     action: "finalize",
     email: "invitee@example.test",
     phone: "+8613800000000",
@@ -529,6 +572,7 @@ test("invitation registration can skip the phone after selecting a dial code", a
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         csrf_token: "csrf-test",
         flow: "invite-flow",
         mode: "invite_only",
@@ -552,11 +596,12 @@ test("invitation registration can skip the phone after selecting a dial code", a
     "选择区号，右侧只填本地手机号。",
   );
   await phone.clear();
-  const submitted = page.waitForRequest((r) => r.method() === "POST");
+  const submitted = waitForPost(page);
   await create.click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toMatchObject({ action: "finalize", phone: "" });
+  expect((await submitted).postDataJSON()).toMatchObject({
+    action: "finalize",
+    phone: "",
+  });
 });
 
 test("self-service registration explains when no verification channel is available", async ({
@@ -566,6 +611,7 @@ test("self-service registration explains when no verification channel is availab
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         csrf_token: "csrf-test",
         mode: "self_service",
         status: "",
@@ -592,6 +638,7 @@ test("login from registration receives the scoped cookie and submits the flow", 
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         csrf_token: "enrollment-csrf",
         mode: "self_service",
         status: "ready",
@@ -623,9 +670,7 @@ test("login from registration receives the scoped cookie and submits the flow", 
   await page.reload();
   await page.locator('[name="identifier"]').fill("member");
   await page.locator('[name="password"]').fill("Password123!");
-  const submitted = page.waitForRequest(
-    (request) => request.method() === "POST",
-  );
+  const submitted = waitForPost(page);
   await page.getByRole("button", { name: "登录", exact: true }).click();
   const request = await submitted;
   expect(new URL(request.url()).pathname).toBe("/sso/register/login");
@@ -663,9 +708,7 @@ test("a closed application registration can exit the current flow", async ({
     if (!request.headers().accept?.includes("application/json"))
       return route.continue();
     if (request.method() === "POST") {
-      expect(
-        Object.fromEntries(new URLSearchParams(request.postData()!)),
-      ).toEqual({
+      expect(request.postDataJSON()).toEqual({
         action: "reset",
         csrf_token: "csrf-test",
         flow: "closed-application-flow",
@@ -677,6 +720,7 @@ test("a closed application registration can exit the current flow", async ({
       json: {
         view: "EnrollmentView",
         data: {
+          ...enrollmentFields,
           csrf_token: "csrf-test",
           mode: activeFlow ? "closed" : "self_service",
           status: activeFlow ? "ready" : "",
@@ -703,9 +747,13 @@ async function mock(page: Page, responses: Record<string, unknown>) {
   });
 }
 
-test("dashboard approval counts refresh and link to the existing review queues", async ({
+test("scoped dashboard approval counts refresh and link to the unified review queue", async ({
   page,
 }) => {
+  let polls = 0;
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname === "/dashboard/pending-approvals") polls++;
+  });
   const approvals = {
     registrations: 1,
     apps: {} as Record<string, number>,
@@ -721,16 +769,23 @@ test("dashboard approval counts refresh and link to the existing review queues",
     page: 1,
     total_pages: 1,
     rows: [],
+    requests_page: 1,
+    more_requests: false,
     requests: [{ id: "request-1", username: "applicant" }],
   };
   await mock(page, {
     "/dashboard/approvals": {
       view: "ApprovalQueueView",
-      data: { ...base, approvals, approval_apps },
+      data: {
+        ...base,
+        approvals,
+        approval_apps,
+        review: { page: 1, more: false, items: [] },
+      },
     },
     "/dashboard/pending-approvals": {
       code: 0,
-      data: { approvals, approval_apps },
+      data: { approvals, approval_apps, approval_scope: "member:true:0" },
     },
     "/dashboard/apps": {
       view: "AppListView",
@@ -762,25 +817,26 @@ test("dashboard approval counts refresh and link to the existing review queues",
   await page.getByRole("button", { name: "待办应用" }).click();
   await expect(page).toHaveURL(/pending=true/);
   await approvalLink(3).click();
+  await expect(page).toHaveURL(/dashboard\/approvals$/);
   await expect(
-    page.getByRole("main").getByRole("link", { name: /注册与邀请/ }),
-  ).toHaveAttribute(
-    "href",
-    "/dashboard/registration?status=pending_approval#pending-approvals",
-  );
-  await expect(
-    page.getByRole("main").getByRole("link", { name: /租户管理/ }),
-  ).toHaveAttribute("href", "/dashboard/tenants#pending-approvals");
+    page.getByRole("heading", { name: "访问审批", exact: true }),
+  ).toBeVisible();
+  // The filter reuses the same poll, and the approval page returns its own
+  // summary on focus. Neither needs another standalone queue request.
+  expect(polls).toBe(2);
+  approvals.registrations = 3;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(approvalLink(5)).toBeVisible();
+  expect(polls).toBe(2);
+  approvals.registrations = 1;
   approvals.apps["app-2"] = 1;
   approval_apps.push({ id: "app-2", name: "新待审应用" });
   await page.clock.fastForward(30_000);
+  await expect.poll(() => polls).toBe(3);
   await expect(approvalLink(4)).toBeVisible();
-  await expect(
-    page.getByRole("main").getByRole("link", { name: /新待审应用/ }),
-  ).toBeVisible();
   delete approvals.apps["app-2"];
   approval_apps.pop();
-  await page.getByRole("link", { name: /内部应用/ }).click();
+  await page.goto("/dashboard/apps/app-1/members#pending-approvals");
   await expect(page).toHaveURL(/\/members#pending-approvals$/);
   await expect(page.getByText("待审访问申请")).toBeInViewport();
   await page.getByRole("button", { name: "批准", exact: true }).click();
@@ -788,6 +844,25 @@ test("dashboard approval counts refresh and link to the existing review queues",
     "允许 applicant 访问「内部应用」",
   );
   await page.getByRole("dialog").getByRole("button", { name: "确认" }).click();
+  await expect(approvalLink(2)).toBeVisible();
+
+  // A second tab changed the signed-in administrator while this page was open.
+  await page.route(
+    "**/dashboard/pending-approvals",
+    (route) =>
+      route.fulfill({
+        json: {
+          code: 0,
+          data: { approvals, approval_apps, approval_scope: "other:true:0" },
+        },
+      }),
+    { times: 1 },
+  );
+  await page.clock.fastForward(30_000);
+  await expect(
+    page.getByRole("link", { name: "访问审批", exact: true }),
+  ).toBeVisible();
+  await page.reload();
   await expect(approvalLink(2)).toBeVisible();
 
   let loginRequests = 0;
@@ -809,7 +884,8 @@ test("invitation delivery controls whether the email is shown and submitted", as
   page,
 }) => {
   const path = "/dashboard/users/new";
-  const link = "https://sso.example.test/sso/register?token=invitation";
+  const link =
+    "https://sso.example.test/sso/register?entry=enrollment#token=invitation";
   await mock(page, {
     [path]: {
       view: "UserFormView",
@@ -867,11 +943,9 @@ test("invitation delivery controls whether the email is shown and submitted", as
   );
   await exception.check();
   await exceptionReason.fill("临时开户");
-  const submitted = page.waitForRequest((r) => r.method() === "POST");
+  const submitted = waitForPost(page);
   await page.getByRole("button", { name: "创建邀请" }).click();
-  const values = Object.fromEntries(
-    new URLSearchParams((await submitted).postData()!),
-  );
+  const values = (await submitted).postDataJSON();
   expect(values).toEqual({
     delivery: "account_link",
     domain_exception: "true",
@@ -889,7 +963,8 @@ test("app details issue account links scoped to the application", async ({
   page,
 }) => {
   const path = "/dashboard/apps/app-1";
-  const link = "https://sso.example.test/sso/register?token=account-link";
+  const link =
+    "https://sso.example.test/sso/register?entry=enrollment#token=account-link";
   await mock(page, {
     [path]: {
       view: "AppDetailView",
@@ -922,7 +997,7 @@ test("app details issue account links scoped to the application", async ({
     .getByRole("checkbox", { name: "允许此邀请超出域名限制" })
     .check();
   await editor.getByRole("textbox", { name: "域名例外理由" }).fill("临时开户");
-  const submitted = page.waitForRequest((r) => r.method() === "POST");
+  const submitted = waitForPost(page);
   await editor.getByRole("button", { name: "保存更改" }).click();
   const values = new URLSearchParams((await submitted).postData()!);
   expect(Object.fromEntries(values)).toEqual({
@@ -1010,7 +1085,7 @@ test("approval filtering, rejection reasons and owner progress use the expected 
   expect(new URL(page.url()).searchParams.has("page")).toBeFalsy();
   await page.getByRole("button", { name: "拒绝", exact: true }).click();
   await page.getByRole("textbox", { name: "拒绝原因" }).fill("资料需要补充");
-  const rejected = page.waitForRequest((r) => r.method() === "POST");
+  const rejected = waitForPost(page);
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "保存更改", exact: true })
@@ -1032,12 +1107,12 @@ test("approval filtering, rejection reasons and owner progress use the expected 
   await expect(page.getByRole("dialog")).toContainText(
     "确认以成员身份加入「设计组织」",
   );
-  const accepted = page.waitForRequest((r) => r.method() === "POST");
+  const accepted = waitForPost(page);
   await page.getByRole("dialog").getByRole("button", { name: "确认" }).click();
   expect((await accepted).url()).toContain(
     "/account/invitations/invite-1/accept",
   );
-  const continued = page.waitForRequest((r) => r.method() === "POST");
+  const continued = waitForPost(page);
   await page.getByRole("button", { name: "继续办理", exact: true }).click();
   expect((await continued).url()).toContain("/account/enrollments/request-1");
 });
@@ -1180,6 +1255,9 @@ test("members, audit details and account selection render their actions", async 
           app_status: "active",
           system: false,
           page: pageNumber,
+          requests_page: 1,
+          more_requests: false,
+          requests: [],
           total_pages: accessRevoked ? 1 : 2,
           rows: accessRevoked && pageNumber > 1 ? [] : [member],
         },
@@ -1200,7 +1278,7 @@ test("members, audit details and account selection render their actions", async 
     "请填写完整有效的日期和时间。",
   );
   await expiry.fill("2035-01-01T10:00");
-  const granted = page.waitForRequest((r) => r.method() === "POST");
+  const granted = waitForPost(page);
   await page.getByRole("button", { name: "授予访问资格", exact: true }).click();
   const grant = new URLSearchParams((await granted).postData()!);
   expect(grant.get("username")).toBe("another");
@@ -1219,7 +1297,7 @@ test("members, audit details and account selection render their actions", async 
   await members.getByRole("button", { name: "撤销", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("用户名 · member")).toBeVisible();
-  const revoked = page.waitForRequest((r) => r.method() === "POST");
+  const revoked = waitForPost(page);
   await dialog.getByRole("button", { name: "确认" }).click();
   const revocation = new URLSearchParams((await revoked).postData()!);
   expect(revocation.get("user_id")).toBe("user-1");
@@ -1242,7 +1320,7 @@ test("members, audit details and account selection render their actions", async 
   await expect(
     page.getByRole("button", { name: "继续使用 member" }),
   ).toBeVisible();
-  const switched = page.waitForRequest((r) => r.method() === "POST");
+  const switched = waitForPost(page);
   await page.getByRole("button", { name: "登录其他账号" }).click();
   const values = new URLSearchParams((await switched).postData()!);
   expect(values.get("action")).toBe("other");
@@ -1271,6 +1349,7 @@ test("administrator recovery and integration diagnostics expose the intended act
           user_agent: "Test browser",
           ip: "127.0.0.1",
           current: false,
+          app_sessions: [],
           authentication_pending: false,
           created_at: "2026-10-28T08:00:00Z",
           last_seen_at: "2026-10-28T08:00:00Z",
@@ -1307,6 +1386,12 @@ test("administrator recovery and integration diagnostics expose the intended act
         },
       ],
       selected_client: "client-1",
+      diagnostic_tenants: [
+        { id: "personal", name: "Personal", kind: "personal", role: "owner" },
+      ],
+      grant_checks: { verification_uri: "https://issuer.example/device" },
+      token_activity: null,
+      active_sessions: null,
       issuer: "https://issuer.example",
       callback_uri: "https://issuer.example/oauth2/diagnostic/callback",
       checks: [{ code: "test_callback", passed: false }],
@@ -1355,7 +1440,7 @@ test("administrator recovery and integration diagnostics expose the intended act
   await page
     .getByRole("textbox", { name: "处理原因（勿填写密码或恢复码）" })
     .fill("ticket 123");
-  const saving = page.waitForRequest((r) => r.method() === "POST");
+  const saving = waitForPost(page);
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "保存更改", exact: true })
@@ -1413,59 +1498,73 @@ test("administrator recovery and integration diagnostics expose the intended act
   ).toBeVisible();
 });
 
-test("my applications filters authorized cards and opens configured homepages", async ({
+test("applications search on the server, open by guarded POST and edit MFA from detail", async ({
   page,
 }) => {
-  await mock(page, {
-    "/account/applications": {
-      view: "AdmissionView",
-      data: {
-        ...base,
-        username: "member",
-        mfa_enabled: true,
-        rows: [
-          {
-            id: "a",
-            name: "设计协作",
-            code: "design",
-            description: "设计工具",
-            status: "active",
-            homepage_url: "https://design.example.test",
-            logo_url: null,
-            require_mfa: false,
-          },
-          {
-            id: "b",
-            name: "财务",
-            code: "finance",
-            status: null,
-            homepage_url: "https://finance.example.test",
-            logo_url: null,
-          },
-        ],
+  const path = "/account/applications";
+  const app = {
+    id: "a",
+    name: "设计协作",
+    code: "design",
+    status: "active",
+    has_space: true,
+    entry_host: "design.example.test",
+    spaces: [],
+    require_mfa: false,
+  };
+  const finance = {
+    id: "b",
+    name: "财务",
+    code: "finance",
+    status: null,
+    spaces: [],
+  };
+  await mock(page, {});
+  await page.route(/\/account\/applications(?:\?|$)/, (route) => {
+    const req = route.request();
+    if (!req.headers().accept?.includes("application/json"))
+      return route.continue();
+    const p = new URL(req.url()).searchParams;
+    expect(p.has("portal_version")).toBe(false);
+    const q = (p.get("q") || "").toLowerCase();
+    return route.fulfill({
+      json: {
+        view: "AdmissionView",
+        data: {
+          ...base,
+          mfa_enabled: true,
+          observed_at: new Date().toISOString(),
+          page: 1,
+          has_next: false,
+          categories: [],
+          selected_app: p.get("app") === "a" ? app : null,
+          rows: [app, finance].filter((item) => item.code.includes(q)),
+        },
       },
-    },
+    });
   });
-  await page.goto("/account/applications");
-  const open = page.getByRole("link", { name: "打开应用", exact: true });
+  await page.goto(path);
+  const open = page.getByRole("button", { name: "打开应用", exact: true });
   await expect(open).toHaveCount(1);
-  await expect(open).toHaveAttribute("href", "https://design.example.test");
-  await expect(open).toHaveAttribute("rel", "noopener noreferrer");
-  const submitted = page.waitForRequest(
-    (r) =>
-      r.method() === "POST" && r.url().endsWith("/account/applications/a/mfa"),
+  const form = page.locator('form[action="/account/applications/a/open"]');
+  await expect(form).toHaveAttribute("method", "post");
+  await expect(form).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(form.locator('input[name="csrf_token"]')).toHaveValue(
+    "csrf-test",
   );
+  await page.getByLabel("搜索应用").fill("finance");
+  await expect(open).toHaveCount(0);
+  await expect(page.getByText("财务", { exact: true })).toBeVisible();
+  await page.getByLabel("搜索应用").fill("DESIGN");
+  await expect(open).toHaveCount(1);
+  await page.getByRole("button", { name: "应用详情", exact: true }).click();
+  const submitted = waitForPost(page, "/account/applications/a/mfa");
   await page
     .getByRole("button", { name: "开启此应用的 MFA", exact: true })
     .click();
   expect(
     Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
   ).toMatchObject({ action: "enable_mfa", csrf_token: "csrf-test" });
-  await page.getByLabel("搜索应用").fill("finance");
-  await expect(open).toHaveCount(0);
-  await expect(page.getByText("暂无可用应用")).toBeVisible();
-  await page.getByLabel("搜索应用").fill("DESIGN");
-  await expect(open).toHaveCount(1);
 });
 
 test("permission assignment checks dependencies and submits explicit application grants", async ({
@@ -1537,10 +1636,7 @@ test("permission assignment checks dependencies and submits explicit application
           },
         }),
   );
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: pending, resolve: release } = Promise.withResolvers<void>();
   await page.route("**/dashboard/admins/admin-1/permissions", async (route) => {
     await pending;
     await route.fulfill({ json: { code: 0 } });
@@ -1600,11 +1696,7 @@ test("permission assignment checks dependencies and submits explicit application
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await refreshed;
   await page.getByRole("button", { name: "预览权限变更" }).click();
-  const submitted = page.waitForRequest(
-    (r) =>
-      r.method() === "POST" &&
-      r.url().endsWith("/dashboard/admins/admin-1/permissions"),
-  );
+  const submitted = waitForPost(page, "/dashboard/admins/admin-1/permissions");
   await page.getByRole("button", { name: "确认保存" }).click();
   await expect(
     page.getByRole("checkbox", {
@@ -1647,6 +1739,9 @@ test("organization invitations require a selection and submit only the user ID a
     [path]: {
       view: "TenantDetailView",
       data: {
+        email_invitations: [],
+        email_page: 1,
+        email_total_pages: 0,
         ...base,
         tenant: {
           id: "org",
@@ -1686,9 +1781,7 @@ test("organization invitations require a selection and submit only the user ID a
   await page.getByRole("option", { name: "alice" }).click();
   const sent = page.waitForRequest((r) => r.url().endsWith("/org/invitations"));
   await submit.click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await sent).postData()!)),
-  ).toEqual({
+  expect((await sent).postDataJSON()).toEqual({
     user_id: "u1",
     role: "member",
     csrf_token: "csrf-test",
@@ -1748,15 +1841,13 @@ test("administrator roles require a searched user and expose removal as an actio
     .click();
   await expect(page.getByRole("option", { name: "移除管理员" })).toHaveCount(0);
   await page.getByRole("option", { name: "普通管理员", exact: true }).click();
-  const submitted = page.waitForRequest(
-    (request) =>
-      request.method() === "POST" &&
-      new URL(request.url()).pathname === "/dashboard/admins",
-  );
+  const submitted = waitForPost(page, "/dashboard/admins");
   await page.getByRole("button", { name: "保存更改", exact: true }).click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toEqual({ user_id: "user-2", role: "admin", csrf_token: "csrf-test" });
+  expect((await submitted).postDataJSON()).toEqual({
+    user_id: "user-2",
+    role: "admin",
+    csrf_token: "csrf-test",
+  });
   await expect(
     page.getByRole("combobox", { name: "搜索并选择用户" }),
   ).toHaveValue("");
@@ -1773,10 +1864,6 @@ test("administrator roles require a searched user and expose removal as an actio
     .click();
   await page.getByRole("option", { name: "超级管理员", exact: true }).click();
   await expect(page).toHaveURL(/role=super_admin/);
-  await page.screenshot({
-    path: "test-results/admin-roles.png",
-    fullPage: true,
-  });
 });
 
 test("provider presets remain editable and switching clears protocol settings while preserving credentials", async ({
@@ -1812,10 +1899,6 @@ test("provider presets remain editable and switching clears protocol settings wh
   await expect(
     page.getByRole("checkbox", { name: "启用此身份提供方" }),
   ).toHaveAccessibleDescription(/草稿/);
-  await page.screenshot({
-    path: "test-results/provider-simple.png",
-    fullPage: true,
-  });
   await page
     .getByRole("button", { name: "可选与高级配置", exact: true })
     .click();
@@ -1878,19 +1961,9 @@ test("provider presets remain editable and switching clears protocol settings wh
   await page
     .getByLabel("授权端点", { exact: true })
     .fill("https://gitlab.example.test/oauth/authorize");
-  await page.screenshot({
-    path: "test-results/provider-preset.png",
-    fullPage: true,
-  });
-  const submitted = page.waitForRequest(
-    (request) =>
-      request.method() === "POST" &&
-      new URL(request.url()).pathname === "/dashboard/providers/new",
-  );
+  const submitted = waitForPost(page, "/dashboard/providers/new");
   await page.getByRole("button", { name: "保存更改", exact: true }).click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toMatchObject({
+  expect((await submitted).postDataJSON()).toMatchObject({
     code: "gitlab",
     kind: "oidc",
     name: "公司 GitLab",
@@ -1908,7 +1981,8 @@ test("group invitations use the shared delivery form and explain automatic membe
   page,
 }) => {
   const path = "/dashboard/groups/engineering";
-  const link = "https://sso.example.test/sso/register?token=group";
+  const link =
+    "https://sso.example.test/sso/register?entry=enrollment#token=group";
   await mock(page, {
     [path]: {
       view: "AccessGroupDetailView",
@@ -1926,6 +2000,7 @@ test("group invitations use the shared delivery form and explain automatic membe
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         ...base,
         mode: "invite_only",
         status: "ready",
@@ -1949,13 +2024,9 @@ test("group invitations use the shared delivery form and explain automatic membe
   await dialog.getByRole("combobox", { name: "交付方式" }).click();
   await page.getByRole("option", { name: "手动分享链接（指定邮箱）" }).click();
   await dialog.getByLabel("邀请邮箱").fill("new@example.test");
-  const submitted = page.waitForRequest(
-    (r) => r.method() === "POST" && r.url().endsWith("/dashboard/invitations"),
-  );
+  const submitted = waitForPost(page, "/dashboard/invitations");
   await dialog.getByRole("button", { name: "创建邀请" }).click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toEqual({
+  expect((await submitted).postDataJSON()).toEqual({
     group: "engineering",
     delivery: "manual",
     email: "new@example.test",
@@ -1977,6 +2048,7 @@ test("group membership changes preview the remaining access before committing", 
   const path = "/dashboard/groups/engineering";
   let revision = 1;
   let reason = "转岗";
+  let incomplete = true;
   await mock(page, {});
   await page.route("**" + path, async (route) => {
     const request = route.request();
@@ -2010,7 +2082,12 @@ test("group membership changes preview the remaining access before committing", 
       return route.fulfill({
         json: {
           code: 0,
-          data: { preview_digest: "disable", revoked_invitations: 2 },
+          data: {
+            preview_digest: "disable",
+            revoked_invitations: 2,
+            before: [],
+            after: [],
+          },
         },
       });
     }
@@ -2025,7 +2102,14 @@ test("group membership changes preview the remaining access before committing", 
       return route.fulfill({
         json: {
           code: 0,
-          data: { preview_digest: "preview", before, after: before },
+          data: incomplete
+            ? { preview_digest: "incomplete" }
+            : {
+                preview_digest: "preview",
+                before,
+                after: before,
+                revoked_invitations: 0,
+              },
         },
       });
     }
@@ -2038,6 +2122,10 @@ test("group membership changes preview the remaining access before committing", 
   const preview = page.getByRole("button", { name: "预览变更" });
   await remove.click();
   await page.getByLabel("备注（选填）").fill(reason);
+  await preview.click();
+  await expect(page.getByRole("alert")).toContainText("服务响应异常");
+  await expect(page.getByRole("button", { name: "确认变更" })).toHaveCount(0);
+  incomplete = false;
   await preview.click();
   await expect(page.getByText("备注 · 转岗")).toBeVisible();
   await page.getByRole("button", { name: "取消" }).click();
@@ -2052,4 +2140,57 @@ test("group membership changes preview the remaining access before committing", 
   await page.getByRole("button", { name: "停用", exact: true }).click();
   await preview.click();
   await expect(page.getByText(/将撤销 2 份未完成的邀请/)).toBeVisible();
+});
+
+test("group candidates are queried only for an open picker and a current term", async ({
+  page,
+}) => {
+  const path = "/dashboard/groups/team";
+  await mock(page, {
+    [path]: {
+      view: "AccessGroupDetailView",
+      data: {
+        ...base,
+        id: "team",
+        name: "Team",
+        status: "active",
+        rows: [],
+        page: 1,
+        total_pages: 1,
+        revision: 1,
+      },
+    },
+  });
+  const queries: string[] = [];
+  const pending = Promise.withResolvers<void>();
+  await page.route("**" + path + "/candidates?*", async (route) => {
+    const q = new URL(route.request().url()).searchParams.get("q")!;
+    queries.push(q);
+    if (q === "older") await pending.promise;
+    await route.fulfill({
+      json: { code: 0, data: { options: [{ id: q, name: q }] } },
+    });
+  });
+  await page.clock.install();
+  await page.goto(path);
+  await page.getByRole("button", { name: "添加成员" }).click();
+  const picker = page.getByRole("combobox", { name: "选择成员" });
+  await expect(picker).toBeVisible();
+  await page.clock.fastForward(500);
+  expect(queries).toEqual([]);
+  await picker.fill("older");
+  await page.clock.fastForward(300);
+  await expect.poll(() => queries).toEqual(["older"]);
+  try {
+    await picker.fill("ne");
+    await picker.fill("newest");
+    await page.clock.fastForward(300);
+    await expect(page.getByRole("option", { name: "newest" })).toBeVisible();
+  } finally {
+    pending.resolve();
+  }
+  await page.getByRole("option", { name: "newest" }).click();
+  await page.clock.fastForward(500);
+  await expect(page.getByRole("button", { name: "预览变更" })).toBeEnabled();
+  expect(queries).toEqual(["older", "newest"]);
 });

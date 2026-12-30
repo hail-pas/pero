@@ -1,4 +1,5 @@
-use super::{dto::AccountLayout, security::AccountContext};
+use super::security::AccountContext;
+use crate::web::navigation::UserLayout;
 use crate::{service::ManagementError, state::app::AppState, web::util};
 use axum::{
     Form,
@@ -6,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement};
+use sea_orm::{ConnectionTrait, FromQueryResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 enum Target {
     Invitation,
+    Tenant,
     Request,
     Application,
     Sessions,
@@ -27,7 +29,6 @@ enum Target {
 // Domain separation also binds the confirmation to the account session and cursor.
 fn snapshot_key(state: &AppState, session: Uuid, id: Uuid) -> String {
     pero_utils::crypto::hmac_sha256(
-        // Older confirmations cannot prove visibility during the upgrade window.
         format!("inbox/read/v2/{session}/{id}").as_bytes(),
         state
             .config
@@ -106,17 +107,13 @@ pub async fn list(
     };
     let sql = format!(
         "SELECT id,kind,app_name,tenant_name,current,created_at,deadline,read_at IS NULL AS unread,
-                COALESCE(event_id,app_id) AS target_id, {snapshot} AS snapshot
+                CASE WHEN kind='tenant_app_suggested' THEN tenant_id ELSE COALESCE(event_id,app_id) END AS target_id, {snapshot} AS snapshot
          FROM account_messages WHERE user_id=$1 AND {folder} {unread} {cursor}
          ORDER BY {order} LIMIT 21"
     );
-    let mut rows = match Message::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        values,
-    ))
-    .all(&state.db)
-    .await
+    let mut rows = match Message::find_by_statement(crate::db::pg(sql, values))
+        .all(&state.db)
+        .await
     {
         Ok(rows) => rows,
         Err(e) => return util::dependency_error(e),
@@ -143,6 +140,7 @@ pub async fn list(
     for row in &mut rows {
         row.target = match row.kind.as_str() {
             "tenant_invitation" => Some(Target::Invitation),
+            "tenant_app_suggested" => Some(Target::Tenant),
             "app_request_approved"
             | "app_request_rejected"
             | "tenant_app_approved"
@@ -167,7 +165,7 @@ pub async fn list(
         }
         row.unread &= row.current;
     }
-    let layout = match AccountLayout::from_user(&state.db, &account.user).await {
+    let layout = match UserLayout::from_user(&state.db, &account.user).await {
         Ok(layout) => layout,
         Err(e) => return util::dependency_error(e),
     };
@@ -177,13 +175,6 @@ pub async fn list(
         json!({ "layout":layout,"csrf_token":csrf_token,"rows":rows,"more":more,"archived":filter.archived,"unread":filter.unread,"snapshot":snapshot }),
         jar,
     )
-}
-
-pub async fn summary(state: State<AppState>, jar: CookieJar) -> Response {
-    match crate::web::session::extract_browser_account(&state, &jar).await {
-        Ok(account) => unread_count(state, crate::web::session::BrowserAccount(account)).await,
-        Err(status) => status.into_response(),
-    }
 }
 
 pub(super) async fn unread_count(
@@ -199,24 +190,21 @@ pub(super) async fn unread_count(
     let sql = "SELECT count(*) AS total FROM account_messages WHERE user_id=$1 AND read_at IS NULL AND current";
     let result = state
         .db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            [user.into()],
-        ))
+        .query_one_raw(crate::db::pg(sql, [user.into()]))
         .await;
     match result.and_then(|row| {
         row.ok_or(sea_orm::DbErr::RecordNotFound("message count".into()))?
             .try_get::<i64>("", "total")
     }) {
         Ok(total) => pero_api_axum::json_ok_with_data(
-            json!({"unread_count":total,"inbox_scope": AccountLayout::inbox_scope(user)}),
+            json!({"unread_count":total,"inbox_scope": UserLayout::inbox_scope(user)}),
         ),
         Err(e) => util::dependency_error(e),
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Update {
     csrf_token: String,
     action: String,
@@ -230,56 +218,54 @@ pub async fn update(
     account: AccountContext,
     Form(f): Form<Update>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     let mut values = vec![account.user.id.into(), f.id.into()];
-    let bulk = matches!(f.action.as_str(), "read_all" | "read_snapshot");
+    let bulk = f.action == "read_snapshot";
     let sql = match f.action.as_str() {
-        "read_all" | "read_snapshot" => {
-            let snapshot = if let Some(encoded) = f.snapshot {
-                let key = snapshot_key(&state, account.session.id, f.id);
-                match pero_utils::crypto::decode_signed_json::<Snapshot>(&encoded, key.as_bytes()) {
-                    Ok(s) if s.expires > time::OffsetDateTime::now_utc().unix_timestamp() => {
-                        Some(s.visible)
-                    }
-                    _ => {
-                        return util::management_response(Err(ManagementError::Invalid(
-                            "invalid_request",
-                        )));
-                    }
-                }
-            } else if f.action == "read_all" {
-                None
-            } else {
+        "read_snapshot" => {
+            let key = snapshot_key(&state, account.session.id, f.id);
+            let Some(snapshot) = f
+                .snapshot
+                .as_deref()
+                .and_then(|signed| {
+                    pero_utils::crypto::decode_signed_json::<Snapshot>(signed, key.as_bytes()).ok()
+                })
+                .filter(|s| s.expires > time::OffsetDateTime::now_utc().unix_timestamp())
+            else {
                 return util::management_response(Err(ManagementError::Invalid("invalid_request")));
             };
-            values.push(snapshot.into());
+            values.push(snapshot.visible.into());
             // Parse the transaction list once, even for generic prepared plans.
             "WITH confirmation AS MATERIALIZED (SELECT $3::text::pg_snapshot AS snap)
              UPDATE inbox_messages m SET read_at=now() FROM account_messages visible, confirmation c
              WHERE m.id=visible.id AND m.user_id=$1 AND visible.user_id=$1
                AND m.id<=$2 AND m.read_at IS NULL AND visible.read_at IS NULL AND visible.current
-               AND (c.snap IS NULL OR m.published_xid IS NULL OR pg_visible_in_snapshot(m.published_xid,c.snap))
+               AND pg_visible_in_snapshot(m.published_xid,c.snap)
                AND CASE
-                   WHEN c.snap IS NULL THEN true
+                   WHEN m.kind='tenant_app_suggested' THEN EXISTS (
+                       SELECT 1 FROM tenant_members tm JOIN tenants t ON t.id=tm.tenant_id
+                       JOIN apps a ON a.id=m.app_id WHERE tm.tenant_id=m.tenant_id AND tm.user_id=$1
+                       AND pg_visible_in_snapshot(tm.active_since_xid,c.snap)
+                       AND pg_visible_in_snapshot(t.inbox_visible_xid,c.snap)
+                       AND pg_visible_in_snapshot(a.inbox_visible_xid,c.snap)
+                   )
                    WHEN m.kind IN ('tenant_app_approved','tenant_app_rejected') THEN EXISTS (
                        SELECT 1 FROM tenant_members tm WHERE tm.tenant_id=m.tenant_id AND tm.user_id=$1
-                       AND (tm.active_since_xid IS NULL OR pg_visible_in_snapshot(tm.active_since_xid,c.snap))
+                       AND pg_visible_in_snapshot(tm.active_since_xid,c.snap)
                    )
                    WHEN m.kind='tenant_invitation' THEN EXISTS (
                        SELECT 1 FROM tenants t WHERE t.id=m.tenant_id
-                       AND (t.inbox_visible_xid IS NULL OR pg_visible_in_snapshot(t.inbox_visible_xid,c.snap))
+                       AND pg_visible_in_snapshot(t.inbox_visible_xid,c.snap)
                    )
                    WHEN m.kind='app_access_expiring' THEN EXISTS (
                        SELECT 1 FROM user_app_access u JOIN apps a ON a.id=u.app_id
                        WHERE u.user_id=$1 AND u.app_id=m.app_id
-                       AND (a.inbox_visible_xid IS NULL OR pg_visible_in_snapshot(a.inbox_visible_xid,c.snap))
-                       AND (u.inbox_visible_xid IS NULL OR pg_visible_in_snapshot(u.inbox_visible_xid,c.snap))
+                       AND pg_visible_in_snapshot(a.inbox_visible_xid,c.snap)
+                       AND pg_visible_in_snapshot(u.inbox_visible_xid,c.snap)
                    )
                    ELSE true END"
         }
-        "read" | "archive" | "restore" => {
+        "read" | "archive" | "restore" if f.snapshot.is_none() => {
             values.push(f.action.clone().into());
             "UPDATE inbox_messages SET read_at=COALESCE(read_at,now()),
              archived_at=CASE $3 WHEN 'archive' THEN COALESCE(archived_at,now()) WHEN 'restore' THEN NULL ELSE archived_at END
@@ -287,15 +273,7 @@ pub async fn update(
         }
         _ => return util::management_response(Err(ManagementError::Invalid("invalid_request"))),
     };
-    match state
-        .db
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            values,
-        ))
-        .await
-    {
+    match state.db.execute_raw(crate::db::pg(sql, values)).await {
         Ok(r) if r.rows_affected() == 0 && !bulk => {
             util::management_response(Err(ManagementError::Invalid("not_found")))
         }

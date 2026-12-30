@@ -1,3 +1,4 @@
+import { securityFields } from "./view-fixtures";
 import { test, expect } from "@playwright/test";
 
 for (const allowed of [true, false]) {
@@ -28,6 +29,7 @@ for (const allowed of [true, false]) {
                   layout: layout(),
                   csrf_token: "csrf",
                   providers: [],
+                  ...securityFields,
                   codes: [],
                 },
               },
@@ -116,6 +118,7 @@ test("permission refresh preserves one-time MFA recovery codes", async ({
             },
           },
           csrf_token: "csrf",
+          ...securityFields,
           codes: ["one-time-recovery-code"],
           redirect: "/account/profile",
         },
@@ -128,4 +131,82 @@ test("permission refresh preserves one-time MFA recovery codes", async ({
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByText("one-time-recovery-code")).toBeVisible();
   expect(requests).toBe(beforeFocus);
+});
+
+test("approval polls cannot carry a count or a late response across sessions", async ({
+  page,
+}) => {
+  const path = "/dashboard/apps";
+  let session = 1;
+  const old = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const next = Promise.withResolvers<void>();
+  let requests = 0;
+  await page.clock.install();
+  await page.route("**/dashboard/apps**", (route) => {
+    if (!route.request().headers().accept?.includes("application/json"))
+      return route.continue();
+    return route.fulfill({
+      json: {
+        view: "AppListView",
+        data: {
+          apps: [],
+          page: 1,
+          total_pages: 1,
+          csrf_token: "session-" + session,
+          layout: {
+            inbox_scope: "operator",
+            user_name: "Operator",
+            can_access_dashboard: true,
+            has_visible_apps: true,
+            admin_access: {
+              super_admin: true,
+              revision: 0,
+              global_permissions: [],
+              app_grants: {},
+            },
+          },
+        },
+      },
+    });
+  });
+  await page.route("**/account/messages/summary", (route) =>
+    route.fulfill({
+      json: { code: 0, data: { inbox_scope: "operator", unread_count: 0 } },
+    }),
+  );
+  await page.route("**/dashboard/pending-approvals", async (route) => {
+    const index = ++requests;
+    if (index === 2) {
+      held.resolve();
+      await old.promise;
+    }
+    if (index === 3) await next.promise;
+    await route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          approval_scope: "operator:true:0",
+          approval_apps: [],
+          approvals: { registrations: index, tenants: 0, apps: {} },
+        },
+      },
+    });
+  });
+  await page.goto(path);
+  const approvalLink = page.locator('a[href="/dashboard/approvals"]').first();
+  await expect(approvalLink).toHaveAccessibleName(/待审批 1 项/);
+  await page.clock.fastForward(30_000);
+  await held.promise;
+  try {
+    session++;
+    await page.getByRole("button", { name: "待办应用" }).click();
+    await expect.poll(() => requests).toBe(3);
+    old.resolve();
+    await expect(approvalLink).toHaveAccessibleName("访问审批");
+  } finally {
+    old.resolve();
+    next.resolve();
+  }
+  await expect(approvalLink).toHaveAccessibleName(/待审批 3 项/);
 });

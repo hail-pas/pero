@@ -8,7 +8,7 @@ use crate::db::entity::{sso_sessions, users};
 use crate::state::app::AppState;
 use crate::state::session::SsoSession;
 
-/// The security gate shares a single database read with GET handlers.
+/// Share the gate's lookup for this request. Mutations recheck under lock.
 /// Recovery credentials still have to pass the primary-account check.
 #[derive(Clone)]
 pub(super) struct BrowserAccount(pub(super) Option<(sso_sessions::Model, users::Model)>);

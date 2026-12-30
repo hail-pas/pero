@@ -1,16 +1,17 @@
 use crate::{
-    db::entity::{apps, oauth_clients, refresh_tokens, sso_sessions, user_app_access},
-    service::token_status::{self, ActiveAccess},
+    db::entity::{apps, oauth_clients, user_app_access},
+    service::{
+        oauth2::{
+            token,
+            token_status::{self, ActiveAccess, RefreshUse},
+        },
+        organizations::tenant_context,
+    },
     state::app::AppState,
 };
-use axum::{
-    Form,
-    extract::State,
-    response::{IntoResponse, Response},
-};
-use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
+use axum::{Form, extract::State};
+use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
 use serde::Deserialize;
-use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub struct Input {
@@ -19,53 +20,23 @@ pub struct Input {
     client_id: String,
     client_secret: Option<String>,
 }
-fn json(value: serde_json::Value) -> Response {
-    (
-        [
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-            (axum::http::header::PRAGMA, "no-cache"),
-        ],
-        axum::Json(value),
-    )
-        .into_response()
-}
-async fn refresh(
-    db: &DatabaseTransaction,
-    token: &str,
-    client: &oauth_clients::Model,
-) -> Result<Option<refresh_tokens::Model>, sea_orm::DbErr> {
-    refresh_tokens::Entity::find()
-        .filter(refresh_tokens::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(token)))
-        .filter(refresh_tokens::Column::ClientId.eq(client.id))
-        .filter(refresh_tokens::Column::AppId.eq(client.app_id))
-        .one(db)
-        .await
-}
-
-// Introspection and revocation require the same live RP-to-SSO binding.
-async fn refresh_session(
-    db: &DatabaseTransaction,
-    client: &oauth_clients::Model,
-    token: &refresh_tokens::Model,
-    idle_ttl: u64,
-) -> Result<Option<Uuid>, sea_orm::DbErr> {
-    let Some(sid) = token.client_session_id else {
-        return Ok(None);
-    };
-    let session = crate::service::app_session::active_session_query(
-        client,
-        token.user_id,
-        sid,
-        token.tenant_id,
-        idle_ttl,
-    )
-    .filter(sso_sessions::Column::Id.eq(token.session_id))
-    .select_only()
-    .column(sso_sessions::Column::Id)
-    .into_tuple::<Uuid>()
-    .one(db)
-    .await?;
-    Ok(session.map(|_| sid))
+impl Input {
+    async fn authenticate(
+        self,
+        state: &AppState,
+        headers: &axum::http::HeaderMap,
+        source: pero_api_axum::extractor::ClientIp,
+    ) -> super::ApiResult<(DatabaseTransaction, oauth_clients::Model, String)> {
+        let (db, client) = super::client_auth::authenticate(
+            state,
+            headers,
+            self.client_id,
+            self.client_secret,
+            &source.for_rate_limit(),
+        )
+        .await?;
+        Ok((db, client, self.token))
+    }
 }
 
 pub async fn introspect(
@@ -73,31 +44,17 @@ pub async fn introspect(
     source: pero_api_axum::extractor::ClientIp,
     headers: axum::http::HeaderMap,
     Form(input): Form<Input>,
-) -> Response {
-    let (txn, client) = match super::client_auth::authenticate(
-        &state,
-        &headers,
-        input.client_id,
-        input.client_secret,
-        &source.for_rate_limit(),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
-    };
+) -> super::ApiResult<axum::Json<serde_json::Value>> {
+    let (txn, client, token) = input.authenticate(&state, &headers, source).await?;
     // Public clients cannot inspect tokens: possession of client_id is not authentication.
     if client.r#type != crate::db::enums::OauthClientType::Confidential {
-        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        return Err(axum::http::StatusCode::UNAUTHORIZED.into());
     }
-    match inspect(&txn, &state.config, &input.token, &client).await {
-        Ok(v) => match txn.commit().await {
-            Ok(()) => json(v),
-            Err(e) => crate::web::util::dependency_error(e),
-        },
-        Err(e) => crate::web::util::dependency_error(e),
-    }
+    let result = inspect(&txn, &state.config, &token, &client).await?;
+    txn.commit().await?;
+    Ok(axum::Json(result))
 }
+
 async fn inspect(
     db: &DatabaseTransaction,
     config: &crate::config::AppConfig,
@@ -105,8 +62,7 @@ async fn inspect(
     client: &oauth_clients::Model,
 ) -> Result<serde_json::Value, sea_orm::DbErr> {
     if let Some(c) =
-        crate::service::token::client_credentials::inspect(db, &config.oidc.issuer, token, client)
-            .await?
+        token::client_credentials::inspect(db, &config.oidc.issuer, token, client).await?
     {
         return Ok(
             serde_json::json!({"active":true,"token_type":"Bearer","principal_type":"service",
@@ -116,34 +72,20 @@ async fn inspect(
     if client.purpose == "service" {
         return Ok(serde_json::json!({"active":false}));
     }
-    if let Some(ActiveAccess {
-        claims,
-        user,
-        client: owner,
-        device_session,
-        sso_session_id,
-        mfa_verified_at,
-        tenant,
-        ..
-    }) = token_status::active_access_in(db, config, token).await?
-        && (owner.id == client.id
-            || owner.app_id == client.app_id
-                && owner.r#type == crate::db::enums::OauthClientType::Public)
+    // A confidential backend may inspect its own tokens and those issued to
+    // the same application's native/public clients. Only then record activity.
+    if let Some(access) = token_status::active_access_in(db, config, token).await?
+        && (access.client_id == client.id || access.app_id == client.app_id && access.public_client)
     {
-        if device_session {
-            crate::db::helper::session::touch_last_seen_after(
-                db,
-                sso_session_id,
-                config.sso.session_touch_interval_seconds,
-            )
-            .await?;
-        }
-        // A confidential backend may validate its own app's native/public access tokens.
-        // Public callers, other apps and sibling confidential clients remain isolated.
-        let is_superadmin = crate::service::security::role(db, user.id)
-            .await?
-            .as_deref()
-            == Some("super_admin");
+        access.touch_device(db, &config.sso).await?;
+        let ActiveAccess {
+            claims,
+            user,
+            is_superadmin,
+            mfa_verified_at,
+            tenant,
+            ..
+        } = access;
         let scopes = claims
             .scope
             .split_whitespace()
@@ -151,7 +93,7 @@ async fn inspect(
             .collect::<Vec<_>>();
         let mfa_verified = mfa_verified_at.is_some();
         let mut response = serde_json::json!({
-            "active":true,"client_id":owner.identifier,"sub":claims.sub,"scope":claims.scope,
+            "active":true,"client_id":claims.aud,"sub":claims.sub,"scope":claims.scope,
             "exp":claims.exp,"iat":claims.iat,"iss":claims.iss,"aud":claims.aud,"sid":claims.sid,"token_type":"Bearer",
             "is_superadmin":is_superadmin,"mfa_verified":mfa_verified,
             "mfa_verified_at": mfa_verified_at.map(time::OffsetDateTime::unix_timestamp),
@@ -161,62 +103,34 @@ async fn inspect(
         if let Some(context) = tenant {
             response["membership_role"] = serde_json::json!(context.membership_role);
         }
-        let profile = serde_json::to_value(crate::service::scope::user_claims(&user, &scopes))
-            .expect("user claims contain only JSON primitives");
-        response
-            .as_object_mut()
-            .unwrap()
-            .extend(profile.as_object().unwrap().clone());
+        let profile =
+            serde_json::to_value(crate::service::oauth2::scope::user_claims(&user, &scopes))
+                .expect("user claims contain only JSON primitives");
+        if let serde_json::Value::Object(fields) = profile {
+            response
+                .as_object_mut()
+                .expect("response object")
+                .extend(fields);
+        }
         return Ok(response);
     }
-    let Some(rt) = refresh(db, token, client).await? else {
+    let Some(rt) = token_status::live_refresh(
+        db,
+        client,
+        token,
+        config.sso.session_idle_ttl_seconds,
+        RefreshUse::Inspect,
+    )
+    .await?
+    else {
         return Ok(serde_json::json!({"active":false}));
     };
-    let now = time::OffsetDateTime::now_utc();
-    if rt.revoked_at.is_some()
-        || rt.expires_at <= now
-        || !crate::service::scope::allowed(&rt.scopes, &client.scopes)
-        || crate::service::access::active_app_access(db, rt.user_id, client.app_id)
-            .await?
-            .is_none()
-    {
-        return Ok(serde_json::json!({"active":false}));
-    }
-    let mut tenant_context = None;
-    if let Some(id) = rt.tenant_id {
-        let Some(ctx) =
-            crate::service::tenant_context::active(db, rt.user_id, client.app_id, id).await?
-        else {
-            return Ok(serde_json::json!({"active":false}));
-        };
-        if Some(ctx.tenant_version) != rt.tenant_version
-            || Some(ctx.tenant_member_version) != rt.tenant_member_version
-        {
-            return Ok(serde_json::json!({"active":false}));
-        }
-        tenant_context = Some(ctx);
-    } else {
-        let app = apps::Entity::find_by_id(client.app_id).one(db).await?;
-        if !app.is_some_and(|a| a.system) {
-            return Ok(serde_json::json!({"active":false}));
-        }
-    }
-    if refresh_session(db, client, &rt, config.sso.session_idle_ttl_seconds)
-        .await?
-        .is_none()
-    {
-        return Ok(serde_json::json!({"active":false}));
-    }
-    let user = crate::db::entity::users::Entity::find_by_id(rt.user_id)
-        .one(db)
-        .await?;
-    if !user
-        .is_some_and(|u| u.deleted_at.is_none() && u.status == crate::db::enums::UserStatus::Active)
-    {
-        return Ok(serde_json::json!({"active":false}));
-    }
-    let mut response = serde_json::json!({"active":true,"client_id":client.identifier,"sub":rt.user_id,"scope":rt.scopes.join(" "),"exp":rt.expires_at.unix_timestamp(),"iat":rt.created_at.unix_timestamp(),"tenant_id":rt.tenant_id});
-    if let Some(context) = tenant_context {
+    let mut response = serde_json::json!({
+        "active": true, "client_id": client.identifier, "sub": rt.user_id,
+        "scope": rt.scopes.join(" "), "exp": rt.expires_at.unix_timestamp(),
+        "iat": rt.created_at.unix_timestamp(), "tenant_id": rt.tenant.as_ref().map(|ctx| ctx.tenant_id)
+    });
+    if let Some(context) = rt.tenant {
         response["tenant_kind"] = serde_json::json!(context.tenant_kind);
         response["membership_role"] = serde_json::json!(context.membership_role);
     }
@@ -227,103 +141,63 @@ pub async fn revoke(
     source: pero_api_axum::extractor::ClientIp,
     headers: axum::http::HeaderMap,
     Form(input): Form<Input>,
-) -> Response {
-    let (txn, client) = match super::client_auth::authenticate(
-        &state,
-        &headers,
-        input.client_id,
-        input.client_secret,
-        &source.for_rate_limit(),
+) -> super::ApiResult<axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let (txn, client, token) = input.authenticate(&state, &headers, source).await?;
+    if client.purpose == "service" {
+        token::client_credentials::revoke(&txn, &state.config.oidc.issuer, &token, &client).await?;
+        txn.commit().await?;
+        return Ok(StatusCode::OK);
+    }
+    let target = if let Some(rt) = token_status::live_refresh(
+        &txn,
+        &client,
+        &token,
+        state.config.sso.session_idle_ttl_seconds,
+        RefreshUse::Revoke,
     )
-    .await
+    .await?
     {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Some((rt.user_id, rt.client_session_id, rt.tenant))
+    } else {
+        token_status::active_access_in(&txn, &state.config, &token)
+            .await?
+            .filter(|access| access.client_id == client.id)
+            .map(|access| (access.user.id, access.client_session_id, access.tenant))
     };
-    let result = async {
-        if client.purpose == "service" {
-            crate::service::token::client_credentials::revoke(
-                &txn,
-                &state.config.oidc.issuer,
-                &input.token,
-                &client,
-            )
+    if let Some((user, sid, context)) = target {
+        let tenant = context.as_ref().map(|ctx| ctx.tenant_id);
+        // Client policy is already locked by authenticate. Follow issuance's app/access order.
+        apps::Entity::find_by_id(client.app_id)
+            .lock_shared()
+            .one(&txn)
             .await?;
-            return txn.commit().await;
+        user_app_access::Entity::find_by_id((user, client.app_id))
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        if !tenant_context::lock_context(&txn, user, tenant).await?
+            || !tenant_context::grant_context_is_current(
+                &txn,
+                user,
+                client.app_id,
+                tenant,
+                context.as_ref().map(|ctx| ctx.tenant_version),
+                context.as_ref().map(|ctx| ctx.tenant_member_version),
+            )
+            .await?
+        {
+            return Ok(StatusCode::OK);
         }
-        let target = if let Some(rt) = refresh(&txn, &input.token, &client).await? {
-            if rt.expires_at <= time::OffsetDateTime::now_utc()
-                || rt.revoked_at.is_some() && rt.revoke_reason.as_deref() != Some("rotation")
-            {
-                None
-            } else {
-                refresh_session(
-                    &txn,
-                    &client,
-                    &rt,
-                    state.config.sso.session_idle_ttl_seconds,
-                )
-                .await?
-                .map(|sid| {
-                    (
-                        rt.user_id,
-                        sid,
-                        rt.tenant_id,
-                        rt.tenant_version,
-                        rt.tenant_member_version,
-                    )
-                })
-            }
-        } else {
-            token_status::active_access_in(&txn, &state.config, &input.token)
-                .await?
-                .filter(|access| access.client.id == client.id)
-                .map(|access| {
-                    (
-                        access.user.id,
-                        access.client_session_id,
-                        access.tenant.as_ref().map(|ctx| ctx.tenant_id),
-                        access.claims.tenant_version,
-                        access.claims.tenant_member_version,
-                    )
-                })
-        };
-        if let Some((user, sid, tenant, tenant_version, member_version)) = target {
-            // Client policy is already locked by authenticate. Follow issuance's app/access order.
-            apps::Entity::find_by_id(client.app_id)
-                .lock_shared()
-                .one(&txn)
-                .await?;
-            user_app_access::Entity::find_by_id((user, client.app_id))
-                .lock_exclusive()
-                .one(&txn)
-                .await?;
-            if !crate::service::tenant_context::lock_context(&txn, user, tenant).await?
-                || !crate::service::tenant_context::grant_context_is_current(
-                    &txn,
-                    user,
-                    client.app_id,
-                    tenant,
-                    tenant_version,
-                    member_version,
-                )
-                .await?
-            {
-                return Ok(());
-            }
-            crate::service::app_session::revoke_client(&txn, sid, user, client.id, "token_revoked")
-                .await?;
-            txn.commit().await?;
-        }
-        Ok::<_, sea_orm::DbErr>(())
-    }
-    .await;
-    match result {
-        Ok(()) => (
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            axum::http::StatusCode::OK,
+        crate::service::oauth2::app_session::revoke_client(
+            &txn,
+            sid,
+            user,
+            client.id,
+            "token_revoked",
         )
-            .into_response(),
-        Err(e) => crate::web::util::dependency_error(e),
+        .await?;
+        txn.commit().await?;
     }
+    Ok(StatusCode::OK)
 }

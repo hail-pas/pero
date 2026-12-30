@@ -20,6 +20,17 @@ pub struct Model {
     pub secret_hash: Option<String>,
     #[serde(skip_serializing)]
     pub previous_secret_hash: Option<String>,
+    pub credential_owner: String,
+    pub credential_revision: i64,
+    pub secret_ttl_days: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub secret_issued_at: Option<TimeDateTimeWithTimeZone>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub secret_expires_at: Option<TimeDateTimeWithTimeZone>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_secret_use: Option<TimeDateTimeWithTimeZone>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_previous_use: Option<TimeDateTimeWithTimeZone>,
     pub previous_secret_expires_at: Option<TimeDateTimeWithTimeZone>,
     #[sea_orm(column_type = "Text", nullable)]
     pub name: Option<String>,

@@ -1,8 +1,8 @@
 # Client Credentials 与服务身份
 
-**当前实现。** [TokenService](../services/user-center/src/service/token/mod.rs) 支持授权码、刷新令牌、设备授权和服务调用。已有的账户同步和对账接口直接认证客户端，继续沿用原有契约。服务客户端通过已有令牌端点获取机器访问令牌，遵循 [RFC 6749 第 4.4 节](https://www.rfc-editor.org/rfc/rfc6749#section-4.4)、[RFC 9068](https://www.rfc-editor.org/rfc/rfc9068) 和 [OAuth 安全最佳实践](https://www.rfc-editor.org/rfc/rfc9700)。
+**当前实现。** [TokenService](../services/user-center/src/service/oauth2/token/mod.rs) 支持授权码、刷新令牌、设备授权和服务调用。已有的账户同步和对账接口直接认证客户端，继续沿用原有契约。服务客户端通过已有令牌端点获取机器访问令牌，遵循 [RFC 6749 第 4.4 节](https://www.rfc-editor.org/rfc/rfc6749#section-4.4)、[RFC 9068](https://www.rfc-editor.org/rfc/rfc9068) 和 [OAuth 安全最佳实践](https://www.rfc-editor.org/rfc/rfc9700)。
 
-超级管理员从应用详情的“接入向导与诊断”选择服务调用模板，默认有效期 300 秒，必须显式填写最小 `svc.` 权限。选择已建客户端后，检查类型、授权、密钥状态、签名密钥与期限，复制不含密钥的配置。`IntegrationView.data.grant_checks` 缺失时升级服务端并刷新，不改变原客户端。检查不依赖新表、内部浏览器诊断票据或用户授权。
+超级管理员从应用详情的“接入向导与诊断”选择服务调用模板，默认有效期 300 秒，必须显式填写最小 `svc.` 权限。选择已建客户端后，检查类型、授权、密钥状态、签名密钥与期限，复制不含密钥的配置。检查不依赖新表、内部浏览器诊断票据或用户授权。
 
 [独立 Python 服务端](../examples/oauth-clients/README.md) 从服务环境读取密钥，检查受信 Discovery 并完成最小授权、自查、单枚撤销和失效验证。核对 `service:<客户端 UUID>`、应用受众、实际 scope 和 TTL。网络或内省故障一律不按成功处理，先排查再手工发起。
 
@@ -16,7 +16,7 @@
 
 ## 客户端配置与共用约束
 
-沿用 [oauth_clients](../services/user-center/migrations/001_init.sql)、[ClientInput](../services/user-center/src/service/client.rs) 和现有客户端增改、启停、轮换入口。新增 `purpose text NOT NULL DEFAULT 'user'`，只允许 `user`、`service`，创建后不可修改。创建和修改外部标识时保留机器受众前缀 `urn:pero:app:`，迁移时检查存量冲突。用户与机器两条验证路径都须校验各自的主体格式，避免仅凭受众识别令牌。`type` 仍表示客户端能否保密。现有客户端全部保留 `user` 用途和原 grant 列表，任何升级都不自动扩权。
+沿用 [oauth_clients](../services/user-center/migrations/001_init.sql)、[ClientInput](../services/user-center/src/service/applications/client.rs) 和现有客户端增改、启停、轮换入口。新增 `purpose text NOT NULL DEFAULT 'user'`，只允许 `user`、`service`，创建后不可修改。创建和修改外部标识时保留机器受众前缀 `urn:pero:app:`。用户与机器两条验证路径都须校验各自的主体格式，避免仅凭受众识别令牌。`type` 仍表示客户端能否保密。
 
 | 用途 | type | 允许的 grant | 回调和附加能力 |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@
 | 设备授权 | user 用途的 public 或 confidential | `urn:ietf:params:oauth:grant-type:device_code`，可选 `refresh_token`，可与授权码共用 | 纯设备客户端可无回调，混用时仍须满足授权码全部约束 |
 | 服务调用 | service 用途的 confidential | 仅 `client_credentials` | 空回调数组，无登录、注销、账户同步、设备授权、PKCE、授权响应或刷新 |
 
-统一替换 `ck_oauth_clients_redirect_uris_not_empty`。`service` 必须满足上表，`user` 禁用机器 grant，只有明确登记的纯设备组合可省略回调。旧版有回调但已移除授权码的客户端保持原状，不能从刷新权限推导新的初始授权。数据库中 `grant_types` 为 `citext[]`，校验改以 `text[]` 作大小写精确对照，禁止空元素、重复、混合用途与 grant 别名。迁移前检查历史异常值，列出受影响 ID 供修正，不静默补授权。服务端和数据库均实施组合约束，必填但不使用的 ID / Refresh TTL 保留原正数默认值。
+授权类型使用区分大小写的 `text[]`。服务端和数据库共同校验组合。用户客户端至少需要授权码或设备授权，不能单独启用刷新。只有纯设备和服务客户端可省略回调。设备授权要求非空、不重复的用户 scope，禁止 `svc.` 命名空间。服务客户端使用独立的 `client_credentials` 授权。
 
 管理页在「新建客户端」选择“服务调用”后，填写服务名称、标识、机器权限和 Access Token 有效期，保存后在接入向导查看受众。后端校验目标应用有效且非系统应用。`access_token_ttl_seconds` 默认 300，范围 60–900。scope 使用 `svc.` 前缀和非空分段，例如 `svc.inventory.read`，每段仅允许小写 ASCII 字母、数字、下划线和连字符。禁止通配符、重复、空集合、用户 scope 和 `tenant.manage`。创建或修改服务客户端时忽略浏览器模板的默认值，要求明确选择机器权限。应用 API 文档定义每个 scope 的实际操作。该前缀与用户令牌靠主体类型和受众共同隔离，已有用户自定义同名 scope 不获得机器权限。
 
@@ -45,7 +45,7 @@ grant_type=client_credentials&scope=svc.matches.read
 
 优先 `client_secret_basic`，兼容 `client_secret_post`。复用 [api/client_auth.rs](../services/user-center/src/api/client_auth.rs) 的表单解码与认证冲突校验。Basic 中 ID 和密钥分别按表单规则编码后拼接并进行 Base64 编码。一个请求只能使用一种认证方法。按参数名拒绝重复字段，忽略未知扩展参数，空值按缺省处理。明确拒绝其他流程的非空 `code`、`device_code`、`refresh_token`、`redirect_uri`、`code_verifier`，以及 `resource`、`audience`、`tenant_id` 和指定用户的参数。
 
-本配置不设默认机器权限。调用者须显式请求至少一个 scope。使用 [scope::parse / allowed](../services/user-center/src/service/scope.rs) 解析单空格分隔的集合，精确匹配客户端配置并去重，任一越界即拒绝整次请求。成功返回 HTTP 200，使用现有 `TokenSuccessBody`，省略 `refresh_token` 和 `id_token`。
+本配置不设默认机器权限。调用者须显式请求至少一个 scope。使用 [scope::parse / allowed](../services/user-center/src/service/oauth2/scope.rs) 解析单空格分隔的集合，精确匹配客户端配置并去重，任一越界即拒绝整次请求。成功返回 HTTP 200，使用现有 `TokenSuccessBody`，省略 `refresh_token` 和 `id_token`。
 
 ```json
 {
@@ -69,7 +69,7 @@ grant_type=client_credentials&scope=svc.matches.read
 
 ## 签发和验证
 
-在 `service/token/client_credentials.rs` 增加处理分支，沿用 `TokenService::authenticate_endpoint` 来源限制和 `authenticate_client` 的双密钥校验。认证后按客户端再限制签发频率，首版每分钟 60 次，使用单独 Redis 键。来源限制与授权码、设备轮询分桶，避免后台任务挤占登录配额。未经认证的输入无法耗尽目标客户端配额。`api/token.rs` 只负责表单和协议响应，`service/client.rs` 统一维护支持的 grant，Discovery 与客户端表单使用同一目录。
+在 `service/oauth2/token/client_credentials.rs` 增加处理分支，沿用 `TokenService::authenticate_endpoint` 来源限制和 `authenticate_client` 的双密钥校验。认证后按客户端再限制签发频率，首版每分钟 60 次，使用单独 Redis 键。来源限制与授权码、设备轮询分桶，避免后台任务挤占登录配额。未经认证的输入无法耗尽目标客户端配额。`api/token.rs` 只负责表单和协议响应，`service/applications/client.rs` 统一维护支持的 grant，Discovery 与客户端表单使用同一目录。
 
 1. 在事务中按客户端、应用、签名密钥顺序加锁。复用 `revalidate_client`，额外复核认证时使用的旧密钥在当前时刻仍有效。核对应用、客户端状态、版本、授权组合、scope 和 TTL。任一并发策略变化要求重新认证。
 2. 复用 `require_active_signing_key`、签名缓存和 `record_issuance`。在 [JWT 工具](../crates/utils/src/oauth/jwt.rs) 定义独立的 `ServiceAccessTokenClaims` 与签验方法。签名、记录最晚验签时间和必要审计成功后提交，提交成功才返回。失败回滚，不产生用户授权码、会话、同意、租户历史或刷新数据。
@@ -86,7 +86,7 @@ grant_type=client_credentials&scope=svc.matches.read
 
 服务客户端不能出现在授权码、设备授权、刷新、授权诊断或登录入口候选中。令牌不包含 `sid`、用户资料、角色、MFA、`tenant_id`、成员或用户应用授权版本。多租户 API 只能使用业务端预先绑定到该机器主体的资源范围。需要用户授权的操作必须走用户流程。
 
-`service/token_status.rs` 保留 `ActiveAccess` 用户校验。内省和撤销在 `service/token/client_credentials.rs` 单独验证服务令牌。未验签字段只能用作本地查找提示，严格限制令牌长度、算法和 key 来源。根据受信配置重新计算受众，验签并检查所有必填字段、期限、主体与客户端对应关系、版本、当前授权与撤销状态。线上校验须在同一数据库快照或同一条查询中确认两端授权、应用和客户端状态、版本及撤销记录，避免分别读取不同时间的策略。格式冲突或验签失败直接拒绝，禁止回退到其他主体。UserInfo、租户管理、账户接口、登录和注销 hint 均只接受各自原有凭证。账户同步端点继续校验原客户端凭据及 `account_sync_enabled`。
+`service/oauth2/token_status.rs` 保留 `ActiveAccess` 用户校验。内省和撤销在 `service/oauth2/token/client_credentials.rs` 单独验证服务令牌。未验签字段只能用作本地查找提示，严格限制令牌长度、算法和 key 来源。根据受信配置重新计算受众，验签并检查所有必填字段、期限、主体与客户端对应关系、版本、当前授权与撤销状态。线上校验须在同一数据库快照或同一条查询中确认两端授权、应用和客户端状态、版本及撤销记录，避免分别读取不同时间的策略。格式冲突或验签失败直接拒绝，禁止回退到其他主体。UserInfo、租户管理、账户接口、登录和注销 hint 均只接受各自原有凭证。账户同步端点继续校验原客户端凭据及 `account_sync_enabled`。
 
 ## 在线校验、撤销和轮换
 
@@ -98,7 +98,7 @@ grant_type=client_credentials&scope=svc.matches.read
 
 ## 交付和验收
 
-服务与设备授权共用 [002 迁移](../services/user-center/migrations/002_account_portal_and_oauth_grants.sql) 的客户端约束和结构验收。先升级全部验证和管理节点，再开放创建及 Discovery。紧急下线先停用服务客户端、停止签发，保留验签与撤销直至最长 TTL 及容差过去；保留迁移记录和数据，使用兼容新结构的版本修复。
+客户端约束定义在[数据库基线](../services/user-center/migrations/001_init.sql)。紧急下线时停用服务客户端并停止签发，保留在线检查和撤销能力直至凭据到期。
 
 | 验收层次 | 必测结果 |
 | --- | --- |

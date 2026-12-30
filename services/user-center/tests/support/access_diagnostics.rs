@@ -1,26 +1,22 @@
 use super::*;
-use user_center::service::tenant_context;
+use user_center::service::organizations::tenant_context;
 
 const PATH: &str = "/dashboard/access-diagnostics";
 
 async fn snapshot(f: &Fixture) -> Value {
-    f.state
-        .db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT jsonb_build_array(
+    f.row(
+        "SELECT jsonb_build_array(
             (SELECT jsonb_agg(x ORDER BY id) FROM users x),
             (SELECT jsonb_agg(x ORDER BY user_id,app_id) FROM user_app_access x),
             (SELECT jsonb_agg(x ORDER BY id) FROM sso_sessions x),
             (SELECT jsonb_agg(x ORDER BY id) FROM application_access_requests x),
             (SELECT count(*) FROM authorization_codes), (SELECT count(*) FROM refresh_tokens)
         ) AS state",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "state")
-        .unwrap()
+        [],
+    )
+    .await
+    .try_get("", "state")
+    .unwrap()
 }
 
 async fn result(router: &Router, cookies: &str, path: &str) -> Value {
@@ -35,7 +31,7 @@ async fn result(router: &Router, cookies: &str, path: &str) -> Value {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, _) = f.admin_login().await;
     let (user, _, _, raw) = f.login(f.user).await;
     let path = format!("{PATH}?app_id={}&user_id={}", f.app, f.user);
@@ -100,10 +96,11 @@ async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
         .unwrap()
         .unwrap();
     assert!(
-        user_center::service::access::ensure_oauth_app_access(
+        user_center::service::admission::access::ensure_oauth_app_access(
             &f.state.db,
             &session,
             f.app,
+            x,
             f.state.config.sso.session_idle_ttl_seconds
         )
         .await
@@ -111,13 +108,7 @@ async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
     );
     // An organization membership alone still allows a first personal request.
     assert_eq!(result(&router, &admin, &path).await["can_apply"], true);
-    let (_, available, _) = call(
-        &router,
-        &user,
-        "/account/applications?portal_version=1&tab=available",
-        None,
-    )
-    .await;
+    let available = get_json(&router, &user, "/account/applications?tab=available").await;
     let card = &available["data"]["rows"][0];
     assert_eq!(card["id"], f.app.to_string());
     assert_eq!(card["organization_admission"], true);
@@ -135,16 +126,26 @@ async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
     assert_eq!(report["groups"][0]["name"], "Private group");
     assert_eq!(report["groups"][0]["deadline"], report["explicit_until"]);
     assert_eq!(snapshot(&f).await, before);
-    // Legacy PostgreSQL clients may use infinity instead of NULL for an open term.
-    f.sql(
-        "UPDATE access_group_members SET expires_at='infinity'",
-        vec![],
-    )
-    .await;
+    assert!(
+        f.state
+            .db
+            .execute_unprepared("UPDATE access_group_members SET expires_at='infinity'")
+            .await
+            .is_err()
+    );
+    assert!(
+        f.state
+            .db
+            .execute_unprepared("UPDATE access_group_apps SET expires_at='infinity'")
+            .await
+            .is_err()
+    );
+    f.sql("UPDATE access_group_members SET expires_at=NULL", vec![])
+        .await;
     let unlimited = result(&router, &admin, &path).await;
     assert_eq!(unlimited["groups"][0]["member_until"], Value::Null);
     assert_eq!(unlimited["groups"][0]["deadline"], report["explicit_until"]);
-    f.sql("UPDATE access_group_apps SET expires_at='infinity'", vec![])
+    f.sql("UPDATE access_group_apps SET expires_at=NULL", vec![])
         .await;
     let perpetual = result(&router, &admin, &path).await;
     assert_eq!(perpetual["groups"][0]["binding_until"], Value::Null);
@@ -172,7 +173,7 @@ async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
     }
     assert_eq!(result(&router, &admin, &path).await["decision"], "apply");
     assert_eq!(snapshot(&f).await, before);
-    user_center::service::account_security::leave_app(&f.state, &session, f.app)
+    user_center::service::accounts::account_security::leave_app(&f.state, &session, f.app)
         .await
         .unwrap();
     assert_eq!(result(&router, &admin, &north).await["withdrawn"], true);
@@ -186,10 +187,11 @@ async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
     assert_eq!(blocked["blocked"], true);
     assert_eq!(blocked["withdrawn"], false);
     assert!(
-        !user_center::service::access::ensure_oauth_app_access(
+        !user_center::service::admission::access::ensure_oauth_app_access(
             &f.state.db,
             &session,
             f.app,
+            x,
             f.state.config.sso.session_idle_ttl_seconds
         )
         .await
@@ -202,7 +204,7 @@ async fn diagnosis_is_read_only_and_matches_admission_in_each_space() {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn search_and_report_follow_current_member_scope_and_fail_closed() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, _) = f.admin_login().await;
     f.sql(
         "INSERT INTO user_app_access(user_id,app_id,require_mfa) VALUES($1,$2,true),($3,$2,true)",
@@ -238,11 +240,8 @@ async fn search_and_report_follow_current_member_scope_and_fail_closed() {
         vec![f.app.into(), f.admin.into()],
     )
     .await;
-    let live: Vec<String> = f.state.db.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT array_agg(name::text) AS names FROM access_group_sources WHERE user_id=$1 AND app_id=$2",
-        [f.user.into(),f.app.into()],
-    )).await.unwrap().unwrap().try_get("","names").unwrap();
+    let live: Vec<String> = f.row("SELECT array_agg(name::text) AS names FROM access_group_sources WHERE user_id=$1 AND app_id=$2",
+        [f.user.into(),f.app.into()]).await.try_get("","names").unwrap();
     assert_eq!(live.len(), 51);
     let mut seen = std::collections::HashSet::new();
     for number in [1, 2] {
@@ -276,7 +275,7 @@ async fn search_and_report_follow_current_member_scope_and_fail_closed() {
     .await;
     for (id, visible) in [(f.admin, false), (outsider, false), (f.user, true)] {
         let search = format!("{app}&search=user&q={}", id.to_string().to_uppercase());
-        let (_, page, _) = call(&router, &admin, &search, None).await;
+        let page = get_json(&router, &admin, &search).await;
         let options = page["data"]["options"].as_array().unwrap();
         assert_eq!(options.len(), usize::from(visible));
         if visible {
@@ -284,7 +283,7 @@ async fn search_and_report_follow_current_member_scope_and_fail_closed() {
         }
     }
     let search = format!("{app}&search=user&q=workflow");
-    let (_, page, _) = call(&router, &admin, &search, None).await;
+    let page = get_json(&router, &admin, &search).await;
     let choices = page["data"]["options"].as_array().unwrap();
     assert_eq!(choices.len(), 1);
     assert_eq!(choices[0]["id"], f.user.to_string());

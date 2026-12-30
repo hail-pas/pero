@@ -1,16 +1,15 @@
+use crate::{
+    cache::{PendingReqStep, PendingReqValue},
+    db::{entity::authorization_requests, enums::OauthClientType, helper::auth_request},
+    service::oauth2::{app_session, oauth, scope},
+    state::app::AppState,
+    web::{error::OAuthError, security::AuthReqCookieValue, session::extract_session},
+};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use uuid::Uuid;
 
-use crate::cache::{PendingReqStep, PendingReqValue};
-use crate::db::entity::authorization_requests;
-use crate::db::enums::OauthClientType;
-use crate::service::oauth::CreateAuthorizationRequestParams;
-use crate::state::app::AppState;
-use crate::web::error::OAuthError;
-use crate::web::security::AuthReqCookieValue;
-use crate::web::session::extract_session;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 /// GET /oauth2/authorize 查询参数
@@ -20,8 +19,8 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 ///   以便只向已验证的 redirect_uri 返回 `unsupported_response_type` / `invalid_scope`
 /// - `code_challenge_method`: 可选，有值时校验 ascii 长度，业务校验（必须 S256）在
 ///   redirect_uri 白名单校验后进行
-/// - `prompt` / `login_hint` / `nonce` 等: 纯透传，无格式约束
-#[derive(Debug, Default, validator::Validate, serde::Deserialize)]
+/// - `prompt` 在回调地址校验后检查支持的值及组合
+#[derive(Default, validator::Validate, serde::Deserialize)]
 #[serde(default)]
 pub struct AuthorizeQuery {
     #[validate(length(min = 1))]
@@ -70,7 +69,7 @@ impl AuthorizeQuery {
                 || values.iter().any(|p| {
                     !matches!(
                         *p,
-                        "none" | "login" | "consent" | "select_account" | "create"
+                        "none" | "login" | "consent" | "select_account" | "create" | "mfa"
                     )
                 })
                 || ((values.contains(&"none") || values.contains(&"create")) && values.len() != 1)
@@ -112,8 +111,7 @@ impl AuthorizeQuery {
             return Err(self.redirect_err("invalid_request", Some("Invalid S256 code_challenge")));
         }
 
-        crate::service::scope::parse(&self.scope)
-            .ok_or_else(|| self.redirect_err("invalid_scope", None))
+        scope::parse(&self.scope).ok_or_else(|| self.redirect_err("invalid_scope", None))
     }
 
     pub fn redirect_err(&self, error: &str, desc: Option<&str>) -> OAuthError {
@@ -178,10 +176,10 @@ async fn authorize_request(
         return Err(params.redirect_err("unauthorized_client", None));
     }
 
-    if !crate::service::scope::allowed(&scopes, &client.scopes) {
+    if !scope::allowed(&scopes, &client.scopes) {
         let denied = scopes
             .iter()
-            .filter(|scope| !crate::service::scope::contains(&client.scopes, scope))
+            .filter(|scope| !scope::contains(&client.scopes, scope))
             .cloned()
             .collect::<Vec<_>>()
             .join(" ");
@@ -208,11 +206,11 @@ async fn authorize_request(
             Some("System applications do not accept a tenant_id"),
         ));
     }
-    if crate::service::oauth::has_prompt(params.prompt.as_deref(), "create")
+    if oauth::has_prompt(params.prompt.as_deref(), "create")
         && !client
             .login_uri
             .as_deref()
-            .is_some_and(crate::service::client::valid_login_uri)
+            .is_some_and(crate::service::applications::client::valid_login_uri)
     {
         return Err(params.redirect_err(
             "invalid_request",
@@ -220,9 +218,25 @@ async fn authorize_request(
         ));
     }
 
+    let create_request = |tenant_id, scopes| {
+        oauth.create_authorization_request(auth_request::CreateParams {
+            client_id: client.id,
+            app_id: app.id,
+            tenant_id,
+            redirect_uri: params.redirect_uri.clone(),
+            scopes,
+            client_state: params.state.clone(),
+            nonce: params.nonce.clone(),
+            code_challenge: params.code_challenge.clone(),
+            prompt: params.prompt.clone(),
+            max_age: params.max_age,
+            login_hint: params.login_hint.clone(),
+        })
+    };
+
     // prompt=none: 不允许展示任何 UI，所有缺失条件直接以 error code 返回
     // 通过所有检查后立即生成 code 并 302，不走 resolve_authorization 避免重复查询
-    if crate::service::oauth::has_prompt(params.prompt.as_deref(), "none") {
+    if oauth::has_prompt(params.prompt.as_deref(), "none") {
         let Some(session) = extract_session(&state, &jar)
             .await
             .map_err(|_| OAuthError::Unavailable)?
@@ -231,7 +245,7 @@ async fn authorize_request(
         };
 
         let now = time::OffsetDateTime::now_utc();
-        if crate::service::oauth::requires_reauthentication(
+        if oauth::requires_reauthentication(
             params.prompt.as_deref(),
             params.max_age,
             session.reauthenticated_at,
@@ -251,15 +265,24 @@ async fn authorize_request(
         let tenant_id = if !app.system
             && let Some(tenant) = params.tenant_id
         {
-            crate::service::tenant_context::active(&state.db, session.user_id, app.id, tenant)
-                .await
-                .map_err(|_| OAuthError::Unavailable)?
-                .ok_or_else(access_denied)?;
+            crate::service::organizations::tenant_context::active(
+                &state.db,
+                session.user_id,
+                app.id,
+                tenant,
+            )
+            .await
+            .map_err(|_| OAuthError::Unavailable)?
+            .ok_or_else(access_denied)?;
             Some(tenant)
         } else {
-            if !crate::service::access::has_oauth_app_access(&state.db, session.user_id, app.id)
-                .await
-                .map_err(|_| OAuthError::Unavailable)?
+            if !crate::service::admission::access::has_oauth_app_access(
+                &state.db,
+                session.user_id,
+                app.id,
+            )
+            .await
+            .map_err(|_| OAuthError::Unavailable)?
             {
                 return Err(access_denied());
             }
@@ -267,7 +290,7 @@ async fn authorize_request(
                 None
             } else {
                 Some(
-                    crate::service::tenant_context::resolve(
+                    crate::service::organizations::tenant_context::resolve(
                         &state.db,
                         session.user_id,
                         app.id,
@@ -280,7 +303,7 @@ async fn authorize_request(
                 )
             }
         };
-        if !app_session_ready(&state, session.id, app.id).await? {
+        if !app_session_ready(&state, session.id, app.id, None).await? {
             return Err(params.redirect_err("interaction_required", None));
         }
 
@@ -291,7 +314,7 @@ async fn authorize_request(
             return Err(params.redirect_err("consent_required", None));
         }
 
-        if crate::service::app_session::needs_confirmation(
+        if app_session::needs_confirmation(
             &state.db,
             session.user_id,
             app.id,
@@ -305,31 +328,17 @@ async fn authorize_request(
         }
 
         // 所有检查通过：创建 auth_request → 生成 code → 302
-        let auth_request = oauth
-            .create_authorization_request(CreateAuthorizationRequestParams {
-                client_id: client.id,
-                app_id: app.id,
-                tenant_id,
-                redirect_uri: params.redirect_uri.clone(),
-                scopes,
-                client_state: params.state.clone(),
-                nonce: params.nonce.clone(),
-                code_challenge: params.code_challenge.clone(),
-                prompt: params.prompt.clone(),
-                max_age: params.max_age,
-                login_hint: params.login_hint.clone(),
-            })
-            .await?;
+        let auth_request = create_request(tenant_id, scopes).await?;
 
         let code = match oauth
             .issue_auth_code_with_consent(auth_request.id, &session, false, false)
             .await
         {
             Ok(code) => code,
-            Err(crate::service::oauth::OAuthError::LoginRequired) => {
+            Err(oauth::OAuthError::LoginRequired) => {
                 return Err(params.redirect_err("login_required", None));
             }
-            Err(crate::service::oauth::OAuthError::InteractionRequired) => {
+            Err(oauth::OAuthError::InteractionRequired) => {
                 return Err(params.redirect_err("interaction_required", None));
             }
             Err(error) => return Err(error.into()),
@@ -342,23 +351,9 @@ async fn authorize_request(
         return Ok((jar, Redirect::to(&redirect).into_response()));
     }
 
-    let auth_request = oauth
-        .create_authorization_request(CreateAuthorizationRequestParams {
-            client_id: client.id,
-            app_id: app.id,
-            tenant_id: params.tenant_id,
-            redirect_uri: params.redirect_uri.clone(),
-            scopes,
-            client_state: params.state.clone(),
-            nonce: params.nonce.clone(),
-            code_challenge: params.code_challenge.clone(),
-            prompt: params.prompt.clone(),
-            max_age: params.max_age,
-            login_hint: params.login_hint.clone(),
-        })
-        .await?;
+    let auth_request = create_request(params.tenant_id, scopes).await?;
 
-    if crate::service::oauth::has_prompt(params.prompt.as_deref(), "create") {
+    if oauth::has_prompt(params.prompt.as_deref(), "create") {
         let (jar, _) = pending_redirect(&state, &jar, auth_request.id).await?;
         let context = crate::web::sso::register::request_context_cookie(&state, &auth_request)
             .map_err(|_| OAuthError::Unavailable)?;
@@ -368,12 +363,12 @@ async fn authorize_request(
         ));
     }
 
-    if crate::service::oauth::has_prompt(params.prompt.as_deref(), "select_account") {
+    if oauth::has_prompt(params.prompt.as_deref(), "select_account") {
         return super::select_account::redirect(&state, jar, auth_request.id).await;
     }
 
     // prompt=login: 忽略当前 session，强制重新登录
-    if crate::service::oauth::has_prompt(params.prompt.as_deref(), "login") {
+    if oauth::has_prompt(params.prompt.as_deref(), "login") {
         return pending_redirect(&state, &jar, auth_request.id).await;
     }
 
@@ -443,11 +438,9 @@ pub(crate) async fn resolve_pending_authorization(
     resolve_authorization_inner(state, jar, request, SessionRequirement::Bound).await
 }
 
-pub(super) fn pending_form_error(error: crate::service::oauth::OAuthError) -> Box<Response> {
+pub(super) fn pending_form_error(error: oauth::OAuthError) -> Box<Response> {
     Box::new(match error {
-        crate::service::oauth::OAuthError::Internal(error) => {
-            crate::web::util::dependency_error(error)
-        }
+        oauth::OAuthError::Internal(error) => crate::web::util::dependency_error(error),
         _ => pero_api_axum::json_error("invalid_request"),
     })
 }
@@ -568,7 +561,7 @@ async fn resolve_authorization_inner(
         return pending_redirect(state, jar, auth_request.id).await;
     };
 
-    if crate::service::oauth::request_requires_login(auth_request, &session) {
+    if oauth::request_requires_login(auth_request, &session) {
         if session_requirement == SessionRequirement::Bound {
             // Return to the client if primary authentication expires during an account-bound step.
             return Ok((jar.clone(), login_required(auth_request).into_response()));
@@ -584,10 +577,10 @@ async fn resolve_authorization_inner(
         .map_err(|_| OAuthError::Unavailable)?
         .filter(|app| app.status == crate::db::enums::CommonStatus::Active)
         .ok_or_else(|| OAuthError::BadRequest("Application access denied".into()))?;
-    use crate::service::{access, tenant_context};
+    use crate::service::{admission::access, organizations::tenant_context};
     let interactive = auth_request.diagnostic_session_id.is_none();
     let tenant = auth_request.tenant_id.filter(|_| !app.system);
-    let mut entitled = if let Some(tenant) = tenant {
+    let entitled = if let Some(tenant) = tenant {
         tenant_context::active(&state.db, session.user_id, app.id, tenant)
             .await
             .map_err(|_| OAuthError::Unavailable)?
@@ -599,6 +592,7 @@ async fn resolve_authorization_inner(
     };
     let mut first_access = false;
     let mut public_policy = None;
+    let mut organization_mfa = None;
     if !entitled && !app.system && interactive {
         let allows_organization_admission = if let Some(tenant) = tenant {
             let Some(space) = tenant_context::eligible(&state.db, session.user_id, app.id, tenant)
@@ -623,18 +617,14 @@ async fn resolve_authorization_inner(
             && !first_access
             && allows_organization_admission
             && app.organization_auto_access
-            && oauth.ensure_app_access(&session, app.id).await?
         {
-            entitled = match tenant {
-                Some(tenant) => tenant_context::active(&state.db, session.user_id, app.id, tenant)
+            organization_mfa =
+                tenant_context::organization_first_mfa(&state.db, session.user_id, app.id, tenant)
                     .await
-                    .map_err(|_| OAuthError::Unavailable)?
-                    .is_some(),
-                None => true,
-            };
+                    .map_err(|_| OAuthError::Unavailable)?;
         }
     }
-    if !entitled && !first_access && public_policy.is_none() {
+    if !entitled && !first_access && public_policy.is_none() && organization_mfa.is_none() {
         return super::access::redirect(state, jar.clone(), auth_request, session.id);
     }
 
@@ -656,12 +646,19 @@ async fn resolve_authorization_inner(
         None
     };
 
-    // Without an app grant, only an MFA-verified session passes the app session check.
-    if public_policy.is_none() && !app_session_ready(state, session.id, auth_request.app_id).await?
+    // Existing grants use app_query. Before first access only a verified
+    // session can pass it, so check it only when a factor is required.
+    if (entitled
+        || first_access
+        || organization_mfa == Some(true)
+        || app.enforce_mfa
+        || oauth::has_prompt(auth_request.prompt.as_deref(), "mfa"))
+        && !app_session_ready(state, session.id, app.id, Some(auth_request)).await?
     {
-        let enrolled = crate::service::security::mfa_enabled(&state.db, session.user_id)
-            .await
-            .map_err(|_| OAuthError::Unavailable)?;
+        let enrolled =
+            crate::service::authentication::security::mfa_enabled(&state.db, session.user_id)
+                .await
+                .map_err(|_| OAuthError::Unavailable)?;
         let target = if enrolled {
             "/sso/mfa"
         } else {
@@ -683,11 +680,23 @@ async fn resolve_authorization_inner(
         Some(_) => return super::tenant::redirect(state, jar.clone(), auth_request.id, session.id),
         None => auth_request,
     };
+    // Activation publishes membership. Wait for MFA and an actual workspace.
+    if organization_mfa.is_some()
+        && !oauth
+            .ensure_app_access(
+                &session,
+                app.id,
+                auth_request.tenant_id.ok_or(OAuthError::Unavailable)?,
+            )
+            .await?
+    {
+        return super::access::redirect(state, jar.clone(), auth_request, session.id);
+    }
     // prompt=consent 强制展示 consent 页面，忽略已有 consent 记录
     let force_consent = first_access
         || public_policy.is_some()
-        || crate::service::oauth::has_prompt(auth_request.prompt.as_deref(), "consent")
-        || crate::service::app_session::needs_confirmation(
+        || oauth::has_prompt(auth_request.prompt.as_deref(), "consent")
+        || app_session::needs_confirmation(
             &state.db,
             session.user_id,
             auth_request.app_id,
@@ -722,10 +731,10 @@ async fn resolve_authorization_inner(
                 );
                 return Ok((jar.clone(), Redirect::to(&redirect).into_response()));
             }
-            Err(crate::service::oauth::OAuthError::LoginRequired) => {
+            Err(oauth::OAuthError::LoginRequired) => {
                 return Ok((jar.clone(), login_required(auth_request).into_response()));
             }
-            Err(crate::service::oauth::OAuthError::InteractionRequired) => {}
+            Err(oauth::OAuthError::InteractionRequired) => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -807,6 +816,7 @@ async fn app_session_ready(
     state: &AppState,
     session_id: Uuid,
     app_id: Uuid,
+    request: Option<&authorization_requests::Model>,
 ) -> Result<bool, OAuthError> {
     use crate::db::entity::sso_sessions;
     Ok(crate::db::helper::session::app_query(
@@ -818,7 +828,11 @@ async fn app_session_ready(
     .one(&state.db)
     .await
     .map_err(|_| OAuthError::Unavailable)?
-    .is_some())
+    .is_some_and(|s| {
+        request.is_none_or(|r| {
+            oauth::step_up_satisfied(r, &s, &state.config.sso, time::OffsetDateTime::now_utc())
+        })
+    }))
 }
 
 /// 将 authorization_request 存入 Redis pending，设 nonce cookie，跳转 /sso/login

@@ -72,7 +72,6 @@ async fn checked_history(
         ))
         .await?;
     // Applied history must be an exact prefix, including its immutable checksums.
-    // Squashed legacy databases deliberately require a fresh database or an explicit operator migration.
     let mut applied = Vec::with_capacity(rows.len());
     for (index, row) in rows.into_iter().enumerate() {
         let version: String = row.try_get("", "version")?;
@@ -83,7 +82,7 @@ async fn checked_history(
             })
         {
             return Err(DbErr::Custom(format!(
-                "Migration history/checksum mismatch at {version}; restore the matching release or migrate to a fresh database"
+                "Migration history/checksum mismatch at {version}; use the matching release or initialize an empty database"
             )));
         }
         applied.push((version, checksum));
@@ -106,8 +105,7 @@ async fn apply(
     for (name, sql) in &migrations[applied.len()..] {
         tracing::info!(migration = name, "applying database migration");
         txn.execute_unprepared(sql).await?;
-        txn.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
+        txn.execute_raw(crate::db::pg(
             "INSERT INTO schema_migrations(version,checksum) VALUES($1,$2)",
             [(*name).into(), pero_utils::crypto::sha256_hex(sql).into()],
         ))
@@ -129,40 +127,30 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires dedicated PERO_TEST_DATABASE_URL"]
-    async fn upgrade_preserves_existing_oauth_grants_and_sessions() {
+    async fn initialize_and_verify_only_the_current_schema() {
         let (admin, db, schema) = isolated_schema().await;
-        apply(&db, &MIGRATIONS[..1], "SELECT 1").await.unwrap();
-        db.execute_unprepared(
-            "INSERT INTO users(username) VALUES ('existing');
-             INSERT INTO apps(name,code) VALUES ('Existing','existing');
-             INSERT INTO sso_sessions(user_id,token_hash,expires_at)
-             SELECT id,'existing',now()+interval '1 day' FROM users;
-             INSERT INTO user_app_access(user_id,app_id,explicit_until)
-             SELECT u.id,a.id,now()+interval '1 hour' FROM users u CROSS JOIN apps a;
-             INSERT INTO oauth_clients(app_id,identifier,type,redirect_uris,grant_types)
-             SELECT id,identifier,'public','{https://example.org/cb}',grants::citext[]
-             FROM apps CROSS JOIN (VALUES ('refresh','{refresh_token}'),('empty','{}'),
-                ('browser','{authorization_code,refresh_token}')) v(identifier,grants);",
-        )
-        .await
-        .unwrap();
         migrate(&db).await.unwrap();
         migrate(&db).await.unwrap();
-        let row = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
-            "SELECT count(*)=3 AND bool_and(purpose='user' AND NOT service_introspection_enabled
-                    AND grant_types::text[]=CASE identifier WHEN 'refresh' THEN '{refresh_token}'::text[]
-                      WHEN 'empty' THEN '{}'::text[] ELSE '{authorization_code,refresh_token}'::text[] END)
-                AND (SELECT session_kind='browser' FROM sso_sessions)
-                AND (SELECT NOT first_login_auto_access FROM registration_policies WHERE app_id IS NULL)
-                AND (SELECT explicit_until>now() AND inbox_reminded_until IS NULL FROM effective_user_app_access)
-             AS preserved FROM oauth_clients",
+        let history = release_history(&db).await.unwrap();
+        assert_eq!(history.compiled, history.applied);
+        let row = db.query_one_raw(crate::db::pg(
+            "SELECT (SELECT count(*)=1 AND bool_and(mode='invite_only') FROM registration_policies)
+             AND NOT EXISTS (SELECT 1 FROM apps) AND NOT EXISTS (SELECT 1 FROM users) AS initialized",
+            [],
         )).await.unwrap().unwrap();
-        assert!(row.try_get::<bool>("", "preserved").unwrap());
+        assert!(row.try_get::<bool>("", "initialized").unwrap());
+        let txn = db.begin().await.unwrap();
+        txn.execute_unprepared(&format!("SET LOCAL search_path=pg_catalog,{schema},public"))
+            .await
+            .unwrap();
+        assert!(checked_history(&txn, MIGRATIONS).await.is_err());
+        txn.rollback().await.unwrap();
         db.close().await.unwrap();
         admin
             .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+        admin.close().await.unwrap();
     }
 
     async fn isolated_schema() -> (DatabaseConnection, DatabaseConnection, String) {

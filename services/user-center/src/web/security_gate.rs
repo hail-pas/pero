@@ -1,4 +1,4 @@
-use crate::{service::security as sec, state::app::AppState, web::account::mfa};
+use crate::{service::authentication::security as sec, state::app::AppState, web::account::mfa};
 use axum::{
     body::Body,
     extract::State,
@@ -11,16 +11,32 @@ use axum_extra::extract::CookieJar;
 #[derive(Clone, Copy)]
 pub(super) struct ReauthenticationRequired;
 
-pub async fn gate(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    mut req: Request<Body>,
-    next: Next,
-) -> Response {
+pub async fn gate(State(state): State<AppState>, mut req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path();
-    if path.starts_with("/static/") || path.starts_with("/.well-known/") {
+    // Login, logout and MFA accept different kinds of browser proof. Their
+    // handlers resolve it once. Authorize also handles prompt=none itself.
+    if matches!(
+        path,
+        "/account/security"
+            | "/account/reauth"
+            | "/account/logout"
+            | "/account/login"
+            | "/oauth2/authorize"
+            | "/oauth2/session/end"
+            | "/sso/mfa"
+            | "/sso/login"
+            | "/sso/passkey/start"
+            | "/sso/passkey/finish"
+            | "/sso/select-account"
+            | "/sso/error"
+            | "/sso/forgot-password"
+            | "/sso/reset-password"
+            | crate::web::sso::register::LOGIN_PATH
+    ) || path.starts_with("/account/reauth/")
+    {
         return next.run(req).await;
     }
+    let jar = CookieJar::from_headers(req.headers());
     let reauth_target = if req.method() == Method::POST {
         reauth_return_to(path).map(|fallback| return_to(req.headers(), fallback))
     } else {
@@ -31,32 +47,7 @@ pub async fn gate(
         Err(e) => return e.into_response(),
     };
     if let Some((s, _)) = &account {
-        let security = matches!(
-            path,
-            "/account/security"
-                | "/account/reauth"
-                | "/sso/mfa"
-                | "/account/logout"
-                | "/oauth2/session/end"
-        ) || path.starts_with("/account/reauth/");
-        // Recovery must allow the user to restart primary authentication.
-        let primary_login = matches!(
-            path,
-            "/sso/login"
-                | "/sso/passkey/start"
-                | "/sso/passkey/finish"
-                | "/account/login"
-                | "/sso/select-account"
-                | "/sso/error"
-                | "/sso/forgot-password"
-                | "/sso/reset-password"
-                | crate::web::sso::register::LOGIN_PATH
-        ) || path.starts_with("/sso/social/")
-            && matches!(path.rsplit('/').next(), Some("login" | "callback"));
-        // Authorize validates the client and handles prompt=none itself. Its
-        // recovery sessions remain ineligible for protocol access.
-        let authorize = path == "/oauth2/authorize";
-        if s.recovery_pending && !security && !primary_login && !authorize {
+        if s.recovery_pending {
             return if req.method() == Method::GET {
                 mfa::redirect_to("/sso/mfa", &req.uri().to_string())
             } else {
@@ -65,9 +56,7 @@ pub async fn gate(
             .into_response();
         }
         // Contact verification handles its own challenge so it can carry over the submitted nonce.
-        if (path.starts_with("/account/") || path == "/device")
-            && !security
-            && !primary_login
+        if (path.starts_with("/account/") || matches!(path, "/" | "/device"))
             && path != "/account/profile/verify-contact"
         {
             match mfa::pending_session_target(&state, s).await {
@@ -86,10 +75,8 @@ pub async fn gate(
             return mfa::redirect_to("/account/reauth", target).into_response();
         }
     }
-    if req.method() == Method::GET {
-        req.extensions_mut()
-            .insert(super::session::BrowserAccount(account));
-    }
+    req.extensions_mut()
+        .insert(super::session::BrowserAccount(account));
     let mut response = next.run(req).await;
     if let Some(target) = reauth_target
         && response
@@ -99,10 +86,6 @@ pub async fn gate(
     {
         response = mfa::redirect_to("/account/reauth", &target).into_response();
     }
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
     response
 }
 

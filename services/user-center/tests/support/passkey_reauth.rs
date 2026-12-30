@@ -1,14 +1,11 @@
 use super::database;
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::ConnectionTrait;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use user_center::{
-    service::{
-        monitor::{Outcome, Stage},
-        password::PasswordIdentityService,
-        security, user,
-    },
-    state::app::AppState,
+use user_center::service::{
+    accounts::{password::PasswordIdentityService, user},
+    authentication::security,
+    monitor::{Outcome, Stage},
 };
 use uuid::Uuid;
 
@@ -28,11 +25,7 @@ async fn passkey_sensitive_actions() {
         "sso":{"cookie_signing_secret":"test-only-cookie-secret-long-enough","base_url":base,"mfa_challenge_ttl_seconds":5},
         "oidc":{"issuer":base},"password_reset":{"signing_key":"test-only-reset-secret-long-enough"}
     })).unwrap();
-    let (db, _guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, _guard, state) = database::start(cfg).await;
     let provider = Uuid::now_v7();
     let owner = Uuid::now_v7();
     let app = Uuid::now_v7();
@@ -41,13 +34,12 @@ async fn passkey_sensitive_actions() {
         INSERT INTO apps(id,name,code) VALUES('{app}','Reauth','reauth');
         INSERT INTO oauth_clients(id,app_id,identifier,type,redirect_uris,scopes,require_pkce) VALUES('{client}','{app}','reauth-client','public',ARRAY['https://client.test/callback'],ARRAY['openid'],true)")).await.unwrap();
     for (id, name) in [(owner, "key_owner"), (Uuid::now_v7(), "key_other")] {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
+        database::sql(
+            &db,
             "INSERT INTO users(id,username) VALUES($1,$2)",
             [id.into(), name.into()],
-        ))
-        .await
-        .unwrap();
+        )
+        .await;
         PasswordIdentityService::create(
             &db,
             id,
@@ -91,17 +83,14 @@ async fn passkey_sensitive_actions() {
         let mut reply = String::new();
         let sql = match cmd.as_str() {
             "stale" => {
-                let session = db
-                    .query_one_raw(Statement::from_sql_and_values(
-                        DbBackend::Postgres,
-                        "SELECT id FROM sso_sessions WHERE user_id=$1 AND revoked_at IS NULL",
-                        [owner.into()],
-                    ))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .try_get("", "id")
-                    .unwrap();
+                let session = database::row(
+                    &db,
+                    "SELECT id FROM sso_sessions WHERE user_id=$1 AND revoked_at IS NULL",
+                    [owner.into()],
+                )
+                .await
+                .try_get("", "id")
+                .unwrap();
                 database::client_session(&db, owner, app, client, session, None).await;
                 "UPDATE sso_sessions SET reauthenticated_at=NULL"
             }
@@ -148,14 +137,13 @@ async fn passkey_sensitive_actions() {
             "resume" => "UPDATE sso_sessions SET recovery_pending=false WHERE revoked_at IS NULL",
             "personal-ok" => {
                 check(&db,"(SELECT count(*)=1 FROM audit_events WHERE action='security:reauth') AND EXISTS(SELECT FROM user_passkeys WHERE last_used_at IS NOT NULL) AND EXISTS(SELECT FROM sso_sessions WHERE revoked_at IS NULL AND reauthenticated_at IS NOT NULL AND mfa_verified_at IS NULL AND oidc_reauthenticated_at IS NULL) AND EXISTS(SELECT FROM client_sessions WHERE revoked_at IS NOT NULL)").await;
-                db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,"INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",[owner.into(),secret.clone().into()])).await.unwrap();
-                db.execute_raw(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
+                database::sql(&db, "INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",[owner.into(),secret.clone().into()]).await;
+                database::sql(
+                    &db,
                     "INSERT INTO admin_roles(user_id,role) VALUES($1,'super_admin')",
                     [owner.into()],
-                ))
-                .await
-                .unwrap();
+                )
+                .await;
                 "UPDATE sso_sessions SET mfa_required=true,mfa_verified_at=now()-interval '2 hours' WHERE revoked_at IS NULL"
             }
             "both" => {
@@ -232,14 +220,9 @@ async fn passkey_sensitive_actions() {
 
 async fn check(db: &sea_orm::DatabaseConnection, condition: &str) {
     assert!(
-        db.query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            format!("SELECT {condition} AS ok")
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get::<bool>("", "ok")
-        .unwrap()
+        database::row(db, format!("SELECT {condition} AS ok"), [])
+            .await
+            .try_get::<bool>("", "ok")
+            .unwrap()
     );
 }

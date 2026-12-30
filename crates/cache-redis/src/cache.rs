@@ -70,7 +70,7 @@ fn encode_json<T: CacheValue>(value: &T, key: &CacheKey<T>) -> CacheResult<Vec<u
             "Failed to serialize value for cache storage",
             err,
         )
-        .with_extension("cache_key", key.to_string())
+        .with_extension("cache_key", key.spec_name())
     })
 }
 
@@ -81,8 +81,15 @@ fn decode_json<T: CacheValue>(bytes: &[u8], key: &CacheKey<T>) -> CacheResult<T>
             "Failed to deserialize cached JSON value",
             err,
         )
-        .with_extension("cache_key", key.to_string())
+        .with_extension("cache_key", key.spec_name())
     })
+}
+
+pub(crate) fn ttl_millis(duration: Duration) -> CacheResult<i64> {
+    i64::try_from(duration.as_millis())
+        .ok()
+        .filter(|ms| *ms > 0)
+        .ok_or_else(|| AppError::internal("invalid_cache_ttl", "Invalid Redis expiration"))
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +172,7 @@ impl RedisCacheStore {
             .with_extension("redis_operation", operation.to_owned())
     }
 
-    async fn query<R>(&self, cmd: redis::Cmd, operation: &str) -> CacheResult<R>
+    pub(crate) async fn query<R>(&self, cmd: redis::Cmd, operation: &str) -> CacheResult<R>
     where
         R: FromRedisValue + Send + 'static,
     {
@@ -188,15 +195,6 @@ impl RedisCacheStore {
         Ok(())
     }
 
-    pub async fn get_bytes(&self, key: &str) -> CacheResult<Option<Vec<u8>>> {
-        pero_validate_core::not_blank(key, "key")?;
-
-        let mut cmd = redis::cmd("GET");
-        cmd.arg(key);
-
-        self.query(cmd, "GET").await
-    }
-
     pub async fn set_bytes(
         &self,
         key: &str,
@@ -209,7 +207,7 @@ impl RedisCacheStore {
         cmd.arg(key).arg(value);
 
         if let Some(duration) = ttl {
-            cmd.arg("PX").arg(duration.as_millis() as u64);
+            cmd.arg("PX").arg(ttl_millis(duration)?);
         }
 
         self.query(cmd, "SET").await
@@ -223,31 +221,20 @@ impl RedisCacheStore {
         Ok(deleted > 0)
     }
 
-    pub async fn get<T>(&self, key: CacheKey<T>) -> CacheResult<Option<T>>
-    where
-        T: CacheValue,
-    {
-        let Some(bytes) = self.get_bytes(key.as_str()).await? else {
-            return Ok(None);
-        };
-
-        Ok(Some(decode_json(&bytes, &key)?))
+    async fn read<T: CacheValue>(&self, op: &str, key: CacheKey<T>) -> CacheResult<Option<T>> {
+        pero_validate_core::not_blank(key.as_str(), "key")?;
+        let mut cmd = redis::cmd(op);
+        cmd.arg(key.as_str());
+        let bytes: Option<Vec<u8>> = self.query(cmd, op).await?;
+        bytes.map(|value| decode_json(&value, &key)).transpose()
     }
 
-    pub async fn take<T>(&self, key: CacheKey<T>) -> CacheResult<Option<T>>
-    where
-        T: CacheValue,
-    {
-        let mut cmd = redis::cmd("GETDEL");
-        cmd.arg(key.as_str());
+    pub async fn get<T: CacheValue>(&self, key: CacheKey<T>) -> CacheResult<Option<T>> {
+        self.read("GET", key).await
+    }
 
-        let result: Option<Vec<u8>> = self.query(cmd, "GETDEL").await?;
-
-        let Some(bytes) = result else {
-            return Ok(None);
-        };
-
-        Ok(Some(decode_json(&bytes, &key)?))
+    pub async fn take<T: CacheValue>(&self, key: CacheKey<T>) -> CacheResult<Option<T>> {
+        self.read("GETDEL", key).await
     }
 
     pub async fn set<T>(&self, key: CacheKey<T>, value: &T) -> CacheResult<()>

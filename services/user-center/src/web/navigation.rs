@@ -1,11 +1,12 @@
-use sea_orm::DatabaseConnection;
-
-use crate::db::entity::users;
-use crate::service::{
-    ManagementError,
-    permissions::{self, Access, Permission},
+use crate::{
+    db::entity::users,
+    service::{
+        ManagementError,
+        administration::permissions::{self, Access, Permission},
+    },
+    web::util::UserInfo,
 };
-use crate::web::util::UserInfo;
+use sea_orm::DatabaseConnection;
 
 /// One navigation contract for home, account pages and authorized dashboard pages.
 #[derive(Debug, Clone, serde::Serialize)]

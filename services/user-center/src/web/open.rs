@@ -56,7 +56,14 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Response {
         jwks_uri: format!("{base}/api/oauth2/jwks"),
         end_session_endpoint: format!("{base}/oauth2/session/end"),
         response_types_supported: vec!["code"],
-        prompt_values_supported: vec!["none", "login", "consent", "select_account", "create"],
+        prompt_values_supported: vec![
+            "none",
+            "login",
+            "consent",
+            "select_account",
+            "create",
+            "mfa",
+        ],
         subject_types_supported: vec!["public"],
         id_token_signing_alg_values_supported: vec!["RS256"],
         scopes_supported: vec!["openid", "profile", "email", "phone", "tenant.manage"],
@@ -88,7 +95,7 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Response {
             "membership_role",
         ],
         code_challenge_methods_supported: vec!["S256"],
-        grant_types_supported: crate::service::client::SUPPORTED_GRANT_TYPES,
+        grant_types_supported: crate::service::applications::client::SUPPORTED_GRANT_TYPES,
     };
 
     (

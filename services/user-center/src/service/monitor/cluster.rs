@@ -43,8 +43,7 @@ const HEARTBEAT_GRACE: i64 = 45;
 struct Snapshot {
     at: i64,
     started: i64,
-    // Older v1 publishers only encoded minute-end using the last second.
-    sealed: Option<bool>,
+    sealed: bool,
     sample: Sample,
 }
 
@@ -99,7 +98,16 @@ impl Monitor {
                     .rev()
                     .take(2)
                     .filter(|(m, _)| *m >= minute - 1)
-                    .cloned()
+                    .map(|(m, s)| {
+                        (
+                            *m,
+                            Sample {
+                                routes: s.routes,
+                                outcomes: s.outcomes,
+                                ..Default::default()
+                            },
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
         };
@@ -117,7 +125,7 @@ impl Monitor {
             let data = serde_json::to_string(&Snapshot {
                 at: stamp.min(m * 60 + 59),
                 started: self.started,
-                sealed: Some(m < stamp / 60),
+                sealed: m < stamp / 60,
                 sample,
             })
             .map_err(|_| ())?;
@@ -199,12 +207,11 @@ impl Monitor {
                     };
                     let end = (m + 1) * 60;
                     let at_end = snapshot.at == end - 1;
-                    let sealed = snapshot.sealed.unwrap_or(at_end);
                     if snapshot.at / 60 != m
                         || snapshot.at > stamp + HEARTBEAT_GRACE
                         || snapshot.started < 0
                         || snapshot.started > snapshot.at
-                        || (sealed && !at_end)
+                        || (snapshot.sealed && !at_end)
                         || !snapshot.sample.valid_peer_counts()
                     {
                         out.stale = true;
@@ -219,7 +226,7 @@ impl Monitor {
                     };
                     // A current snapshot can arrive before the previous minute's
                     // final replacement. Allow three publishing intervals for it.
-                    if gap || (!sealed && stamp - end >= HEARTBEAT_GRACE) {
+                    if gap || (!snapshot.sealed && stamp - end >= HEARTBEAT_GRACE) {
                         out.stale = true;
                     }
                     observed.insert(m);

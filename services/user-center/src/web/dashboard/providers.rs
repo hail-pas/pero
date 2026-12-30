@@ -1,15 +1,20 @@
+use crate::{
+    db::enums::IdentityProviderKind,
+    service::authentication::provider,
+    state::app::AppState,
+    web::{
+        dashboard::{
+            dto::{ProviderDetailView, ProviderFormData, ProviderFormView, ProviderListView},
+            guard::AdminContext,
+        },
+        util::{self, view_response},
+    },
+};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
 
-use crate::db::enums::IdentityProviderKind;
-use crate::state::app::AppState;
-use crate::web::dashboard::dto::{
-    ProviderDetailView, ProviderFormData, ProviderFormView, ProviderListView,
-};
-use crate::web::dashboard::guard::{AdminContext, AdminPage};
-use crate::web::util::{self, view_response};
 use pero_api_axum::{json_error, json_ok};
 
 #[derive(Debug, Deserialize)]
@@ -22,21 +27,13 @@ pub async fn list(
     jar: CookieJar,
     Query(query): Query<ListQuery>,
     admin: AdminContext,
-) -> Response {
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
+) -> util::PageResult {
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
 
     let page = crate::config::page_number(query.page);
 
     let (providers_list, total_pages) =
-        match crate::db::helper::admin::list_providers(&state.db, page).await {
-            Ok(data) => data,
-            Err(error) => return util::dependency_error(error),
-        };
+        crate::db::helper::admin::list_providers(&state.db, page).await?;
 
     let tpl = ProviderListView {
         layout,
@@ -45,7 +42,7 @@ pub async fn list(
         page,
         total_pages,
     };
-    view_response("ProviderListView", tpl, jar)
+    Ok(view_response("ProviderListView", tpl, jar))
 }
 
 pub async fn new_form(
@@ -53,12 +50,7 @@ pub async fn new_form(
     jar: CookieJar,
     admin: AdminContext,
 ) -> Response {
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
 
     let tpl = ProviderFormView {
         layout,
@@ -81,9 +73,7 @@ pub async fn create(
     admin: super::guard::AdminContext,
     axum::Form(form): axum::Form<ProviderFormData>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
 
     let kind = match IdentityProviderKind::try_from_str(&form.kind) {
         Ok(kind) => kind,
@@ -93,7 +83,7 @@ pub async fn create(
         Ok(input) => input,
         Err(error) => return json_error(&error),
     };
-    match crate::service::provider::create(
+    match provider::create(
         &state.db,
         &admin.actor(&state),
         form.code.trim(),
@@ -112,31 +102,22 @@ pub async fn detail(
     jar: CookieJar,
     Path(id): Path<uuid::Uuid>,
     admin: AdminContext,
-) -> Response {
-    let provider = match crate::db::helper::admin::find_provider_by_id(&state.db, id).await {
-        Ok(Some(p)) => p,
-        Err(error) => return util::dependency_error(error),
-        _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
+) -> util::PageResult {
+    let Some(provider) = crate::db::helper::admin::find_provider_by_id(&state.db, id).await? else {
+        return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
     };
 
     let (keys, signing_health) =
         if provider.kind == IdentityProviderKind::Local && admin.access.super_admin {
-            match tokio::try_join!(
+            let (keys, health) = tokio::try_join!(
                 crate::db::helper::admin::list_keys_by_provider(&state.db, id),
-                crate::service::keys::health(&state.db, id)
-            ) {
-                Ok((keys, health)) => (keys, Some(health)),
-                Err(error) => return util::dependency_error(error),
-            }
+                crate::service::oauth2::keys::health(&state.db, id)
+            )?;
+            (keys, Some(health))
         } else {
             (Vec::new(), None)
         };
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     let tpl = ProviderDetailView {
         signing_health,
         layout,
@@ -145,7 +126,7 @@ pub async fn detail(
         keys: keys.into_iter().map(Into::into).collect(),
         error: String::new(),
     };
-    view_response("ProviderDetailView", tpl, jar)
+    Ok(view_response("ProviderDetailView", tpl, jar))
 }
 
 pub async fn edit_form(
@@ -153,20 +134,13 @@ pub async fn edit_form(
     jar: CookieJar,
     Path(id): Path<uuid::Uuid>,
     admin: AdminContext,
-) -> Response {
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
-    let provider = match crate::db::helper::admin::find_provider_by_id(&state.db, id).await {
-        Ok(Some(p)) => p,
-        Err(error) => return util::dependency_error(error),
-        _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
+) -> util::PageResult {
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    let Some(provider) = crate::db::helper::admin::find_provider_by_id(&state.db, id).await? else {
+        return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
     };
     if provider.kind == IdentityProviderKind::Local {
-        return Redirect::to(&format!("/dashboard/providers/{}", provider.id)).into_response();
+        return Ok(Redirect::to(&format!("/dashboard/providers/{}", provider.id)).into_response());
     }
 
     let tpl = ProviderFormView {
@@ -176,8 +150,8 @@ pub async fn edit_form(
         provider_id: provider.id.to_string(),
         form: ProviderFormData {
             csrf_token: String::new(),
-            code: provider.code.clone(),
-            name: provider.name.clone(),
+            code: provider.code,
+            name: provider.name,
             kind: provider.kind.to_string(),
             icon: provider
                 .settings
@@ -210,7 +184,7 @@ pub async fn edit_form(
         },
         error: String::new(),
     };
-    view_response("ProviderFormView", tpl, jar)
+    Ok(view_response("ProviderFormView", tpl, jar))
 }
 
 pub async fn update(
@@ -220,14 +194,12 @@ pub async fn update(
     Path(id): Path<uuid::Uuid>,
     axum::Form(form): axum::Form<ProviderFormData>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     let input = match provider_input(&form) {
         Ok(input) => input,
         Err(error) => return json_error(&error),
     };
-    match crate::service::provider::update(&state.db, &admin.actor(&state), id, input).await {
+    match provider::update(&state.db, &admin.actor(&state), id, input).await {
         Ok(_) => json_ok(),
         Err(error) => provider_error(error),
     }
@@ -240,33 +212,33 @@ pub async fn set_enabled(
     Path(id): Path<uuid::Uuid>,
     axum::Form(form): axum::Form<super::dto::SetEnabled>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    match crate::service::provider::set_enabled(&state.db, &admin.actor(&state), id, form.enabled)
-        .await
-    {
+    util::require_csrf!(state, jar, form);
+    match provider::set_enabled(&state.db, &admin.actor(&state), id, form.enabled).await {
         Ok(()) => json_ok(),
         Err(error) => provider_error(error),
     }
 }
 
-fn provider_error(error: crate::service::provider::ProviderError) -> Response {
+fn provider_error(error: provider::ProviderError) -> Response {
     match error {
-        crate::service::provider::ProviderError::Management(error) => {
-            util::management_response(Err(error))
-        }
-        crate::service::provider::ProviderError::Invalid(code) => {
+        provider::ProviderError::Management(error) => util::management_response(Err(error)),
+        provider::ProviderError::Invalid(code) => {
             util::management_response(Err(crate::service::ManagementError::Invalid(code)))
         }
-        crate::service::provider::ProviderError::Database(error) => util::dependency_error(error),
+        provider::ProviderError::Database(error) => util::dependency_error(error),
     }
 }
 
-fn provider_input(
-    form: &ProviderFormData,
-) -> Result<crate::service::provider::ProviderInput, String> {
-    Ok(crate::service::provider::ProviderInput {
+fn provider_input(form: &ProviderFormData) -> Result<provider::ProviderInput, String> {
+    let mut settings = parse_settings_json(&form.settings)?;
+    let icon = provider::normalize_icon(&form.icon);
+    if icon.is_empty() {
+        settings.remove("icon");
+    } else {
+        settings.insert("icon".into(), icon.into());
+    }
+    settings.insert("allow_registration".into(), form.allow_registration.into());
+    Ok(provider::ProviderInput {
         name: form.name.trim().to_owned(),
         issuer: util::empty_or_opt(&form.issuer),
         authorization_endpoint: util::empty_or_opt(&form.authorization_endpoint),
@@ -277,41 +249,16 @@ fn provider_input(
         client_id: util::empty_or_opt(&form.client_id),
         client_secret: form.client_secret.trim().to_owned(),
         scopes: util::parse_comma_list(&form.scopes),
-        settings: {
-            let mut settings =
-                merge_icon_into_settings(parse_settings_json(&form.settings)?, &form.icon);
-            settings["allow_registration"] = form.allow_registration.into();
-            settings
-        },
+        settings: settings.into(),
         enabled: form.enabled,
     })
 }
 
-fn parse_settings_json(s: &str) -> Result<serde_json::Value, String> {
-    if s.trim().is_empty() {
-        return Ok(serde_json::json!({}));
+fn parse_settings_json(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if raw.trim().is_empty() {
+        return Ok(serde_json::Map::new());
     }
-    let settings: serde_json::Value =
-        serde_json::from_str(s).map_err(|_| "invalid_settings_json".to_owned())?;
-    if !settings.is_object() {
-        return Err("invalid_settings_json".to_owned());
-    }
-    Ok(settings)
-}
-
-fn merge_icon_into_settings(mut settings: serde_json::Value, icon: &str) -> serde_json::Value {
-    let normalized = crate::service::provider::normalize_icon(icon);
-    if let Some(obj) = settings.as_object_mut() {
-        if normalized.is_empty() {
-            obj.remove("icon");
-        } else {
-            obj.insert(
-                "icon".to_owned(),
-                serde_json::Value::String(normalized.to_owned()),
-            );
-        }
-    }
-    settings
+    serde_json::from_str(raw).map_err(|_| "invalid_settings_json".to_owned())
 }
 
 #[cfg(test)]

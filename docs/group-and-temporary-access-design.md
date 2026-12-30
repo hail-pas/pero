@@ -15,6 +15,8 @@ Pero 决定用户能否进入应用和目标空间。业务应用管理业务角
 
 应用管理员按 `apps.members.read` 和 `apps.members.manage` 管理有权访问的普通用户和应用。只有超级管理员可修改组并查看组名。管理写入沿用 MFA、近期认证、CSRF、对象保护与审计。系统应用不能通过组或临时授权开通。应用停用或平台紧急停止期间，直接授权和用户组授权均可缩短期限或移除，不能延长或改为永久。
 
+用户组支持粘贴邮箱批量邀请开户。存量账户的跨组调整、直接授权移除、组织交接和离职收权见[人员变更](access-and-governance.md#6-人员变更)。
+
 ## 访问诊断（当前实现）
 
 从管理控制台「访问诊断」进入 `/dashboard/access-diagnostics`，也可从用户详情、应用成员页或具体成员旁进入。按名称、用户名、应用标识或完整 UUID 搜索，选择应用和用户。不选组织时检查个人空间；组织可按名称、标识或 UUID 搜索，包括用户尚未加入的组织。系统应用不使用空间。
@@ -24,7 +26,7 @@ Pero 决定用户能否进入应用和目标空间。业务应用管理业务角
 - 应用成员读取权限只允许查看已授权应用的普通成员摘要，不支持组织搜索，不返回组名、个人双重验证策略或跨空间结论。角色和成员可见范围随请求复核。
 - 判定时间仅代表本次只读快照。**会话状态未知**，不借用管理员或其他设备的验证证明。不替用户登录、刷新会话、开通、续期或签发令牌。结果不包含业务系统 ACL、特定客户端的配置和设备名额。需要调整时进入原管理页，按原权限重新确认。
 
-GET 页面参数 `app_id`、`user_id`、`tenant_id` 接受 UUID；省略 `tenant_id` 不会自动切换到组织。`search=app|user|tenant` 与 `q` 获取最多 20 个候选，`after` 传上一页末项 UUID；组来源用 `group_page` 每页 50 条。`AccessDiagnosticsView` 不缓存；依赖故障时显示暂不可用，恢复后重新诊断。若旧服务没有该页面，升级服务并刷新，仍可使用原应用成员页。无需新增配置、迁移或令牌变更。
+GET 页面参数 `app_id`、`user_id`、`tenant_id` 接受 UUID；省略 `tenant_id` 不会自动切换到组织。`search=app|user|tenant` 与 `q` 获取最多 20 个候选，`after` 传上一页末项 UUID；组来源用 `group_page` 每页 50 条。`AccessDiagnosticsView` 不缓存；依赖故障时显示暂不可用，恢复后重新诊断。无需新增配置、迁移或令牌变更。
 
 ## 有效期限
 
@@ -57,7 +59,7 @@ GET 页面参数 `app_id`、`user_id`、`tenant_id` 接受 UUID；省略 `tenant
 
 ## 数据与调用路径
 
-首发仅使用 [001_init.sql](../services/user-center/migrations/001_init.sql)，组织邀请也直接按用户 ID 建表。使用空库初始化，[verify.sql](../services/user-center/src/db/verify.sql) 校验结构。不支持从旧开发结构直接升级。
+权限表、检查约束和组织邀请都在 [001_init.sql](../services/user-center/migrations/001_init.sql) 中定义。[verify.sql](../services/user-center/src/db/verify.sql) 在启动时校验结构。
 
 | 对象 | 用途 |
 | --- | --- |
@@ -71,9 +73,9 @@ GET 页面参数 `app_id`、`user_id`、`tenant_id` 接受 UUID；省略 `tenant
 
 `active + explicit` 表示显式来源，`active + organization` 表示仅组织来源。`disabled + none` 表示无有效资格，可以重新开通。`disabled + explicit` 表示禁止访问，任何普通授予、自助申请或组变更都不能直接恢复。成员页的“无有效来源”覆盖自然到期、撤掉最后一条直接或组授权等情况。“已停用”只列出明确禁止或主动退出应用的成员。撤销、恢复和期限调整都须提交页面读取的授权版本，版本变化后需刷新并重新确认。用户与应用的稳定主键使 MFA 和历史版本在到期后仍能保留。
 
-[用户组服务](../services/user-center/src/service/access_group.rs) 使用既有策略事务锁。组资料和关系通过组页面的 POST 提交，表单含 `csrf_token` 和 JSON 编码的 `change`。批量目标为 UUID 数组。组关系和启停操作先在事务中试算后回滚，返回按应用与用户排序的前后结果和摘要。确认提交时复核操作者、组版本、操作、目标及实际影响，结果变化要求重新预览。候选查询使用 `GET /dashboard/groups/{id}/candidates`。为限制单个事务的锁持有量，每组的成员数与应用数乘积最多 1,000，空侧按 1 计。已过期关系计入存储规模，分配时只检查另一侧未到期的关系。
+[用户组服务](../services/user-center/src/service/admission/access_group.rs) 使用既有策略事务锁。组资料和关系通过组页面的 POST 提交，表单含 `csrf_token` 和 JSON 编码的 `change`。批量目标为 UUID 数组。组关系和启停操作先在事务中试算后回滚，返回按应用与用户排序的前后结果和摘要。确认提交时复核操作者、组版本、操作、目标及实际影响，结果变化要求重新预览。候选查询使用 `GET /dashboard/groups/{id}/candidates`。为限制单个事务的锁持有量，每组的成员数与应用数乘积最多 1,000，空侧按 1 计。已过期关系计入存储规模，分配时只检查另一侧未到期的关系。
 
-[直接授权服务](../services/user-center/src/service/access.rs) 和组服务共用数据库函数 `pero_reconcile_access`。变更按应用、用户顺序处理。来源变化更新编辑版本。只要相同范围仍有资格，就保留原有会话。完全失去资格时推进令牌版本并通过已有数据库触发器撤销应用设备和客户端会话。退到组织来源时仅清理个人空间凭据，保留仍有效的组织会话。账户同步和成员对账继续使用[现有事件](account-lifecycle-sync.md)及实时快照，不向接入方下发组名单。
+[直接授权服务](../services/user-center/src/service/admission/access.rs) 和组服务共用数据库函数 `pero_reconcile_access`。变更按应用、用户顺序处理。来源变化更新编辑版本。只要相同范围仍有资格，就保留原有会话。完全失去资格时推进令牌版本并通过已有数据库触发器撤销应用设备和客户端会话。退到组织来源时仅清理个人空间凭据，保留仍有效的组织会话。账户同步和成员对账继续使用[现有事件](account-lifecycle-sync.md)及实时快照，不向接入方下发组名单。
 
 ## 到期与运维
 

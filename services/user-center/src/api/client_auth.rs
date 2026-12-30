@@ -1,10 +1,12 @@
 //! Normalize HTTP Basic and form credentials before the shared client authenticator.
-use crate::db::entity::oauth_clients;
-use crate::service::token::{TokenEndpointError, TokenRequest, TokenService};
+use crate::{
+    db::entity::oauth_clients,
+    service::oauth2::token::{TokenEndpointError, TokenRequest, TokenService},
+};
 use TokenEndpointError::Unauthorized;
 use axum::http::{HeaderMap, header};
 use base64::Engine;
-use sea_orm::{DatabaseTransaction, TransactionTrait};
+use sea_orm::DatabaseTransaction;
 
 pub fn apply(
     headers: &HeaderMap,
@@ -61,20 +63,9 @@ pub(super) async fn authenticate(
         ..Default::default()
     };
     apply(headers, &mut request.client_id, &mut request.client_secret)?;
-    let service = TokenService::new(state);
-    let client = service
-        .authenticate_endpoint(&request, source, 6000)
-        .await?;
-    let txn = state.db.begin().await.map_err(|error| {
-        tracing::error!(%error, "Client policy check unavailable");
-        TokenEndpointError::error(
-            pero_error::protocol::oauth::OAuth2ErrorCode::TemporarilyUnavailable,
-        )
-    })?;
-    service
-        .revalidate_grant(&txn, &client, request.client_secret.as_deref())
-        .await?;
-    Ok((txn, client))
+    TokenService::new(state)
+        .authenticate_api(&request, source)
+        .await
 }
 
 #[cfg(test)]

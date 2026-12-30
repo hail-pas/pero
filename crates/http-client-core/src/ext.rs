@@ -37,21 +37,26 @@ impl<'a> HttpClientRequest<'a> {
     }
 
     pub fn header(mut self, key: impl Into<HeaderName>, value: impl Into<HeaderValue>) -> Self {
-        self.headers.insert(key.into(), value.into());
+        let key = key.into();
+        let mut value = value.into();
+        if matches!(
+            key,
+            http::header::AUTHORIZATION | http::header::PROXY_AUTHORIZATION | http::header::COOKIE
+        ) {
+            value.set_sensitive(true);
+        }
+        self.headers.insert(key, value);
         self
     }
 
-    pub fn bearer_auth(mut self, token: &str) -> HttpClientResult<Self> {
+    pub fn bearer_auth(self, token: &str) -> HttpClientResult<Self> {
         let invalid =
             || AppError::internal("http_client_invalid_bearer", "Invalid bearer credential");
         if !is_bearer_token(token) {
             return Err(invalid());
         }
-        let mut header =
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid())?;
-        header.set_sensitive(true);
-        self.headers.insert(http::header::AUTHORIZATION, header);
-        Ok(self)
+        let header = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid())?;
+        Ok(self.header(http::header::AUTHORIZATION, header))
     }
 
     /// Limit the complete transport operation, including retries and response reads.
@@ -131,18 +136,13 @@ impl<'a> HttpClientRequest<'a> {
         let mut builder = http::Request::builder()
             .method(self.method)
             .uri(url.as_str());
-
-        for (key, value) in self.headers {
-            if let Some(key) = key {
-                builder = builder.header(key, value);
-            }
+        if let Some(headers) = builder.headers_mut() {
+            *headers = self.headers;
         }
-
         if let Some(timeout) = self.timeout {
             // Preserve the existing upstream hint; the local deadline is enforced in send().
             builder = builder.header("x-request-timeout", timeout.as_millis().to_string());
         }
-
         let mut request = builder.body(body).map_err(|err| {
             AppError::internal("http_client_build_failed", "Failed to build HTTP request")
                 .with_source(err)

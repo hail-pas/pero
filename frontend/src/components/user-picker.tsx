@@ -1,13 +1,11 @@
 import { Autocomplete, TextField } from "@mui/material";
-import { useEffect, useState } from "react";
-import { requestErrorText } from "../api";
-import type { UserOption } from "../contracts";
-import { t, useLocale } from "../i18n";
+import { useState } from "react";
+import { requestErrorText } from "@/api/client";
+import type { UserOption } from "@/api/contracts";
+import { t, useLocale } from "@/i18n";
+import { useDebouncedLookup, type Lookup } from "@/shared/use-debounced-lookup";
 
-export type UserLookup = (
-  query: string,
-  signal: AbortSignal,
-) => Promise<UserOption[]>;
+export type UserLookup = Lookup<UserOption[]>;
 
 export function UserPicker({
   lookup,
@@ -28,34 +26,16 @@ export function UserPicker({
 }) {
   useLocale();
   const [search, setSearch] = useState("");
-  const [options, setOptions] = useState<UserOption[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<{ cause: unknown }>();
   const query = search.trim();
-  useEffect(() => {
-    setOptions([]);
-    setError(undefined);
-    if (!query || value) {
-      setLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    setLoading(true);
-    const timer = setTimeout(async () => {
-      try {
-        const users = await lookup(query, controller.signal);
-        if (!controller.signal.aborted) setOptions(users);
-      } catch (cause) {
-        if (!controller.signal.aborted) setError({ cause });
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
-      }
-    }, 300);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [query, value, lookup]);
+  const {
+    data: options = [],
+    loading,
+    error,
+  } = useDebouncedLookup(
+    lookup,
+    disabled || value || !query ? undefined : query,
+    300,
+  );
 
   return (
     <Autocomplete

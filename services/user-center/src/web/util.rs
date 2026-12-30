@@ -20,6 +20,8 @@ pub fn parse_lines(s: &str) -> Vec<String> {
         .collect()
 }
 
+pub type PageResult = Result<Response, crate::service::ManagementError>;
+
 pub fn view_response<T: serde::Serialize>(view: &'static str, tpl: T, jar: CookieJar) -> Response {
     (jar, pero_api_axum::form::view(view, tpl)).into_response()
 }
@@ -30,8 +32,31 @@ pub fn safe_redirect(raw: &str) -> String {
     pero_utils::redirect::safe_site_redirect(raw, REDIRECT_DEFAULT)
 }
 
-use crate::state::app::AppState;
 use serde::Deserialize;
+
+/// Do not echo unknown fields, credentials or raw deserialization errors to a form.
+pub(crate) struct ManagementForm<T>(pub T);
+impl<S, T> axum::extract::FromRequest<S> for ManagementForm<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + Send,
+{
+    type Rejection = Response;
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Response> {
+        match axum::Form::<T>::from_request(req, state).await {
+            Ok(axum::Form(value)) => Ok(Self(value)),
+            Err(error) => {
+                let status = match error.status() {
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY => {
+                        axum::http::StatusCode::BAD_REQUEST
+                    }
+                    other => other,
+                };
+                Err((status, json_error("invalid_request")).into_response())
+            }
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CsrfOnly {
@@ -42,14 +67,22 @@ pub struct CsrfOnly {
 pub fn verify_csrf_or_json_error(
     jar: &CookieJar,
     csrf_token: &str,
-    state: &AppState,
+    state: &crate::state::app::AppState,
 ) -> Option<Response> {
-    if state.web_security().verify_csrf(jar, csrf_token) {
-        None
-    } else {
-        Some(pero_api_axum::json_error("invalid_csrf"))
-    }
+    (!state.web_security().verify_csrf(jar, csrf_token)).then(|| json_error("invalid_csrf"))
 }
+
+/// Common early return for forms using the JSON error contract.
+macro_rules! require_csrf {
+    ($state:expr, $jar:expr, $form:expr) => {
+        if let Some(error) =
+            $crate::web::util::verify_csrf_or_json_error(&$jar, &$form.csrf_token, &$state)
+        {
+            return error;
+        }
+    };
+}
+pub(crate) use require_csrf;
 
 #[derive(Debug, Clone)]
 pub struct UserInfo {
@@ -116,8 +149,14 @@ pub fn management_response(result: Result<(), crate::service::ManagementError>) 
     }
 }
 
+// Database and upstream errors can include input values and credentials.
+#[track_caller]
 pub fn dependency_error(error: impl std::fmt::Display) -> Response {
-    tracing::error!(%error, "Web dependency unavailable");
+    tracing::error!(
+        error_type = std::any::type_name_of_val(&error),
+        at = %std::panic::Location::caller(),
+        "Web dependency unavailable"
+    );
     (
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(serde_json::json!({"error":"service_unavailable"})),

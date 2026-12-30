@@ -60,16 +60,6 @@ impl AppError {
     }
 
     #[must_use]
-    pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::NotFound, code, message)
-    }
-
-    #[must_use]
-    pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Conflict, code, message)
-    }
-
-    #[must_use]
     pub fn validation_failed(report: ValidationReport) -> Self {
         Self::new(
             ErrorKind::UnprocessableEntity,
@@ -230,16 +220,11 @@ impl AppError {
             serde_json::error::Category::Eof => "eof",
         };
 
-        let line = err.line() as u64;
-        let column = err.column() as u64;
-        let detail = err.to_string();
-
-        base.with_detail(detail)
-            .with_extension("source", "serde_json")
+        // Serde errors may quote the rejected value, including a credential.
+        base.with_extension("source", "serde_json")
             .with_extension("category", category)
-            .with_extension("line", line)
-            .with_extension("column", column)
-            .with_source(err)
+            .with_extension("line", err.line())
+            .with_extension("column", err.column())
     }
 }
 

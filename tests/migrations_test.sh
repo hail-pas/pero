@@ -38,33 +38,49 @@ check_schema_drift() {
   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "$2" >/dev/null
   "$RUNNER" >/dev/null
 }
-check_schema_drift 'ALTER TABLE device_authorizations RENAME COLUMN next_poll_at TO missing' \
-                   'ALTER TABLE device_authorizations RENAME COLUMN missing TO next_poll_at'
-check_schema_drift 'ALTER INDEX ix_device_expiry RENAME TO missing' 'ALTER INDEX missing RENAME TO ix_device_expiry'
-check_schema_drift 'ALTER TABLE apps DISABLE TRIGGER invalidate_device_requests' \
-                   'ALTER TABLE apps ENABLE TRIGGER invalidate_device_requests'
-check_schema_drift 'ALTER TABLE tenant_app_epochs RENAME COLUMN epoch TO missing' \
-                   'ALTER TABLE tenant_app_epochs RENAME COLUMN missing TO epoch'
-check_schema_drift 'ALTER INDEX ux_resync_running RENAME TO missing' 'ALTER INDEX missing RENAME TO ux_resync_running'
-check_schema_drift 'ALTER INDEX ix_portal_tenant RENAME TO missing' 'ALTER INDEX missing RENAME TO ix_portal_tenant'
-check_schema_drift 'ALTER TABLE user_app_access DISABLE TRIGGER forget_portal_space' \
-                   'ALTER TABLE user_app_access ENABLE TRIGGER forget_portal_space'
-check_schema_drift 'ALTER TABLE inbox_messages RENAME COLUMN published_xid TO missing' \
-                   'ALTER TABLE inbox_messages RENAME COLUMN missing TO published_xid'
+
+check_column() {
+  check_schema_drift "ALTER TABLE $1 RENAME COLUMN $2 TO missing" "ALTER TABLE $1 RENAME COLUMN missing TO $2"
+}
+check_trigger() {
+  check_schema_drift "ALTER TABLE $1 DISABLE TRIGGER $2" "ALTER TABLE $1 ENABLE TRIGGER $2"
+}
+check_column apps enforce_mfa
+check_column device_authorizations next_poll_at
+check_column tenant_app_epochs epoch
+check_column inbox_messages published_xid
+check_column tenants inbox_visible_xid
+check_schema_drift 'ALTER TABLE user_app_access ALTER COLUMN inbox_visible_xid DROP NOT NULL' \
+                   'ALTER TABLE user_app_access ALTER COLUMN inbox_visible_xid SET NOT NULL'
+check_schema_drift 'ALTER TABLE tenant_members ALTER COLUMN active_since_xid DROP DEFAULT' \
+                   'ALTER TABLE tenant_members ALTER COLUMN active_since_xid SET DEFAULT pg_current_xact_id()'
+check_schema_drift 'ALTER TABLE access_group_members DROP CONSTRAINT ck_group_member_finite_expiry' \
+                   'ALTER TABLE access_group_members ADD CONSTRAINT ck_group_member_finite_expiry CHECK (isfinite(expires_at))'
+check_column authorization_codes diagnostic_request_id
+check_trigger oauth_clients client_credential_lifetime
+check_trigger enrollments organization_email_cancelled
+check_trigger users bind_organization_invitee
+check_trigger tenant_members organization_inviter_changed
+check_trigger tenant_app_requests record_org_decision
+check_trigger apps invalidate_device_requests
+check_trigger user_app_access clear_access_preferences
+check_trigger tenant_members inbox_member_activation
+check_trigger apps inbox_app_reactivated
+check_trigger user_app_access inbox_access_changed
+check_trigger oauth_clients invalidate_account_resync
+check_trigger sso_sessions session_backchannel_logout
+for index in ix_audit_request_id ix_portal_directory ix_approval_recent ix_device_expiry ux_resync_running ix_portal_tenant; do
+  check_schema_drift "ALTER INDEX $index RENAME TO missing" "ALTER INDEX missing RENAME TO $index"
+done
+
+check_schema_drift 'ALTER INDEX ux_enrollments_invitation RENAME TO original_invitation;
+                    CREATE UNIQUE INDEX ux_enrollments_invitation ON enrollments(email,app_id,group_id) NULLS NOT DISTINCT WHERE invitation' \
+                   'DROP INDEX ux_enrollments_invitation; ALTER INDEX original_invitation RENAME TO ux_enrollments_invitation'
+check_schema_drift 'ALTER TRIGGER organization_email_cancelled ON enrollments RENAME TO original_cancel;
+                    CREATE TRIGGER organization_email_cancelled AFTER UPDATE ON enrollments FOR EACH ROW EXECUTE FUNCTION record_approval()' \
+                   'DROP TRIGGER organization_email_cancelled ON enrollments; ALTER TRIGGER original_cancel ON enrollments RENAME TO organization_email_cancelled'
 check_schema_drift 'ALTER TABLE inbox_messages ALTER COLUMN published_xid DROP DEFAULT' \
                    'ALTER TABLE inbox_messages ALTER COLUMN published_xid SET DEFAULT pg_current_xact_id()'
-check_schema_drift 'ALTER TABLE tenant_members DISABLE TRIGGER inbox_member_activation' \
-                   'ALTER TABLE tenant_members ENABLE TRIGGER inbox_member_activation'
-check_schema_drift 'ALTER TABLE apps DISABLE TRIGGER inbox_app_reactivated' \
-                   'ALTER TABLE apps ENABLE TRIGGER inbox_app_reactivated'
-check_schema_drift 'ALTER TABLE tenants RENAME COLUMN inbox_visible_xid TO missing' \
-                   'ALTER TABLE tenants RENAME COLUMN missing TO inbox_visible_xid'
-check_schema_drift 'ALTER TABLE user_app_access DISABLE TRIGGER inbox_access_changed' \
-                   'ALTER TABLE user_app_access ENABLE TRIGGER inbox_access_changed'
-check_schema_drift 'ALTER TABLE oauth_clients DISABLE TRIGGER invalidate_account_resync' \
-                   'ALTER TABLE oauth_clients ENABLE TRIGGER invalidate_account_resync'
-check_schema_drift 'ALTER TABLE authorization_codes RENAME COLUMN diagnostic_request_id TO missing' \
-                   'ALTER TABLE authorization_codes RENAME COLUMN missing TO diagnostic_request_id'
 check_schema_drift 'ALTER FUNCTION pero_tenant_version(bigint,bigint) RENAME TO missing' \
                    'ALTER FUNCTION missing(bigint,bigint) RENAME TO pero_tenant_version'
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "UPDATE schema_migrations SET checksum='tampered'" >/dev/null
@@ -74,6 +90,4 @@ psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "DROP SCHEMA $SCHEMA CASCADE; CREA
 "$RUNNER" >/dev/null
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "INSERT INTO schema_migrations(version,checksum) VALUES('999_unknown.sql','unknown')" >/dev/null
 if "$RUNNER" >/dev/null 2>&1; then echo 'Unknown version accepted' >&2; exit 1; fi
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "DELETE FROM schema_migrations WHERE version='999_unknown.sql'; ALTER TABLE sso_sessions DISABLE TRIGGER session_backchannel_logout" >/dev/null
-if "$RUNNER" >/dev/null 2>&1; then echo 'Disabled security trigger accepted' >&2; exit 1; fi
 echo 'Migrations: concurrent startup, repeat, checksum, unknown version and schema verification passed'

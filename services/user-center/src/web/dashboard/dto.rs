@@ -1,8 +1,12 @@
+use crate::{
+    db::{
+        entity::{apps, identity_provider_keys, identity_providers, oauth_clients, users},
+        helper::admin::{AppWithCategory, UserAccessRow},
+    },
+    service::administration::permissions,
+    web::navigation::UserLayout,
+};
 use serde::Deserialize;
-
-use crate::db::entity::{apps, identity_provider_keys, identity_providers, oauth_clients, users};
-use crate::db::helper::admin::AppWithCategory;
-pub use crate::web::navigation::UserLayout as DashboardLayout;
 
 #[derive(Deserialize)]
 pub struct SetEnabled {
@@ -21,7 +25,7 @@ pub struct ForbiddenView {
 
 #[derive(Debug, serde::Serialize)]
 pub struct AppListView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub apps: Vec<AppListItem>,
     pub page: u64,
@@ -50,52 +54,38 @@ impl From<AppWithCategory> for AppListItem {
 
 #[derive(Debug, serde::Serialize)]
 pub struct AppFormView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub mode: String,
     pub app_id: String,
     pub form: AppFormData,
-    pub(crate) categories: Vec<crate::service::portal::management::Category>,
+    pub(crate) categories: Vec<crate::service::applications::portal::management::Category>,
     pub error: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppFormData {
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub csrf_token: String,
     pub code: String,
     pub name: String,
     pub category_id: Option<String>,
-    #[serde(default)]
     pub portal_revision: i64,
     pub description: String,
     pub homepage_url: String,
     pub logo_url: String,
-    #[serde(default = "default_tenant_mode")]
     pub tenant_mode: String,
-    #[serde(default = "default_organization_access")]
     pub organization_access: String,
-    #[serde(default)]
     pub organization_auto_access: bool,
-    #[serde(default = "default_max_sessions")]
     pub max_sessions: i32,
-}
-fn default_max_sessions() -> i32 {
-    1
-}
-fn default_organization_access() -> String {
-    "open".to_owned()
-}
-fn default_tenant_mode() -> String {
-    "personal".to_owned()
 }
 
 // === App Detail ===
 
 #[derive(Debug, serde::Serialize)]
 pub struct AppDetailView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub app: AppSummary,
     pub clients: Vec<ClientSummary>,
@@ -105,94 +95,31 @@ pub struct AppDetailView {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateClientForm {
-    pub app_id: uuid::Uuid,
-    pub identifier: String,
-    #[serde(default)]
+pub(crate) struct ClientForm {
     pub csrf_token: String,
+    // Creation requires both fields. Neither can be changed by an edit.
+    pub app_id: Option<uuid::Uuid>,
+    pub identifier: Option<String>,
     pub client_type: String,
-    #[serde(default)]
-    pub secret: String,
     pub name: String,
-    #[serde(default)]
     pub login_uri: String,
     pub redirect_uris: String,
     pub post_logout_redirect_uris: String,
     pub scopes: String,
+    // Only authorized operators receive this control.
     pub service_introspection_enabled: Option<bool>,
     pub grant_types: String,
-    #[serde(default)]
     pub require_pkce: bool,
-    #[serde(default = "default_access_token_ttl")]
     pub access_token_ttl: i32,
-    #[serde(default = "default_refresh_token_ttl")]
     pub refresh_token_ttl: i32,
-    #[serde(default = "default_id_token_ttl")]
     pub id_token_ttl: i32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientSettingsForm {
-    #[serde(default)]
-    pub csrf_token: String,
-    pub client_type: String,
-    #[serde(default)]
-    pub secret: String,
-    pub name: String,
-    #[serde(default)]
-    pub login_uri: String,
-    pub redirect_uris: String,
-    pub post_logout_redirect_uris: String,
-    pub scopes: String,
-    pub service_introspection_enabled: Option<bool>,
-    pub grant_types: String,
-    #[serde(default)]
-    pub require_pkce: bool,
-    #[serde(default = "default_access_token_ttl")]
-    pub access_token_ttl: i32,
-    #[serde(default = "default_refresh_token_ttl")]
-    pub refresh_token_ttl: i32,
-    #[serde(default = "default_id_token_ttl")]
-    pub id_token_ttl: i32,
-}
-
-impl From<CreateClientForm> for ClientSettingsForm {
-    fn from(form: CreateClientForm) -> Self {
-        Self {
-            csrf_token: form.csrf_token,
-            client_type: form.client_type,
-            secret: form.secret,
-            name: form.name,
-            login_uri: form.login_uri,
-            redirect_uris: form.redirect_uris,
-            post_logout_redirect_uris: form.post_logout_redirect_uris,
-            scopes: form.scopes,
-            service_introspection_enabled: form.service_introspection_enabled,
-            grant_types: form.grant_types,
-            require_pkce: form.require_pkce,
-            access_token_ttl: form.access_token_ttl,
-            refresh_token_ttl: form.refresh_token_ttl,
-            id_token_ttl: form.id_token_ttl,
-        }
-    }
-}
-
-const fn default_access_token_ttl() -> i32 {
-    7200
-}
-const fn default_refresh_token_ttl() -> i32 {
-    2592000
-}
-const fn default_id_token_ttl() -> i32 {
-    7200
 }
 
 // === User List ===
 
 #[derive(Debug, serde::Serialize)]
 pub struct UserListView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub users: Vec<UserSummary>,
     pub page: u64,
@@ -205,7 +132,7 @@ pub struct UserListView {
 
 #[derive(Debug, serde::Serialize)]
 pub struct UserFormView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub mode: String,
     pub user_id: String,
@@ -214,41 +141,21 @@ pub struct UserFormView {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct UserFormData {
-    #[serde(default)]
-    pub csrf_token: String,
-    #[serde(default)]
     pub username: String,
     pub email: String,
-    #[serde(default)]
     pub phone: String,
-    #[serde(default)]
     pub nickname: String,
-    #[serde(default)]
     pub avatar_url: String,
 }
 
 // === User Detail ===
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct UserAccessRow {
-    pub access_revision: i64,
-    pub direct: bool,
-    #[serde(with = "time::serde::rfc3339::option")]
-    pub until: Option<time::OffsetDateTime>,
-    pub app_id: uuid::Uuid,
-    pub app_code: String,
-    pub app_name: String,
-    pub app_logo_url: Option<String>,
-    pub status: String,
-}
-
 #[derive(Debug, serde::Serialize)]
 pub struct UserDetailView {
-    pub tenant_creation_policy: Option<crate::service::tenant_policy::TenantPolicy>,
-    pub layout: DashboardLayout,
+    pub tenant_creation_policy: Option<crate::service::organizations::tenant_policy::TenantPolicy>,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub user: UserSummary,
     pub identities: Vec<crate::db::helper::admin::UserIdentityRow>,
@@ -257,21 +164,21 @@ pub struct UserDetailView {
     pub error: String,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct UserStatusForm {
     #[serde(default)]
     pub csrf_token: String,
     pub status: String,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct ResetPasswordForm {
     #[serde(default)]
     pub csrf_token: String,
     pub new_password: String,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct GrantAppForm {
     pub access_revision: Option<i64>,
     #[serde(default)]
@@ -283,7 +190,7 @@ pub struct GrantAppForm {
     pub restore: bool,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct RevokeAppForm {
     pub access_revision: i64,
     #[serde(default)]
@@ -295,7 +202,7 @@ pub struct RevokeAppForm {
 
 #[derive(Debug, serde::Serialize)]
 pub struct ProviderListView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub providers: Vec<ProviderSummary>,
     pub page: u64,
@@ -304,9 +211,9 @@ pub struct ProviderListView {
 
 // === Provider Form ===
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct ProviderFormView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub mode: String,
     pub provider_id: String,
@@ -314,9 +221,9 @@ pub struct ProviderFormView {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Default, Deserialize, serde::Serialize)]
 pub struct ProviderFormData {
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub csrf_token: String,
     pub code: String,
     pub name: String,
@@ -330,6 +237,7 @@ pub struct ProviderFormData {
     #[serde(default)]
     pub end_session_endpoint: String,
     pub client_id: String,
+    #[serde(skip_serializing)]
     pub client_secret: String,
     pub scopes: String,
     pub settings: String,
@@ -343,7 +251,7 @@ pub struct ProviderFormData {
 
 #[derive(Debug, serde::Serialize)]
 pub struct ProviderDetailView {
-    pub layout: DashboardLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub provider: ProviderSummary,
     pub keys: Vec<KeySummary>,
@@ -351,7 +259,7 @@ pub struct ProviderDetailView {
     pub error: String,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct KeyForm {
     #[serde(default)]
     pub csrf_token: String,
@@ -392,6 +300,18 @@ pub struct ClientSummary {
     pub access_token_ttl_seconds: i32,
     pub refresh_token_ttl_seconds: i32,
     pub id_token_ttl_seconds: i32,
+    pub credential_owner: String,
+    pub credential_revision: i64,
+    pub secret_idle: bool,
+    pub secret_ttl_days: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub secret_issued_at: Option<time::OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub secret_expires_at: Option<time::OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_secret_use: Option<time::OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_previous_use: Option<time::OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub previous_secret_expires_at: Option<time::OffsetDateTime>,
     pub status: String,
@@ -418,6 +338,17 @@ impl From<oauth_clients::Model> for ClientSummary {
             access_token_ttl_seconds: model.access_token_ttl_seconds,
             refresh_token_ttl_seconds: model.refresh_token_ttl_seconds,
             id_token_ttl_seconds: model.id_token_ttl_seconds,
+            credential_owner: model.credential_owner,
+            credential_revision: model.credential_revision,
+            secret_idle: model
+                .last_secret_use
+                .or(model.secret_issued_at)
+                .is_some_and(|t| t < time::OffsetDateTime::now_utc() - time::Duration::days(90)),
+            secret_ttl_days: model.secret_ttl_days,
+            secret_issued_at: model.secret_issued_at,
+            secret_expires_at: model.secret_expires_at,
+            last_secret_use: model.last_secret_use,
+            last_previous_use: model.last_previous_use,
             previous_secret_expires_at: model.previous_secret_expires_at,
             status: model.status.to_string(),
         }
@@ -494,6 +425,7 @@ pub struct AppSummary {
     pub status: String,
     pub system: bool,
     pub tenant_mode: String,
+    pub enforce_mfa: bool,
     pub organization_access: String,
     pub organization_auto_access: bool,
     pub max_sessions: i32,
@@ -510,11 +442,12 @@ impl From<apps::Model> for AppSummary {
             description: model.description,
             homepage_url: model
                 .homepage_url
-                .filter(|v| crate::service::app::homepage(v).is_some()),
+                .filter(|v| crate::service::applications::app::homepage(v).is_some()),
             logo_url: model.logo_url,
             status: model.status.to_string(),
             system: model.system,
             tenant_mode: model.tenant_mode,
+            enforce_mfa: model.enforce_mfa,
             organization_access: model.organization_access,
             organization_auto_access: model.organization_auto_access,
             max_sessions: model.max_sessions,
@@ -552,12 +485,9 @@ impl From<users::Model> for UserSummary {
 }
 
 impl UserSummary {
-    pub fn from_authorized(
-        user: users::Model,
-        access: &crate::service::permissions::Access,
-    ) -> Self {
+    pub fn from_authorized(user: users::Model, access: &permissions::Access) -> Self {
         let mut row = Self::from(user);
-        if !access.can_global(crate::service::permissions::Permission::UsersSensitiveRead) {
+        if !access.can_global(permissions::Permission::UsersSensitiveRead) {
             row.email = row.email.map(|_| "***".into());
             row.phone = row.phone.map(|_| "***".into());
         }

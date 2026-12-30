@@ -32,8 +32,7 @@ class DockerDeployTest(unittest.TestCase):
         ):
             (self.root / directory).mkdir(parents=True)
         shutil.copytree(ROOT / "deploy/pero", self.root / "deploy/pero")
-        for file in ("package-production-config.sh", "sync-deploy-config.py"):
-            shutil.copy2(ROOT / "scripts" / file, self.root / "scripts" / file)
+        shutil.copy2(ROOT / "scripts/package-production-config.sh", self.root / "scripts")
         shutil.copy2(ROOT / ".gitignore", self.root / ".gitignore")
         shutil.copy2(
             ROOT / "services/user-center/config/default.toml",
@@ -42,9 +41,10 @@ class DockerDeployTest(unittest.TestCase):
         self.config = self.root / "local/deploy/pero/config"
         (self.config / "production.toml").write_text(
             '[database]\nurl="postgres://fixture:dummy@127.0.0.1:5432/fixture"\n'
-            'encrypt_key="fixture-encryption"\n[obsolete]\nremoved="old-field"\n'
+            'encrypt_key="fixture-encryption"\n[log]\nmax_files=14\n'
         )
-        for file in ("bootstrap.toml", "keys/private.pem", "keys/public.pem"):
+        (self.config / "bootstrap.toml").write_text('[admin]\nusername="fixture"\n')
+        for file in ("keys/private.pem", "keys/public.pem"):
             (self.config / file).write_text("non-secret test fixture")
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         self.env = {**os.environ, "PERO_PYTHON": sys.executable}
@@ -79,8 +79,12 @@ class DockerDeployTest(unittest.TestCase):
             self.assertEqual(
                 production["database"]["encrypt_key"], "fixture-encryption"
             )
-            self.assertIn("notification", production)
-            self.assertNotIn("obsolete", production)
+            self.assertNotIn("notification", production)
+            self.assertEqual(archive.extractfile("config/production.toml").read(),
+                             (self.config / "production.toml").read_bytes())
+            defaults = tomllib.loads(archive.extractfile("config/default.toml").read().decode())
+            self.assertIn("notification", defaults)
+            self.assertEqual(production["log"]["max_files"], 14)
             self.assertEqual(archive.getmember("config").mode, 0o700)
             for name in (
                 "production.toml",
@@ -147,7 +151,6 @@ from = "+12025550123"
         self.assertEqual(
             production["notification"]["sms"]["auth_token"], "fixture-token"
         )
-        self.assertNotIn("obsolete", production)
 
     def test_invalid_config_preserves_previous_package(self):
         self.assertEqual(self.run_packager().returncode, 0)
@@ -164,17 +167,28 @@ from = "+12025550123"
         self.assertNotEqual(self.run_packager().returncode, 0)
         self.assertFalse(self.archive.exists())
 
-    def test_optimized_python_still_rejects_lossy_toml(self):
+    def test_rejects_invalid_types_without_logging_values(self):
         self.env["PYTHONOPTIMIZE"] = "1"
-        # The emitter would turn the literal dotted key into nested tables.
         (self.config / "production.toml").write_text(
             '[database]\nencrypt_key = { "part.one" = "private-fixture" }\n'
         )
         result = self.run_packager()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("TOML serialization", result.stderr)
+        self.assertIn("configuration type", result.stderr)
         self.assertNotIn("private-fixture", result.stdout + result.stderr)
         self.assertFalse(self.archive.exists())
+
+    def test_unknown_sections_and_malformed_bootstrap_stop_packaging(self):
+        for name, value in (("bootstrap.toml", "private-fixture!"),
+                            ("production.toml", '[unknown]\nkey="private-fixture"')):
+            path = self.config / name
+            original = path.read_bytes()
+            path.write_text(value)
+            result = self.run_packager()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("private-fixture", result.stdout + result.stderr)
+            self.assertFalse(self.archive.exists())
+            path.write_bytes(original)
 
     def test_frontend_static_override_survives_packaging(self):
         path = self.config / "production.toml"
@@ -183,8 +197,6 @@ from = "+12025550123"
             + """
 [frontend]
 static_dir = "prd/ui/static"
-[askama]
-static_dir = "obsolete/path"
 """
         )
         self.assertEqual(self.run_packager().returncode, 0)
@@ -193,7 +205,6 @@ static_dir = "obsolete/path"
                 archive.extractfile("config/production.toml").read().decode()
             )
         self.assertEqual(production["frontend"]["static_dir"], "prd/ui/static")
-        self.assertNotIn("askama", production)
 
     def test_git_allows_templates_and_ignores_secrets_and_outputs(self):
         for path in (
@@ -379,11 +390,11 @@ class ProductionDeployTest(unittest.TestCase):
         self.engine = self.root / 'engine.json'
         self.calls = self.root / 'calls'
         self.history = [['001_init.sql', 'a'*64], ['002_base.sql', 'b'*64]]
-        legacy = 'sha256:' + '0'*64
+        installed = 'sha256:' + '0'*64
         self.engine.write_text(json.dumps({
-            'images': {'pero-user-center:git-000000000000': legacy},
-            'compiled': {legacy: self.history}, 'db': self.history,
-            'running': legacy, 'status': 'running',
+            'images': {'pero-user-center:git-000000000000': installed},
+            'compiled': {installed: self.history}, 'db': self.history,
+            'running': installed, 'status': 'running',
         }))
         self.journal = self.runtime / '.pero-release/state.json'
         self.archive = self.release / 'pero-user-center-linux-amd64.tar.gz'
@@ -427,7 +438,7 @@ class ProductionDeployTest(unittest.TestCase):
     def state(self):
         return json.loads(self.journal.read_text())
 
-    def test_release_and_legacy_rollback_refusal(self):
+    def test_release_and_installed_rollback_refusal(self):
         calls = self.invoke()
         self.assertIn('image load', calls)
         self.assertIn('--no-build', calls)
@@ -440,8 +451,21 @@ class ProductionDeployTest(unittest.TestCase):
         self.assertEqual(self.journal.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.journal.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.state()['previous']['image'], 'sha256:' + '0'*64)
+        self.assertNotIn('migrations', self.state()['previous'])
+        self.assertNotIn('before', self.state()['previous'])
         self.assertNotIn(' up ', self.invoke('--rollback', success=False))
         self.assertNotIn(' up ', self.invoke('--check'))
+
+    def test_missing_release_evidence_and_corrupt_journal_fail_before_stopping(self):
+        self.invoke()
+        self.package('2')
+        self.invoke()
+        state = self.state()
+        del state['previous']['before']
+        self.journal.write_text(json.dumps(state))
+        self.assertNotIn('docker stop', self.invoke('--rollback', success=False))
+        self.journal.write_text('{}')
+        self.assertNotIn('image load', self.invoke(success=False))
 
     def test_corruption_and_mutex_before_switch(self):
         for path in (self.archive, self.release / 'pero-image.env', self.release / 'pero/compose.yaml'):

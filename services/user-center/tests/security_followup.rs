@@ -7,16 +7,12 @@ use axum::{
     response::IntoResponse,
 };
 use axum_extra::extract::cookie::CookieJar;
-use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+use sea_orm::TransactionTrait;
 use tower::ServiceExt;
 use uuid::Uuid;
 const PRIVATE: &str = include_str!("../../../tests/fixtures/rsa-private.pem");
 const PUBLIC: &str = include_str!("../../../tests/fixtures/rsa-public.pem");
-async fn sql(db: &sea_orm::DatabaseConnection, q: &str, v: Vec<sea_orm::Value>) {
-    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, q, v))
-        .await
-        .unwrap();
-}
+use database::sql;
 #[tokio::test]
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn authorization_and_recovery_regressions() {
@@ -28,11 +24,7 @@ async fn authorization_and_recovery_regressions() {
  "redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap(),"connect_timeout_secs":1,"command_timeout_secs":1},
  "sso":{"cookie_signing_secret":"review-test-only-secret-long-enough","session_idle_ttl_seconds":1800},
  "oidc":{"issuer":issuer},"password_reset":{"signing_key":"review-test-only-reset-secret-long-enough"}})).unwrap();
-    let (db, guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = user_center::state::app::AppState::new(cfg, db.clone(), cache, http);
+    let (db, guard, state) = database::start(cfg).await;
     let (user, provider, key) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sql(&db,"INSERT INTO users(id,username,email,email_verified_at) VALUES ($1,'review_user','old@example.test',now())",vec![user.into()]).await;
     sql(&db,"INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES ($1,'local','Local','local',$2)",vec![provider.into(),issuer.clone().into()]).await;
@@ -41,10 +33,12 @@ async fn authorization_and_recovery_regressions() {
         .await
         .unwrap();
     let password =
-        user_center::service::password::PasswordIdentityService::hash_password("OriginalPass123!")
-            .await
-            .unwrap();
-    user_center::service::password::PasswordIdentityService::create_hashed(
+        user_center::service::accounts::password::PasswordIdentityService::hash_password(
+            "OriginalPass123!",
+        )
+        .await
+        .unwrap();
+    user_center::service::accounts::password::PasswordIdentityService::create_hashed(
         &db,
         user,
         provider,
@@ -78,15 +72,12 @@ async fn authorization_and_recovery_regressions() {
         )
         .await;
     }
-    let (raw_old, sid_old) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
-    let tenant = user_center::service::tenant_context::resolve(&db, user, app_a, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let (raw_old, sid_old) = database::create_session(&state, user).await;
+    let tenant =
+        user_center::service::organizations::tenant_context::resolve(&db, user, app_a, None)
+            .await
+            .unwrap()
+            .unwrap();
     let rp_sid =
         database::client_session(&db, user, app_a, client_a, sid_old, Some(tenant.tenant_id)).await;
     let old_at = pero_utils::oauth::jwt::sign_access_token_with_key(
@@ -122,8 +113,7 @@ async fn authorization_and_recovery_regressions() {
         vec![user.into(), client_a.into()],
     )
     .await;
-    let app = user_center::router::build(state.clone());
-    // A verification link must survive authentication, including its nonce.
+    let app = database::browser(&state, user);
     let verify_path = "/account/profile/verify-contact?nonce=contact-link";
     let response = app
         .clone()
@@ -151,7 +141,7 @@ async fn authorization_and_recovery_regressions() {
     );
 
     // Supported-but-disallowed grants differ from grants the server cannot handle.
-    sql(&db, "UPDATE oauth_clients SET type='public',grant_types=ARRAY['authorization_code']::citext[] WHERE id=$1", vec![client_b.into()]).await;
+    sql(&db, "UPDATE oauth_clients SET type='public',secret_hash=NULL,grant_types=ARRAY['authorization_code']::text[] WHERE id=$1", vec![client_b.into()]).await;
     for (grant, expected) in [
         ("refresh_token", "unauthorized_client"),
         ("client_credentials", "unauthorized_client"),
@@ -178,7 +168,7 @@ async fn authorization_and_recovery_regressions() {
             expected
         );
     }
-    sql(&db, "UPDATE oauth_clients SET type='confidential',grant_types=ARRAY['authorization_code','refresh_token']::citext[] WHERE id=$1", vec![client_b.into()]).await;
+    sql(&db, "UPDATE oauth_clients SET type='confidential',secret_hash='test-hash',grant_types=ARRAY['authorization_code','refresh_token']::text[] WHERE id=$1", vec![client_b.into()]).await;
     sql(
         &db,
         "UPDATE oauth_clients SET require_pkce=true WHERE id=$1",
@@ -216,18 +206,12 @@ async fn authorization_and_recovery_regressions() {
     // Refuse disallowed grants before creating any authorization state or consent UI.
     sql(
         &db,
-        "UPDATE oauth_clients SET grant_types=ARRAY['refresh_token']::citext[] WHERE id=$1",
+        "UPDATE oauth_clients SET grant_types=ARRAY['urn:ietf:params:oauth:grant-type:device_code','refresh_token']::text[] WHERE id=$1",
         vec![client_a.into()],
     )
     .await;
-    let before = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT count(*) AS n FROM authorization_requests",
-        ))
+    let before = database::row(&db, "SELECT count(*) AS n FROM authorization_requests", [])
         .await
-        .unwrap()
-        .unwrap()
         .try_get::<i64>("", "n")
         .unwrap();
     let response = app.clone().oneshot(Request::builder()
@@ -237,18 +221,12 @@ async fn authorization_and_recovery_regressions() {
     assert!(
         location.contains("error=unauthorized_client") && location.contains("state=grant-check")
     );
-    let after = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT count(*) AS n FROM authorization_requests",
-        ))
+    let after = database::row(&db, "SELECT count(*) AS n FROM authorization_requests", [])
         .await
-        .unwrap()
-        .unwrap()
         .try_get::<i64>("", "n")
         .unwrap();
     assert_eq!(before, after);
-    sql(&db, "UPDATE oauth_clients SET grant_types=ARRAY['authorization_code','refresh_token']::citext[] WHERE id=$1", vec![client_a.into()]).await;
+    sql(&db, "UPDATE oauth_clients SET grant_types=ARRAY['authorization_code','refresh_token']::text[] WHERE id=$1", vec![client_a.into()]).await;
     for (age, expected) in [
         (0, "error=login_required"),
         (30, "error=login_required"),
@@ -322,22 +300,18 @@ async fn authorization_and_recovery_regressions() {
         .unwrap();
     state.cache.set(rate_key.clone(), &60_u64).await.unwrap();
     let count_requests = || async {
-        db.query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT count(*) AS n FROM authorization_requests".to_owned(),
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get::<i64>("", "n")
-        .unwrap()
+        database::row(&db, "SELECT count(*) AS n FROM authorization_requests", [])
+            .await
+            .try_get::<i64>("", "n")
+            .unwrap()
     };
     let before = count_requests().await;
+    let router = user_center::router::build(state.clone());
     for uri in [
         "/oauth2/authorize?client_id=admin-client&redirect_uri=https%3A%2F%2Fclient.example.test%2Fcallback&response_type=code&scope=openid",
         "/sso/social/unknown/login",
     ] {
-        let denied = app
+        let denied = router
             .clone()
             .oneshot(
                 Request::get(uri)
@@ -361,10 +335,10 @@ async fn authorization_and_recovery_regressions() {
     )
     .unwrap();
     sql(&db,"INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '1 hour')",vec![user.into(),pero_utils::crypto::sha256_hex(&reset).into()]).await;
-    user_center::service::notify::enqueue(
+    user_center::service::messaging::notify::enqueue(
         &db,
-        user_center::service::notify::Owner::User(user),
-        &user_center::service::notify::Notification {
+        user_center::service::messaging::notify::Owner::User(user),
+        &user_center::service::messaging::notify::Notification {
             channel: "email",
             kind: "reset_password",
             to: "old@example.test",
@@ -389,7 +363,7 @@ async fn authorization_and_recovery_regressions() {
             .unwrap()
             .unwrap(),
         session: actor.session,
-        access: user_center::service::permissions::Access {
+        access: user_center::service::administration::permissions::Access {
             super_admin: true,
             ..Default::default()
         },
@@ -409,46 +383,27 @@ async fn authorization_and_recovery_regressions() {
         serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
         0
     );
-    let result = user_center::service::account::AccountService::new(&state)
+    let result = user_center::service::accounts::account::AccountService::new(&state)
         .reset_password(&reset, "ChangedPass456!", "ChangedPass456!")
         .await;
     assert!(result.is_err());
-    let queued = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT count(*) AS n FROM notification_outbox WHERE kind IN ('reset_password','verify_contact')".to_owned(),
-        ))
-        .await
-        .unwrap()
-        .unwrap();
+    let queued = database::row(&db, "SELECT count(*) AS n FROM notification_outbox WHERE kind IN ('reset_password','verify_contact')", []).await;
     assert_eq!(queued.try_get::<i64>("", "n").unwrap(), 0);
     // Cancellation waiting behind verification must recheck the row state.
     let contact_id = Uuid::now_v7();
     sql(&db, "INSERT INTO contact_change_requests(id,user_id,change_type,new_value,verification_code_hash,nonce,expires_at) VALUES($1,$2,'email','cancel-race@example.test','hash','cancel-race',now()+interval '15 minutes')", vec![contact_id.into(), user.into()]).await;
     let verification = db.begin().await.unwrap();
-    let verifier_pid: i32 = verification
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid",
-        ))
+    let verifier_pid: i32 = database::row(&verification, "SELECT pg_backend_pid() AS pid", [])
         .await
-        .unwrap()
-        .unwrap()
         .try_get("", "pid")
         .unwrap();
-    verification
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE contact_change_requests SET status='verified',verified_at=now() WHERE id=$1",
-            [contact_id.into()],
-        ))
-        .await
-        .unwrap();
-    let (contact_token, _) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    database::sql(
+        &verification,
+        "UPDATE contact_change_requests SET status='verified',verified_at=now() WHERE id=$1",
+        [contact_id.into()],
+    )
+    .await;
+    let (contact_token, _) = database::create_session(&state, user).await;
     let contact_session = state
         .session_service()
         .validate(&contact_token)
@@ -457,33 +412,20 @@ async fn authorization_and_recovery_regressions() {
         .unwrap();
     let cancel_state = state.clone();
     let cancellation = tokio::spawn(async move {
-        user_center::service::contact::ContactVerificationService::new(&cancel_state)
+        user_center::service::accounts::contact::ContactVerificationService::new(&cancel_state)
             .cancel_contact(&contact_session, "cancel-race")
             .await
             .map_err(|_| ())
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = db.query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))) AS blocked",
-                [verifier_pid.into()],
-            )).await.unwrap().unwrap().try_get("", "blocked").unwrap();
-            if blocked { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }).await.unwrap();
+    database::wait_for_lock(&db, verifier_pid).await;
     verification.commit().await.unwrap();
     assert!(cancellation.await.unwrap().is_err());
-    let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT status::text AS status FROM contact_change_requests WHERE id=$1",
-            [contact_id.into()],
-        ))
-        .await
-        .unwrap()
-        .unwrap();
+    let row = database::row(
+        &db,
+        "SELECT status::text AS status FROM contact_change_requests WHERE id=$1",
+        [contact_id.into()],
+    )
+    .await;
     assert_eq!(row.try_get::<String>("", "status").unwrap(), "verified");
     // Use a fresh pool for each DDL fault so cached plans cannot bind to public fallback tables.
     for table in [
@@ -491,7 +433,7 @@ async fn authorization_and_recovery_regressions() {
         "oauth_clients",
         "users",
         "apps",
-        "user_app_access",
+        "app_access_terms",
         "sso_sessions",
         "identity_providers",
         "contact_change_requests",
@@ -533,39 +475,55 @@ async fn authorization_and_recovery_regressions() {
         let http =
             pero_http_client_reqwest::ReqwestHttpClient::from_config(&config.http_config).unwrap();
         let fault_state = user_center::state::app::AppState::new(config, fault_db, cache, http);
+        let userinfo = || {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {old_at}").parse().unwrap());
+            user_center::api::userinfo::userinfo(State(fault_state.clone()), headers)
+        };
+        assert_eq!(
+            userinfo().await.status(),
+            axum::http::StatusCode::OK,
+            "before injecting {table}"
+        );
+        // PostgreSQL views bind to relation IDs, so a base table rename leaves
+        // the grant view readable. Remove the dependency used by UserInfo.
+        let kind = if table == "app_access_terms" {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
         sql(
             &db,
-            &format!("ALTER TABLE {table} RENAME TO unavailable_{table}"),
+            &format!("ALTER {kind} {table} RENAME TO unavailable_{table}"),
             vec![],
         )
         .await;
         let response = match table {
             "password_reset_tokens" => {
-                use user_center::web::sso::{
-                    dto::ResetPasswordForm,
-                    reset_password::{self, ResetQuery},
-                };
+                use user_center::web::sso::{dto::ResetPasswordForm, reset_password};
+                let jar = CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
+                    "pero_password_reset",
+                    reset.clone(),
+                ));
+                let mut headers = HeaderMap::new();
+                headers.insert("authorization", format!("Bearer {reset}").parse().unwrap());
                 let response = reset_password::get_reset(
                     State(fault_state.clone()),
                     CookieJar::new(),
-                    axum::extract::Query(ResetQuery {
-                        token: Some(reset.clone()),
-                    }),
+                    headers,
                 )
                 .await;
                 assert_eq!(
                     response.status(),
                     axum::http::StatusCode::SERVICE_UNAVAILABLE
                 );
-                let (jar, csrf_token) = fault_state.web_security().ensure_csrf(CookieJar::new());
+                let (jar, csrf_token) = fault_state.web_security().ensure_csrf(jar);
                 reset_password::post_reset(
                     State(fault_state),
                     jar,
-                    axum::extract::Query(ResetQuery {
-                        token: Some(reset.clone()),
-                    }),
                     Form(ResetPasswordForm {
                         csrf_token,
+                        flow: pero_utils::crypto::sha256_hex(&format!("pero/reset/{reset}")),
                         new_password: "ResetPassword123!".into(),
                         confirm_password: "ResetPassword123!".into(),
                     }),
@@ -617,18 +575,11 @@ async fn authorization_and_recovery_regressions() {
                     .await
                     .unwrap()
             }
-            _ => {
-                user_center::api::userinfo::userinfo(State(fault_state), {
-                    let mut headers = axum::http::HeaderMap::new();
-                    headers.insert("authorization", format!("Bearer {old_at}").parse().unwrap());
-                    headers
-                })
-                .await
-            }
+            _ => userinfo().await,
         };
         sql(
             &db,
-            &format!("ALTER TABLE unavailable_{table} RENAME TO {table}"),
+            &format!("ALTER {kind} unavailable_{table} RENAME TO {table}"),
             vec![],
         )
         .await;
@@ -640,11 +591,7 @@ async fn authorization_and_recovery_regressions() {
         );
     }
     // Password changes preserve credentials on failure and revoke every login on success.
-    let (changing, _) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    let (changing, _) = database::create_session(&state, user).await;
     let session = state
         .session_service()
         .validate(&changing)
@@ -652,7 +599,7 @@ async fn authorization_and_recovery_regressions() {
         .unwrap()
         .unwrap();
     sql(&db, "INSERT INTO contact_change_requests(user_id,change_type,new_value,verification_code_hash,nonce,expires_at) VALUES($1,'email','pending@example.test','hash','before-password-change',now()+interval '15 minutes')", vec![user.into()]).await;
-    let account = user_center::service::account::AccountService::new(&state);
+    let account = user_center::service::accounts::account::AccountService::new(&state);
     assert!(matches!(
         account
             .change_password(
@@ -702,7 +649,7 @@ async fn authorization_and_recovery_regressions() {
             .is_none()
     );
     assert!(
-        user_center::service::contact::ContactVerificationService::new(&state)
+        user_center::service::accounts::contact::ContactVerificationService::new(&state)
             .load_pending_request(user, "before-password-change")
             .await
             .ok()
@@ -714,6 +661,7 @@ async fn authorization_and_recovery_regressions() {
         State(state.clone()),
         jar.clone(),
         axum::extract::Query(Default::default()),
+        HeaderMap::new(),
     )
     .await;
     let body = axum::body::to_bytes(response.into_body(), 4096)

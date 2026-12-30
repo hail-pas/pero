@@ -1,16 +1,20 @@
-use crate::service::application_request::PENDING_REQUESTS;
-use crate::service::permissions::{Access, Permission as P};
+use crate::{
+    db::{
+        entity::{
+            apps, identity_provider_keys, identity_providers, oauth_clients, user_app_access, users,
+        },
+        enums::{CommonStatus, UserStatus},
+    },
+    service::{
+        administration::permissions::{Access, Permission as P},
+        admission::application_request::PENDING_REQUESTS,
+    },
+};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, sea_query::Expr,
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
+    QuerySelect, sea_query::Expr,
 };
 use uuid::Uuid;
-
-use crate::config::DASHBOARD_PAGE_SIZE;
-use crate::db::entity::{
-    apps, identity_provider_keys, identity_providers, oauth_clients, user_app_access, users,
-};
-use crate::db::enums::{CommonStatus, UserStatus};
 
 fn non_empty(s: &str) -> Option<&str> {
     let trimmed = s.trim();
@@ -44,7 +48,9 @@ pub async fn list_apps(
     access: &Access,
     pending_for: Option<Uuid>,
 ) -> Result<(Vec<AppWithCategory>, u64), DbErr> {
-    let mut query = apps::Entity::find().order_by_desc(apps::Column::CreatedAt);
+    let mut query = apps::Entity::find()
+        .order_by_desc(apps::Column::CreatedAt)
+        .order_by_desc(apps::Column::Id);
     if !access.super_admin || pending_for.is_some() {
         query = query.filter(apps::Column::System.eq(false));
     }
@@ -58,15 +64,13 @@ pub async fn list_apps(
     }
 
     if let Some(reviewer) = pending_for {
-        query = query
-            .filter(Expr::cust_with_values(
-                format!(
-                    "EXISTS (SELECT 1 FROM current_app_requests r
+        query = query.filter(Expr::cust_with_values(
+            format!(
+                "EXISTS (SELECT 1 FROM current_app_requests r
                          WHERE r.app_id = apps.id AND {PENDING_REQUESTS})"
-                ),
-                [sea_orm::Value::from(access.super_admin), reviewer.into()],
-            ))
-            .order_by_desc(apps::Column::Id);
+            ),
+            [sea_orm::Value::from(access.super_admin), reviewer.into()],
+        ));
     }
 
     if let Some(s) = non_empty(status)
@@ -83,7 +87,7 @@ pub async fn list_apps(
         );
     }
 
-    let pages = query
+    let query = query
         .expr_as(
             Expr::cust(
                 "(SELECT c.name::text FROM app_portal_settings s
@@ -92,15 +96,8 @@ pub async fn list_apps(
             ),
             "category",
         )
-        .into_model::<AppWithCategory>()
-        .paginate(db, DASHBOARD_PAGE_SIZE);
-    let total = pages.num_pages().await?;
-    let rows = if page <= total {
-        pages.fetch_page(page.saturating_sub(1)).await?
-    } else {
-        vec![]
-    };
-    Ok((rows, total))
+        .into_model::<AppWithCategory>();
+    crate::db::page(db, query, page).await
 }
 
 pub async fn find_app_by_id(
@@ -160,7 +157,7 @@ pub async fn list_users(
         query = query.filter(search);
     }
 
-    pero_db_seaorm::paginate!(query, db, page, DASHBOARD_PAGE_SIZE)
+    crate::db::page(db, query, page).await
 }
 
 pub async fn find_user_by_id(
@@ -184,9 +181,8 @@ pub async fn list_user_identities(
     db: &DatabaseConnection,
     user_id: Uuid,
 ) -> Result<Vec<UserIdentityRow>, DbErr> {
-    use sea_orm::{DbBackend, FromQueryResult, Statement};
-    UserIdentityRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    use sea_orm::FromQueryResult;
+    UserIdentityRow::find_by_statement(crate::db::pg(
         "SELECT i.id, i.kind::text, i.last_login_at, p.name AS provider_name, p.code::text AS provider_code
          FROM identities i JOIN identity_providers p ON p.id=i.provider_id
          WHERE i.user_id=$1 AND i.unbound_at IS NULL ORDER BY i.created_at, i.id",
@@ -196,26 +192,52 @@ pub async fn list_user_identities(
     .await
 }
 
+#[derive(Debug, Clone, serde::Serialize, sea_orm::FromQueryResult)]
+pub struct UserAccessRow {
+    pub access_revision: i64,
+    pub direct: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub until: Option<time::OffsetDateTime>,
+    pub app_id: uuid::Uuid,
+    pub app_code: String,
+    pub app_name: String,
+    pub app_logo_url: Option<String>,
+    pub status: String,
+}
+
 pub async fn list_user_access(
     db: &DatabaseConnection,
     user_id: Uuid,
     access: &Access,
-) -> Result<Vec<(user_app_access::Model, apps::Model)>, DbErr> {
+) -> Result<Vec<UserAccessRow>, DbErr> {
     let mut query = super::user::effective_app_access()
         .filter(user_app_access::Column::AdmissionOrigin.ne("none"));
     if !access.super_admin {
         query =
             query.filter(user_app_access::Column::AppId.is_in(access.app_ids(P::AppsMembersRead)));
     }
-    let rows = query
+    query
         .filter(user_app_access::Column::UserId.eq(user_id))
-        .find_also_related(apps::Entity)
+        .inner_join(apps::Entity)
+        .select_only()
+        .columns([
+            user_app_access::Column::AccessRevision,
+            user_app_access::Column::AppId,
+        ])
+        .expr_as(
+            Expr::cust("user_app_access.direct_source IS NOT NULL"),
+            "direct",
+        )
+        .column_as(user_app_access::Column::ExplicitUntil, "until")
+        .expr_as(Expr::cust("user_app_access.status::text"), "status")
+        .expr_as(Expr::cust("apps.code::text"), "app_code")
+        .column_as(apps::Column::Name, "app_name")
+        .column_as(apps::Column::LogoUrl, "app_logo_url")
+        .order_by_asc(apps::Column::Name)
+        .order_by_asc(apps::Column::Id)
+        .into_model::<UserAccessRow>()
         .all(db)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(access, app)| app.map(|app| (access, app)))
-        .collect())
+        .await
 }
 
 pub async fn list_all_apps_brief(
@@ -252,9 +274,10 @@ pub async fn list_providers(
     db: &DatabaseConnection,
     page: u64,
 ) -> Result<(Vec<identity_providers::Model>, u64), DbErr> {
-    let query =
-        identity_providers::Entity::find().order_by_asc(identity_providers::Column::CreatedAt);
-    pero_db_seaorm::paginate!(query, db, page, DASHBOARD_PAGE_SIZE)
+    let query = identity_providers::Entity::find()
+        .order_by_asc(identity_providers::Column::CreatedAt)
+        .order_by_asc(identity_providers::Column::Id);
+    crate::db::page(db, query, page).await
 }
 
 pub async fn find_provider_by_id(
@@ -271,6 +294,7 @@ pub async fn list_keys_by_provider(
     identity_provider_keys::Entity::find()
         .filter(identity_provider_keys::Column::ProviderId.eq(provider_id))
         .order_by_desc(identity_provider_keys::Column::CreatedAt)
+        .order_by_desc(identity_provider_keys::Column::Id)
         .all(db)
         .await
 }

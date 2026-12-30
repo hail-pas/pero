@@ -9,7 +9,7 @@
 - 两个接口都用表单 POST 和 `csrf_token`。`/account/reauth/passkey/start` 提交 `redirect`，需要 MFA 时提交页面原有的 `mfa_challenge`。返回 `data.ceremony_id` 和 `data.publicKey`。`/account/reauth/passkey/finish` 提交 `ceremony_id`、`credential`（WebAuthn JSON 字符串）及必要的 `code`；站内返回目标只取开始时服务端校验的值。单段 `POST /account/reauth/{provider}` 不变。
 - `passkey:reauth:v1` 与绑定、登录分开，Redis 原子取出并删除，最长 120 秒；验证器挑战按页面签发时的 `sso.mfa_challenge_ttl_seconds`（默认 300 秒）独立过期，不随重试延长。开始每用户每 5 分钟最多 10 次，完成沿用验证器操作限流。失败重试总是新开通行密钥挑战，动态码挑战超时应刷新验证页。
 - 账户和会话锁内复核状态、凭据所有者及允许列表，使用最新公钥和计数器验证来源、签名和用户验证结果。凭据使用记录、必要的动态码防重用标记、`security:reauth` 审计、清除待用 OIDC 证明、会话轮换和旧授权撤销同事务提交。浏览器交互期间不持锁。认证监控分别记录主身份和 MFA 决策；主身份验证通过不表示整个操作已获授权。
-- 无新增数据库迁移或配置。先发布服务再切换前端；旧页面继续使用原入口，新页面没有显式能力时不显示按钮。仅密钥查询故障时 `passkey_reauth=null` 提示暂不可用，保留其余方式。旧挑战不转换用途；切换服务导致挑战不可读时重新开始，Redis 故障恢复前不放宽验证。原登录与绑定流程的缓存格式不变。
+- 仅密钥查询故障时 `passkey_reauth=null` 提示暂不可用，保留其余方式。Redis 不可用时登录挑战直接失败。
 - 独立 PostgreSQL、Redis 和已构建前端上按 README 的 `PERO_BROWSER_TEST=1` 运行 `account_features` 中的 `passkey_sensitive_actions`；Chromium 虚拟认证器不代表实际用户等待时间。测试分列服务端 `x-process-time-ms` 和浏览器 `navigator.credentials.get` 耗时，输出样本数和 P95，不输出凭据材料。
 
 ---
@@ -36,12 +36,12 @@
 
 ## WebAuthn 与站点地址
 
-`user-center` 作为依赖方（RP）执行 [WebAuthn 注册和断言验证](https://www.w3.org/TR/webauthn-3/#sctn-rp-operations)。服务启动时根据 `sso.base_url` [初始化 WebAuthn](../services/user-center/src/service/passkey.rs#L17)，使用其中的域名作为 RP ID，使用协议、主机和端口确定允许的 Origin。初始化成功后自动启用通行密钥。
+`user-center` 作为依赖方（RP）执行 [WebAuthn 注册和断言验证](https://www.w3.org/TR/webauthn-3/#sctn-rp-operations)。服务启动时根据 `sso.base_url` [初始化 WebAuthn](../services/user-center/src/service/authentication/passkey.rs#L17)，使用其中的域名作为 RP ID，使用协议、主机和端口确定允许的 Origin。初始化成功后自动启用通行密钥。
 
 - 生产环境使用 HTTPS 域名。浏览器访问地址的 Origin 必须与 `sso.base_url` 一致。
 - 本地开发可使用 `http://localhost:8080`。使用其他端口时同步调整 `sso.base_url`。IP 地址（包括 `127.0.0.1`）无法用于初始化通行密钥。
 - Origin 取自可信配置。Host、转发头、OIDC 客户端地址及 CORS 列表都不能扩充允许范围。创建和断言均要求同源顶层页面，拒绝 `crossOrigin=true` 和不匹配的上层来源。沿用现有禁止嵌入的响应头。
-- 在工作区统一引入受维护的 Rust WebAuthn 库，优先验证 `webauthn-rs` 对可发现凭据、强制 UV、可序列化服务端状态和备份标志的支持。先用测试认证器验证所选版本的实际选项和验签策略，再锁定依赖并检查构建、许可与依赖审计。协议校验封装于 `service/passkey.rs`，禁止自行实现 COSE、CBOR 或签名算法。需要序列化的库内部状态只保存在受信的服务端缓存。
+- 在工作区统一引入受维护的 Rust WebAuthn 库，优先验证 `webauthn-rs` 对可发现凭据、强制 UV、可序列化服务端状态和备份标志的支持。先用测试认证器验证所选版本的实际选项和验签策略，再锁定依赖并检查构建、许可与依赖审计。协议校验封装于 `service/authentication/passkey.rs`，禁止自行实现 COSE、CBOR 或签名算法。需要序列化的库内部状态只保存在受信的服务端缓存。
 
 ### 创建与验证参数
 
@@ -66,7 +66,7 @@
 | `user_passkeys` | `id uuid PK DEFAULT uuidv7()`，`user_id → passkey_users(user_id)`，`rp_id text`，`credential_id bytea`，`credential jsonb`，`format_version smallint`，`name text`，`created_at`、`last_used_at`、`updated_at` 均用 `timestamptz`，首次使用前 `last_used_at` 为空 |
 | 约束与索引 | `UNIQUE(rp_id,credential_id)` 防跨账户重复绑定，凭据 ID 为 1–1023 字节。索引 `(user_id,rp_id,created_at,id)`。两个外键物理删除级联，账户软注销仍显式清理 |
 
-`credential` 保存库校验后的可持久化公钥凭据，包含公钥、算法、签名计数、备份资格与状态及必要传输提示。只有库封装层负责读写，索引列必须与结构内 ID 一致。记录格式升级先验证旧样本能解析，先读兼容格式再迁移。禁止存储原始签名应答、认证器证书链、challenge、私钥或生物特征。单个账户最多 10 把，名称去空白后 1–64 字符，禁止控制字符。不从 UA 推断实体设备数量。
+`credential` 保存库校验后的可持久化公钥凭据，包含公钥、算法、签名计数、备份资格与状态及必要传输提示。只有库封装层负责读写，索引列必须与结构内 ID 一致。禁止存储原始签名应答、认证器证书链、challenge、私钥或生物特征。单个账户最多 10 把，名称去空白后 1–64 字符，禁止控制字符。不从 UA 推断实体设备数量。
 
 **计数与同步凭据。** 锁定最新凭据后由库校验并更新计数和备份状态。新旧计数都为零可接受。非备份凭据出现非递增的非零计数或从正数回零时拒绝本次登录并提示改用备用方式。同步凭据可能在多个设备间交错使用，按库支持的备份策略处理，计数不得回退，异常写脱敏安全记录。库明确拒绝时禁止绕过。备份资格改变或状态与资格矛盾时拒绝。计数异常不自动删除凭据或锁死账户。
 
@@ -81,7 +81,7 @@
 | OAuth 登录 | 授权请求 ID、浏览器 nonce 摘要、`PendingReqStep::Login` 中的 `expected_user` 和 `select_account`、开始时浏览器会话标识 |
 | 再认证 | 当前用户、会话、允许的凭据、站内返回目标、需要补验的 MFA 挑战及其独立截止 |
 
-每个标签页可同时持有独立挑战。先验证请求大小、Origin、CSRF 和限流，再通过 [RedisCacheStore::take](../crates/cache-redis/src/cache.rs) 的 `GETDEL` 一次取走。检查版本、过期和上下文后验签。取出后任何失败都从新挑战开始，数据库回滚也不恢复 challenge。取消时终止浏览器请求，缓存自然过期。部署期间无法解析旧版本状态时要求重新点击。RP ID 或会话变化后旧挑战失效。
+每个标签页可同时持有独立挑战。先验证请求大小、Origin、CSRF 和限流，再通过 [RedisCacheStore::take](../crates/cache-redis/src/cache.rs) 的 `GETDEL` 一次取走。检查版本、过期和上下文后验签。取出后任何失败都从新挑战开始，数据库回滚也不恢复 challenge。取消时终止浏览器请求，缓存自然过期。无法解析挑战时要求重新发起。RP ID 或会话变化后旧挑战失效。
 
 ## 接口与事务
 
@@ -107,14 +107,14 @@
 
 1. 从服务端签发的登录页面上下文区分账户登录、OAuth、办理及 MFA 恢复，并校验表单参数。该上下文与 CSRF Cookie 摘要和短时截止绑定，使用现有签名 JSON 工具并独立标明用途，不能通过篡改入口或省略字段解除预期用户限制。复用 [账户登录](../services/user-center/src/web/account/login.rs) 的安全返回、`force`、`flow_matches` 和 `mfa_recovery` 判断。OAuth 入口复用 [pending_authorization](../services/user-center/src/web/sso/login.rs)，开始、完成两次核对当前 nonce、请求、步骤和预期账户。失配返回 `authorization_flow_changed`，不得落回另一个请求。无交互的 `prompt=none` 不启动 WebAuthn。
 2. 用户调用 `navigator.credentials.get` 后，以 RP、凭据 ID 和 handle 查找候选。签名有效前不得把候选用户作为已认证主体。事务内锁用户，再锁同一凭据并基于最新记录验证，复核用户为 active、未注销、凭据归属及预期账户。并发移除时，移除先提交则拒绝登录，登录先提交则后续移除会撤销会话。
-3. 将 [SessionService::create_checked](../services/user-center/src/service/session.rs) 的事务内逻辑抽出给已验证凭据调用，避免先提交凭据更新再另起事务建会话。更新最近使用、写登录事件和创建 SSO 会话一起提交。Passkey 登录的 `identity_id`、`provider_id` 为空，`login_events.detail.method=passkey`，前后台活动页据此标识方式。以验证成功的服务端时间填 `reauthenticated_at`，沿用管理员和验证器判断设置 `mfa_required`。
+3. 将 [SessionService::create_checked](../services/user-center/src/service/authentication/session.rs) 的事务内逻辑抽出给已验证凭据调用，避免先提交凭据更新再另起事务建会话。更新最近使用、写登录事件和创建 SSO 会话一起提交。Passkey 登录的 `identity_id`、`provider_id` 为空，`login_events.detail.method=passkey`，前后台活动页据此标识方式。以验证成功的服务端时间填 `reauthenticated_at`，沿用管理员和验证器判断设置 `mfa_required`。
 4. 提交后复用 [finish_login](../services/user-center/src/web/login_flow.rs)。OAuth 通过 `authorization_resume_target` 和新会话的 `ContinuationSession::token` 恢复。保留 PKCE、state、nonce、租户和客户端绑定。授权端再次检查 `prompt=login`、`max_age`、应用资格及 MFA，ID Token 沿用 `auth_time`。不增加 scope、令牌或业务端凭据。
 
 ### 再认证和失窃处置
 
-- 复用 [mfa::change](../services/user-center/src/service/mfa.rs) 的用户锁、有效会话锁、因子检查和轮换。已有未完成的登录 MFA 时先完成该挑战。仅 MFA 过期时走原补验页。主身份过期时可选 Passkey，若两项都过期，在同一完成事务内按原挑战验证 TOTP 并复核期限，任一失败均不提高会话权限。清除待用 OIDC 证明，成功轮换会话并撤销旧授权。密钥验证时间不得伪装成 OIDC 证明。
+- 复用 [mfa::change](../services/user-center/src/service/authentication/mfa.rs) 的用户锁、有效会话锁、因子检查和轮换。已有未完成的登录 MFA 时先完成该挑战。仅 MFA 过期时走原补验页。主身份过期时可选 Passkey，若两项都过期，在同一完成事务内按原挑战验证 TOTP 并复核期限，任一失败均不提高会话权限。清除待用 OIDC 证明，成功轮换会话并撤销旧授权。密钥验证时间不得伪装成 OIDC 证明。
 - 丢失设备后用备用方式登录。移除前明确提示“所有设备将退出登录”，检查仍有独立备用方式。若上游刚停用导致备用方式缺失，先引导设置本地密码或恢复 OIDC。移除时删除凭据、公钥和名称，撤销本人全部 SSO 及关联授权，包含用该密钥再认证过的会话。设备端保存的副本需由用户自行删除。
-- 常规本人改密保留密钥。忘记密码重置和管理员重置按疑似凭据失窃处理，同事务清除全部密钥并明确通知用户，管理员重置前显示影响。停用账户沿用撤销全部会话和拒绝登录，恢复后保留未删除的密钥。注销在 [close_account](../services/user-center/src/service/account_security.rs) 清理映射和凭据。管理员不能代用户注册、读取凭据或跳过 MFA。
+- 常规本人改密保留密钥。忘记密码重置和管理员重置按疑似凭据失窃处理，同事务清除全部密钥并明确通知用户，管理员重置前显示影响。停用账户沿用撤销全部会话和拒绝登录，恢复后保留未删除的密钥。注销在 [close_account](../services/user-center/src/service/accounts/account_security.rs) 清理映射和凭据。管理员不能代用户注册、读取凭据或跳过 MFA。
 - MFA 恢复仍要求最近 5 分钟内验证主身份、恢复码和重新绑定。Passkey 可完成该次主身份验证，不能代替恢复码。验证器和恢复码均丢失时沿用现有管理员辅助恢复流程。因子恢复和通行密钥清理在页面上分别说明。
 
 ## 前端、错误与审计

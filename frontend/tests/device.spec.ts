@@ -32,7 +32,11 @@ test("device approval requires confirmation after scanning the short code", asyn
                   scopes: ["openid", "tenant.manage"],
                   allows_refresh: true,
                   choices: [
-                    { id: "personal-id", kind: "personal", name: "个人空间" },
+                    {
+                      id: "personal-id",
+                      kind: "personal",
+                      name: "Personal workspace",
+                    },
                   ],
                   token: "signed-ticket",
                   first_login: true,
@@ -54,6 +58,9 @@ test("device approval requires confirmation after scanning the short code", asyn
   await expect(page.getByText("WDJB-MJHT")).toBeVisible();
   await expect(page.getByText("代表你管理组织和成员")).toBeVisible();
   await expect(page.getByText(/此设备可保持登录/)).toBeVisible();
+  await expect(page.getByRole("combobox", { name: /选择空间/ })).toContainText(
+    "个人空间",
+  );
   expect(actions).toEqual(["lookup"]);
   await page.getByRole("button", { name: "允许设备登录" }).click();
   await expect(page.getByText("已同意，请回到原设备完成登录。")).toBeVisible();

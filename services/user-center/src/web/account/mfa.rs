@@ -1,14 +1,16 @@
-use crate::service::{
-    mfa::{self, Action, Change, Primary},
-    monitor::{Outcome, Stage},
-    passkey,
-};
-use crate::web::sso::passkey::ChallengeId;
 use crate::{
     db::entity::{sso_sessions, users},
-    service::{ManagementError, security as sec},
+    service::{
+        ManagementError,
+        accounts::recovery,
+        authentication::{
+            mfa::{self, Action, Change, Primary},
+            passkey, security as sec,
+        },
+        monitor::{Outcome, Stage},
+    },
     state::app::AppState,
-    web::util,
+    web::{navigation::UserLayout, session::BrowserAccount, sso::passkey::ChallengeId, util},
 };
 use axum::{
     Form,
@@ -79,6 +81,13 @@ impl<'a> Target<'a> {
         continuation(self.path, &self.redirect)
     }
 
+    fn oauth_challenge(&self) -> bool {
+        self.path == "/sso/mfa"
+            && self
+                .redirect
+                .starts_with("/oauth2/authorize/resume?continuation=")
+    }
+
     fn is_reauth(&self) -> bool {
         self.path == "/account/reauth"
     }
@@ -95,13 +104,15 @@ struct CurrentDevice {
 struct SecurityView {
     passkey_enabled: bool,
     passkey_reauth: Option<bool>,
-    passkeys: Vec<crate::service::passkey::Summary>,
+    passkeys: Vec<passkey::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_device: Option<CurrentDevice>,
     csrf_token: String,
-    layout: super::dto::AccountLayout,
+    layout: UserLayout,
     enabled: bool,
     required: bool,
+    single_super_admin: bool,
+    can_replace_authenticator: bool,
     pending: bool,
     recovery: bool,
     has_password: bool,
@@ -111,7 +122,7 @@ struct SecurityView {
     redirect: String,
     error: String,
     providers: Vec<crate::web::sso::dto::SocialProvider>,
-    readiness: crate::service::recovery::Readiness,
+    readiness: recovery::Readiness,
     #[serde(skip_serializing_if = "Option::is_none")]
     mfa_verification: Option<MfaVerification>,
     reauth_mfa_required: bool,
@@ -125,19 +136,6 @@ fn challenge_key(state: &AppState) -> &[u8] {
         .cookie_signing_secret
         .expose_secret()
         .as_bytes()
-}
-
-async fn session(
-    state: &AppState,
-    jar: &CookieJar,
-    target: &Target<'_>,
-) -> Result<sso_sessions::Model, Box<Response>> {
-    crate::web::session::extract_browser_session(state, jar)
-        .await
-        .map_err(IntoResponse::into_response)?
-        .ok_or_else(|| {
-            Box::new(redirect_to("/account/login", &target.continuation()).into_response())
-        })
 }
 
 pub(crate) async fn pending_target(
@@ -191,32 +189,49 @@ pub(crate) fn recovery_login_url(destination: &str) -> String {
 async fn page(
     state: &AppState,
     jar: CookieJar,
-    s: &sso_sessions::Model,
+    (s, user): (&sso_sessions::Model, &users::Model),
     target: Target<'_>,
     submitted_token: Option<&str>,
     codes: Vec<String>,
     error: &str,
 ) -> Response {
-    let user = match users::Entity::find_by_id(s.user_id).one(&state.db).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return Redirect::to("/account/login").into_response(),
-        Err(e) => return util::dependency_error(e),
-    };
-    let layout = match super::dto::AccountLayout::from_user(&state.db, &user).await {
-        Ok(layout) => layout,
-        Err(error) => return crate::web::util::dependency_error(error),
+    let pending = s.mfa_required && s.mfa_verified_at.is_none();
+    // Enrollment needs the mandatory-factor flag, never an administrator's grants.
+    let (required, layout) = if pending || s.recovery_pending {
+        match sec::role(&state.db, s.user_id).await {
+            Ok(role) => (role.is_some(), UserLayout::build(user, None)),
+            Err(error) => return util::dependency_error(error),
+        }
+    } else {
+        match UserLayout::from_user(&state.db, user).await {
+            Ok(layout) => (layout.can_access_dashboard, layout),
+            Err(error) => return util::dependency_error(error),
+        }
     };
     let policy = sec::RecentAuthPolicy::from(&state.config.sso);
     let result = async {
         let now = time::OffsetDateTime::now_utc();
         let setup_session = policy.allows_enrollment(s, now).then_some(s.id);
         let f = sec::enrollment_status(&state.db, s.user_id, setup_session, now).await?;
-        let required = sec::role(&state.db, s.user_id).await?.is_some();
+        let single_super_admin = layout
+            .admin_access
+            .as_ref()
+            .is_some_and(|access| access.super_admin)
+            && target.path == "/account/security"
+            && !crate::service::administration::admin::other_super_admin(&state.db, s.user_id)
+                .await?;
         let recovery_codes_remaining = f
             .as_ref()
             .map_or(0, |f| f.recovery_codes_remaining as usize);
         let enabled = f.as_ref().is_some_and(|f| f.enabled);
-        let secret = f.and_then(|f| f.pending_secret).unwrap_or_default();
+        let secret = f
+            .filter(|f| {
+                !f.enabled
+                    || s.recovery_pending
+                    || target.path == "/account/security" && policy.allows_sensitive(s, now)
+            })
+            .and_then(|f| f.pending_secret)
+            .unwrap_or_default();
         let qr = if secret.is_empty() {
             String::new()
         } else {
@@ -225,20 +240,25 @@ async fn page(
                 .to_qr_base64()
                 .map_err(|_| sea_orm::DbErr::Custom("QR generation".into()))?
         };
-        Ok::<_, sea_orm::DbErr>((required, recovery_codes_remaining, enabled, secret, qr))
+        Ok::<_, sea_orm::DbErr>((
+            single_super_admin,
+            recovery_codes_remaining,
+            enabled,
+            secret,
+            qr,
+        ))
     }
     .await;
-    let (required, recovery_codes_remaining, enabled, secret, qr) = match result {
+    let (single_super_admin, recovery_codes_remaining, enabled, secret, qr) = match result {
         Ok(v) => v,
         Err(e) => return util::dependency_error(e),
     };
-    let pending = s.mfa_required && s.mfa_verified_at.is_none();
     let now = time::OffsetDateTime::now_utc();
     let reauth_mfa_required = enabled && !policy.recent_mfa(s, now);
     let mfa_only = if target.is_reauth() {
         s.mfa_required && reauth_mfa_required && policy.recent_primary(s, now)
     } else {
-        pending && enabled
+        (pending || target.oauth_challenge()) && enabled
     };
     let needs_challenge = mfa_only || (target.is_reauth() && reauth_mfa_required && !pending);
     let mfa_verification =
@@ -268,43 +288,20 @@ async fn page(
         } else {
             None
         };
-    use crate::db::{
-        entity::{identities, identity_providers},
-        enums::{IdentityKind, IdentityProviderKind},
-    };
-    let bound = identities::Entity::find()
-        .filter(identities::Column::UserId.eq(s.user_id))
-        .filter(identities::Column::UnboundAt.is_null())
-        .find_also_related(identity_providers::Entity)
-        .all(&state.db)
-        .await;
-    let bound = match bound {
-        Ok(v) => v,
-        Err(e) => return util::dependency_error(e),
-    };
-    let has_password = bound.iter().any(|(identity, _)| {
-        identity.kind == IdentityKind::Password
-            && identity
-                .password_hash
-                .as_ref()
-                .is_some_and(|hash| !hash.is_empty())
-    });
-    let providers: Vec<_> = bound
-        .into_iter()
-        .filter(|(identity, _)| identity.kind == IdentityKind::Oauth)
-        .filter_map(|(_, provider)| provider)
-        .filter(|provider| provider.enabled && provider.kind == IdentityProviderKind::Oidc)
-        .map(Into::into)
-        .collect();
-    let readiness = crate::service::recovery::readiness(
+    let (has_password, providers) =
+        match crate::web::sso::utility::primary_methods(state, s.user_id).await {
+            Ok(methods) => methods,
+            Err(error) => return util::dependency_error(error),
+        };
+    let readiness = recovery::readiness(
         &state.config,
-        &user,
+        user,
         has_password,
         !providers.is_empty(),
         recovery_codes_remaining,
     );
     let passkeys = if target.path == "/account/security" && !pending && !s.recovery_pending {
-        match crate::service::passkey::list(state, user.id).await {
+        match passkey::list(state, user.id).await {
             Ok(keys) => keys,
             Err(e) => return util::dependency_error(e),
         }
@@ -341,7 +338,9 @@ async fn page(
             csrf_token,
             required,
             has_password,
+            single_super_admin,
             enabled,
+            can_replace_authenticator: enabled && !pending && !s.recovery_pending,
             secret,
             qr,
             codes,
@@ -356,17 +355,17 @@ async fn page(
         jar,
     )
 }
-pub async fn get(
+pub(super) async fn get(
     State(state): State<AppState>,
     jar: CookieJar,
+    BrowserAccount(account): BrowserAccount,
     Query(input): Query<PageQuery>,
     uri: axum::http::Uri,
 ) -> Response {
     let target = Target::new(uri.path(), &input.redirect);
     let return_to = target.continuation();
-    let s = match session(&state, &jar, &target).await {
-        Ok(s) => s,
-        Err(r) => return *r,
+    let Some((s, user)) = account else {
+        return redirect_to("/account/login", &return_to).into_response();
     };
     if target.is_reauth() {
         let policy = sec::RecentAuthPolicy::from(&state.config.sso);
@@ -399,7 +398,7 @@ pub async fn get(
     }
     if target.path == "/sso/mfa"
         && !s.recovery_pending
-        && (!s.mfa_required || s.mfa_verified_at.is_some())
+        && (!s.mfa_required || (s.mfa_verified_at.is_some() && !target.oauth_challenge()))
     {
         return Redirect::to(&target.redirect).into_response();
     }
@@ -419,7 +418,7 @@ pub async fn get(
         }
         _ => "",
     };
-    page(&state, jar, &s, target, None, vec![], error).await
+    page(&state, jar, (&s, &user), target, None, vec![], error).await
 }
 
 fn challenge_expiry(
@@ -452,6 +451,7 @@ fn action(
             expires_at: challenge_expiry()
                 .ok_or(ManagementError::Invalid("mfa_challenge_expired"))?,
             refresh: target.is_reauth(),
+            step_up: target.oauth_challenge(),
         },
         "recover" => Action::Recover,
         "reauth" if target.is_reauth() => Action::Reauth {
@@ -466,6 +466,8 @@ fn action(
             challenge_expires_at: challenge_expiry(),
         },
         "setup" => Action::Setup,
+        "replace" if target.path == "/account/security" => Action::Replace,
+        "cancel_setup" if target.path == "/account/security" => Action::CancelSetup,
         "enable" => Action::Enable,
         "disable" => Action::Disable,
         "codes" => Action::Codes,
@@ -473,21 +475,19 @@ fn action(
     })
 }
 
-pub async fn post(
+pub(super) async fn post(
     State(state): State<AppState>,
     jar: CookieJar,
+    BrowserAccount(account): BrowserAccount,
     ClientIp(ip): ClientIp,
     uri: axum::http::Uri,
     Form(mut input): Form<Input>,
 ) -> Response {
-    if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return r;
-    }
+    util::require_csrf!(state, jar, input);
     let target = Target::new(uri.path(), &input.redirect);
     let return_to = target.continuation();
-    let s = match session(&state, &jar, &target).await {
-        Ok(s) => s,
-        Err(r) => return *r,
+    let Some((s, user)) = account else {
+        return redirect_to("/account/login", &return_to).into_response();
     };
     let result = match action(&state, &mut input, s.id, &target, ip) {
         Ok(action) => mfa::change(&state, &s, action, &input.code).await,
@@ -518,7 +518,8 @@ pub async fn post(
                 .await;
             match updated {
                 Ok(Some(s)) => {
-                    let response = page(&state, jar.clone(), &s, target, None, codes, "").await;
+                    let response =
+                        page(&state, jar.clone(), (&s, &user), target, None, codes, "").await;
                     if response.status().is_success() {
                         response
                     } else {
@@ -544,7 +545,7 @@ pub async fn post(
                 .mfa_challenge
                 .as_deref()
                 .filter(|_| matches!(input.action.as_str(), "verify" | "reauth"));
-            page(&state, jar, &s, target, token, vec![], code).await
+            page(&state, jar, (&s, &user), target, token, vec![], code).await
         }
         Err(e) => util::dependency_error(e),
     }
@@ -567,31 +568,15 @@ pub struct PasskeyFinish {
     code: String,
 }
 
-async fn passkey_session(
-    state: &AppState,
-    jar: &CookieJar,
-) -> Result<sso_sessions::Model, Box<Response>> {
-    crate::web::session::extract_browser_session(state, jar)
-        .await
-        .map_err(|status| Box::new(status.into_response()))?
-        .ok_or_else(|| {
-            Box::new(util::management_response(Err(ManagementError::Invalid(
-                "unauthorized",
-            ))))
-        })
-}
-
-pub async fn passkey_start(
+pub(super) async fn passkey_start(
     State(state): State<AppState>,
     jar: CookieJar,
+    BrowserAccount(account): BrowserAccount,
     Form(input): Form<PasskeyStart>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return response;
-    }
-    let session = match passkey_session(&state, &jar).await {
-        Ok(s) => s,
-        Err(r) => return *r,
+    util::require_csrf!(state, jar, input);
+    let Some((session, _)) = account else {
+        return util::management_response(Err(ManagementError::Invalid("unauthorized")));
     };
     let target = Target::new("/account/reauth", &input.redirect);
     let expiry = challenge_expiry(&state, input.mfa_challenge.as_deref(), session.id, &target);
@@ -622,17 +607,15 @@ pub async fn passkey_start(
     })
 }
 
-pub async fn passkey_finish(
+pub(super) async fn passkey_finish(
     State(state): State<AppState>,
     jar: CookieJar,
+    BrowserAccount(account): BrowserAccount,
     Form(input): Form<PasskeyFinish>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return response;
-    }
-    let session = match passkey_session(&state, &jar).await {
-        Ok(s) => s,
-        Err(r) => return *r,
+    util::require_csrf!(state, jar, input);
+    let Some((session, _)) = account else {
+        return util::management_response(Err(ManagementError::Invalid("unauthorized")));
     };
     let result = async {
         let hash = ChallengeId(input.ceremony_id).hash(&input.csrf_token);
@@ -673,27 +656,25 @@ pub async fn passkey_finish(
     }
 }
 
-pub async fn oidc(
+pub(super) async fn oidc(
     State(state): State<AppState>,
     jar: CookieJar,
+    BrowserAccount(account): BrowserAccount,
     axum::extract::Path(provider): axum::extract::Path<String>,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return r;
-    }
+    util::require_csrf!(state, jar, input);
     let target = Target::new("/account/reauth", &input.redirect);
-    let s = match session(&state, &jar, &target).await {
-        Ok(s) => s,
-        Err(r) => return *r,
+    let Some((s, _)) = account else {
+        return redirect_to("/account/login", &target.continuation()).into_response();
     };
-    if let Err(e) = crate::service::mfa::ensure_oidc_reauthentication_allowed(&state.db, &s).await {
+    if let Err(e) = mfa::ensure_oidc_reauthentication_allowed(&state.db, &s).await {
         return util::management_response(Err(e));
     }
     let result = async {
         use crate::db::entity::identity_providers;
-        use crate::service::social::LoginFlow;
-        let provider = crate::service::provider::bound_oidc(s.user_id)
+        use crate::service::authentication::social::LoginFlow;
+        let provider = crate::service::authentication::provider::bound_oidc(s.user_id)
             .filter(identity_providers::Column::Code.eq(provider))
             .one(&state.db)
             .await?
@@ -707,7 +688,7 @@ pub async fn oidc(
             )
             .await
             .map_err(|error| match error {
-                crate::service::social::SocialLoginError::ProviderMisconfigured => {
+                crate::service::authentication::social::SocialLoginError::ProviderMisconfigured => {
                     ManagementError::Invalid("provider_misconfigured")
                 }
                 _ => ManagementError::Credential(pero_error::AppError::internal(

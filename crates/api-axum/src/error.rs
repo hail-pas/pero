@@ -3,7 +3,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pero_error::AppError;
-use std::error::Error;
 
 use crate::response::ApiResponse;
 
@@ -20,46 +19,22 @@ impl IntoResponse for AppErrorResponder {
     fn into_response(self) -> Response {
         let err = self.0;
         let status = err.status_code();
-        let code = err.code().to_owned();
-        let message = err.message().to_owned();
-        let detail = err.detail().map(str::to_owned);
-
-        if status.is_server_error() {
+        let public = !status.is_server_error();
+        if !public {
             tracing::error!(
-                code = code,
+                code = err.code(),
                 status = status.as_u16(),
-                "{message}: {}",
-                format_source_chain(err.source())
+                "API dependency failed"
             );
         }
-
-        let errors = {
-            let issues = err.errors();
-            if issues.is_empty() {
-                None
-            } else {
-                Some(issues.to_vec())
-            }
-        };
-
         let body = crate::response::ErrorResponse {
             code: err.numeric_code(),
-            message,
-            detail,
-            errors,
+            message: err.message().to_owned(),
+            detail: err.detail().filter(|_| public).map(str::to_owned),
+            errors: (public && !err.errors().is_empty()).then(|| err.errors().to_vec()),
         };
-
         (status, axum::Json(body)).into_response()
     }
-}
-
-fn format_source_chain(mut source: Option<&dyn std::error::Error>) -> String {
-    let mut parts = Vec::new();
-    while let Some(err) = source {
-        parts.push(err.to_string());
-        source = err.source();
-    }
-    parts.join(" → ")
 }
 
 impl<T: serde::Serialize> IntoResponse for ApiResponse<T> {

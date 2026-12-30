@@ -1,23 +1,31 @@
-use axum::extract::{Path, State};
+use crate::{
+    db::enums::OauthClientType,
+    service::{
+        ManagementError,
+        applications::client::{self, ClientInput, Endpoint},
+    },
+    state::app::AppState,
+    web::util::{self, CsrfOnly, ManagementForm},
+};
 use axum::response::Response;
+use axum::{
+    Form,
+    extract::{Path, State},
+};
 use axum_extra::extract::CookieJar;
 use pero_api_axum::{json_ok, json_ok_with_sensitive};
 
-use super::dto::{ClientSettingsForm, CreateClientForm};
-use crate::db::enums::OauthClientType;
-use crate::service::{
-    ManagementError,
-    client::{self, ClientInput},
+use super::{
+    dto::{ClientForm, SetEnabled},
+    guard::AdminContext,
 };
-use crate::state::app::AppState;
-use crate::web::util::{self, CsrfOnly};
+use uuid::Uuid;
 
-fn client_input(form: ClientSettingsForm) -> Result<ClientInput, ManagementError> {
+fn client_input(form: &ClientForm) -> Result<ClientInput, ManagementError> {
     Ok(ClientInput {
         service_introspection_enabled: form.service_introspection_enabled,
         client_type: OauthClientType::try_from_str(&form.client_type)
             .map_err(|_| ManagementError::Invalid("invalid_client_type"))?,
-        secret: form.secret.trim().to_owned(),
         name: util::empty_or_opt(&form.name),
         login_uri: util::empty_or_opt(&form.login_uri),
         redirect_uris: util::parse_lines(&form.redirect_uris),
@@ -31,83 +39,109 @@ fn client_input(form: ClientSettingsForm) -> Result<ClientInput, ManagementError
     })
 }
 
-pub async fn create(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    admin: super::guard::AdminContext,
-    axum::Form(form): axum::Form<CreateClientForm>,
-) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    let app_id = form.app_id;
-    let identifier = form.identifier.clone();
-    let input = match client_input(form.into()) {
-        Ok(input) => input,
-        Err(error) => return util::management_response(Err(error)),
-    };
-    match client::create(
-        &state.db,
-        &admin.actor(&state),
-        app_id,
-        identifier.trim(),
-        input,
-    )
-    .await
-    {
+fn credential_response(result: Result<Option<String>, ManagementError>) -> Response {
+    match result {
         Ok(Some(secret)) => json_ok_with_sensitive(serde_json::json!({"secret":secret})),
         Ok(None) => json_ok(),
         Err(error) => util::management_response(Err(error)),
     }
 }
 
-pub async fn update(
+pub(super) async fn create(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<ClientSettingsForm>,
+    admin: AdminContext,
+    ManagementForm(form): ManagementForm<ClientForm>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    let input = match client_input(form) {
+    util::require_csrf!(state, jar, form);
+    let (Some(app_id), Some(identifier)) = (form.app_id, form.identifier.as_deref()) else {
+        return util::management_response(Err(ManagementError::Invalid("invalid_request")));
+    };
+    let input = match client_input(&form) {
         Ok(input) => input,
         Err(error) => return util::management_response(Err(error)),
     };
-    match client::update(&state.db, &admin.actor(&state), id, input).await {
-        Ok(Some(secret)) => json_ok_with_sensitive(serde_json::json!({"secret": secret})),
-        Ok(None) => json_ok(),
-        Err(error) => util::management_response(Err(error)),
+    credential_response(
+        client::create(
+            &state.db,
+            &admin.actor(&state),
+            app_id,
+            identifier.trim(),
+            input,
+        )
+        .await,
+    )
+}
+
+pub(super) async fn update(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    ManagementForm(form): ManagementForm<ClientForm>,
+) -> Response {
+    util::require_csrf!(state, jar, form);
+    if form.app_id.is_some() || form.identifier.is_some() {
+        return util::management_response(Err(ManagementError::Invalid("invalid_request")));
     }
+    let input = match client_input(&form) {
+        Ok(input) => input,
+        Err(error) => return util::management_response(Err(error)),
+    };
+    credential_response(client::update(&state.db, &admin.actor(&state), id, input).await)
+}
+
+#[derive(serde::Deserialize)]
+pub struct CredentialPolicy {
+    csrf_token: String,
+    owner: String,
+    days: i32,
+    revision: i64,
+}
+pub async fn credential_policy(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<CredentialPolicy>,
+) -> Response {
+    util::require_csrf!(state, jar, form);
+    util::management_response(
+        client::credential_policy(
+            &state.db,
+            &admin.actor(&state),
+            id,
+            form.revision,
+            &form.owner,
+            form.days,
+        )
+        .await,
+    )
 }
 
 pub async fn reset_secret(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<CsrfOnly>,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    match client::reset_secret(&state.db, &admin.actor(&state), id).await {
-        Ok(secret) => json_ok_with_sensitive(serde_json::json!({"secret":secret})),
-        Err(error) => util::management_response(Err(error)),
-    }
+    util::require_csrf!(state, jar, form);
+    credential_response(
+        client::reset_secret(&state.db, &admin.actor(&state), id)
+            .await
+            .map(Some),
+    )
 }
 
 pub async fn set_enabled(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<super::dto::SetEnabled>,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<SetEnabled>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(
         client::set_enabled(&state.db, &admin.actor(&state), id, form.enabled).await,
     )
@@ -121,29 +155,39 @@ pub struct Rotation {
 pub async fn rotate_secret(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<Rotation>,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<Rotation>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return e;
-    }
-    match client::rotate_secret(&state.db, &admin.actor(&state), id, form.grace_seconds).await {
-        Ok(secret) => json_ok_with_sensitive(serde_json::json!({"secret":secret})),
-        Err(e) => util::management_response(Err(e)),
-    }
+    util::require_csrf!(state, jar, form);
+    credential_response(
+        client::rotate_secret(&state.db, &admin.actor(&state), id, form.grace_seconds)
+            .await
+            .map(Some),
+    )
 }
 pub async fn retire_secret(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<CsrfOnly>,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<CsrfOnly>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(client::retire_secret(&state.db, &admin.actor(&state), id).await)
+}
+
+async fn save_endpoint(
+    state: &AppState,
+    admin: AdminContext,
+    id: Uuid,
+    endpoint: Endpoint,
+) -> Response {
+    match client::set_endpoint(&state.db, &admin.actor(state), id, endpoint).await {
+        // Preserve the settings form's validation response for a missing client.
+        Err(ManagementError::Invalid("not_found")) => pero_api_axum::json_error("not_found"),
+        result => util::management_response(result),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -154,44 +198,13 @@ pub struct LogoutForm {
 pub async fn logout_settings(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<LogoutForm>,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<LogoutForm>,
 ) -> Response {
-    use sea_orm::{EntityTrait, Set};
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    let endpoint = util::empty_or_opt(&form.backchannel_logout_uri);
-    if endpoint
-        .as_ref()
-        .is_some_and(|uri| pero_utils::redirect::validate_provider_endpoint_uri(uri).is_err())
-    {
-        return pero_api_axum::json_error("invalid_logout_uri");
-    }
-    let client = match crate::db::entity::oauth_clients::Entity::find_by_id(id)
-        .one(&state.db)
-        .await
-    {
-        Ok(Some(v)) => v,
-        Ok(None) => return pero_api_axum::json_error("not_found"),
-        Err(e) => return util::dependency_error(e),
-    };
-    let expected = client.clone();
-    let mut active: crate::db::entity::oauth_clients::ActiveModel = client.into();
-    active.backchannel_logout_uri = Set(endpoint);
-    active.updated_at = Set(time::OffsetDateTime::now_utc());
-    util::management_response(
-        client::save_security_change(
-            &state.db,
-            &admin.actor(&state),
-            crate::service::permissions::Permission::ClientsManage,
-            &expected,
-            active,
-            None,
-        )
-        .await,
-    )
+    util::require_csrf!(state, jar, form);
+    let endpoint = Endpoint::Logout(util::empty_or_opt(&form.backchannel_logout_uri));
+    save_endpoint(&state, admin, id, endpoint).await
 }
 
 #[derive(serde::Deserialize)]
@@ -205,45 +218,17 @@ pub struct AccountSyncForm {
 pub async fn account_sync_settings(
     State(state): State<AppState>,
     jar: CookieJar,
-    admin: super::guard::AdminContext,
-    Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<AccountSyncForm>,
+    admin: AdminContext,
+    Path(id): Path<Uuid>,
+    Form(form): Form<AccountSyncForm>,
 ) -> Response {
-    use sea_orm::{EntityTrait, Set};
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    let endpoint = form
-        .account_sync_enabled
-        .then(|| util::empty_or_opt(&form.account_sync_uri))
-        .flatten();
-    if pero_utils::redirect::validate_optional_provider_endpoint_uri(endpoint.as_deref()).is_err() {
-        return pero_api_axum::json_error("invalid_url");
-    }
-    let current = match crate::db::entity::oauth_clients::Entity::find_by_id(id)
-        .one(&state.db)
-        .await
-    {
-        Ok(Some(client)) => client,
-        Ok(None) => return pero_api_axum::json_error("not_found"),
-        Err(error) => return util::dependency_error(error),
+    util::require_csrf!(state, jar, form);
+    let enabled = form.account_sync_enabled;
+    let uri = if enabled {
+        util::empty_or_opt(&form.account_sync_uri)
+    } else {
+        None
     };
-    if form.account_sync_enabled && current.r#type != OauthClientType::Confidential {
-        return pero_api_axum::json_error("invalid_client_type");
-    }
-    let mut active: crate::db::entity::oauth_clients::ActiveModel = current.clone().into();
-    active.account_sync_enabled = Set(form.account_sync_enabled);
-    active.account_sync_uri = Set(endpoint);
-    active.updated_at = Set(time::OffsetDateTime::now_utc());
-    util::management_response(
-        client::save_security_change(
-            &state.db,
-            &admin.actor(&state),
-            crate::service::permissions::Permission::ClientsManage,
-            &current,
-            active,
-            None,
-        )
-        .await,
-    )
+    let endpoint = Endpoint::AccountSync { enabled, uri };
+    save_endpoint(&state, admin, id, endpoint).await
 }

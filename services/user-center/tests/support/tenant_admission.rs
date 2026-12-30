@@ -1,5 +1,5 @@
 use super::*;
-use user_center::{db::helper::auth_code, service::tenant_context};
+use user_center::{db::helper::auth_code, service::organizations::tenant_context};
 
 const CALLBACK: &str = "https://client.example.test/callback";
 const DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -34,48 +34,41 @@ async fn code(f: &Fixture, sid: Uuid, client: Uuid, app: Uuid, tenant: Uuid) -> 
 }
 
 async fn count(f: &Fixture, table: &str) -> i64 {
-    f.state
-        .db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            format!("SELECT count(*) AS n FROM {table}"),
-        ))
+    f.row(format!("SELECT count(*) AS n FROM {table}"), [])
         .await
-        .unwrap()
-        .unwrap()
         .try_get("", "n")
         .unwrap()
 }
 
 async fn approve_device(router: &Router, cookies: &str, csrf: &str, x: Uuid) -> String {
-    let (_, start, _) = call(
+    let start = post_form(
         router,
         "",
         "/api/oauth2/device_authorization",
-        Some(&[("client_id", "console")]),
+        &[("client_id", "console")],
     )
     .await;
-    let (_, page, _) = call(
+    let page = post_form(
         router,
         cookies,
         "/device",
-        Some(&[
+        &[
             ("action", "lookup"),
             ("csrf_token", csrf),
             ("user_code", start["user_code"].as_str().unwrap()),
-        ]),
+        ],
     )
     .await;
-    let (_, approved, _) = call(
+    let approved = post_form(
         router,
         cookies,
         "/device",
-        Some(&[
+        &[
             ("action", "allow"),
             ("csrf_token", csrf),
             ("token", page["data"]["preview"]["token"].as_str().unwrap()),
             ("tenant_id", &x.to_string()),
-        ]),
+        ],
     )
     .await;
     assert_eq!(approved["data"]["result"], "allow");
@@ -86,7 +79,7 @@ async fn approve_device(router: &Router, cookies: &str, csrf: &str, x: Uuid) -> 
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn admission_isolated_across_spaces_clients_and_policy_changes() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, csrf) = f.admin_login().await;
     let (cookies, user_csrf, sid, raw) = f.login(f.user).await;
     let [x, y, b, second, other, past, automatic] = std::array::from_fn(|_| Uuid::now_v7());
@@ -162,7 +155,7 @@ async fn admission_isolated_across_spaces_clients_and_policy_changes() {
     .await;
     f.sql(
         "INSERT INTO oauth_clients(app_id,identifier,type,redirect_uris,grant_types)
-         VALUES($1,'console','public','{}',ARRAY[$2::text,'refresh_token']::citext[])",
+         VALUES($1,'console','public','{}',ARRAY[$2::text,'refresh_token']::text[])",
         vec![f.app.into(), DEVICE.into()],
     )
     .await;
@@ -193,9 +186,7 @@ async fn admission_isolated_across_spaces_clients_and_policy_changes() {
         } else {
             fields.push(("refresh_token", value));
         }
-        call(&router, "", "/api/oauth2/token", Some(&fields))
-            .await
-            .1
+        post_form(&router, "", "/api/oauth2/token", &fields).await
     };
     let active = async |client: Uuid, token: &str| {
         let (status, data, _) = call(
@@ -265,12 +256,12 @@ async fn admission_isolated_across_spaces_clients_and_policy_changes() {
     let unused = code(&f, sid, f.client, f.app, x).await;
     let device = approve_device(&router, &cookies, &user_csrf, x).await;
     let detail = format!("/dashboard/tenants/{x}");
-    let (_, page, _) = call(&router, &admin, &detail, None).await;
-    let impact = page["data"]["admission_impact"]
+    let page = get_json(&router, &admin, &detail).await;
+    let impact = page["data"]["apps"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["app_id"] == f.app.to_string())
+        .find(|row| row["id"] == f.app.to_string())
         .unwrap();
     assert_eq!(impact["sessions"], 2);
     assert_eq!(impact["clients"], 3);
@@ -359,7 +350,7 @@ async fn admission_isolated_across_spaces_clients_and_policy_changes() {
         .0,
         200
     );
-    let (_, page, _) = call(&router, &admin, &detail, None).await;
+    let page = get_json(&router, &admin, &detail).await;
     let id = page["data"]["apps"]
         .as_array()
         .unwrap()
@@ -403,18 +394,17 @@ async fn admission_isolated_across_spaces_clients_and_policy_changes() {
     )
     .await;
     assert_eq!(
-        call(
+        post_form(
             &router,
             "",
             "/api/oauth2/token",
-            Some(&[
+            &[
                 ("client_id", "console"),
                 ("grant_type", DEVICE),
                 ("device_code", &device)
-            ]),
+            ]
         )
-        .await
-        .1["error"],
+        .await["error"],
         "access_denied"
     );
     assert_eq!(
@@ -487,6 +477,8 @@ async fn admission_isolated_across_spaces_clients_and_policy_changes() {
                 ("tenant_mode", "both"),
                 ("organization_access", "open"),
                 ("organization_auto_access", "true"),
+                ("max_sessions", "1"),
+                ("portal_revision", "0"),
             ]),
         )
         .await

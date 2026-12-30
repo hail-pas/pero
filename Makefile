@@ -33,8 +33,7 @@ fmt-fix:  ## rustfmt write
 SERVICE ?= user-center
 
 entity:    ## Regenerate SeaORM entities (needs SERVICE and DATABASE_URL)
-	@echo "Usage:  make entity SERVICE=user-center DATABASE_URL=postgres://user:pass@host/db"
-	@./scripts/generate-entity.sh "$(SERVICE)" "$(DATABASE_URL)"
+	@./scripts/generate-entity.sh "$(SERVICE)"
 
 # ── Bootstrap ────────────────────────────────────────────
 

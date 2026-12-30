@@ -288,10 +288,7 @@ test("registration waits for server acknowledgement and reports a rejected finis
     navigator.credentials.create = async () => ({ id: "test" }) as Credential;
   });
   const { starts } = await security(page);
-  let respond!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    respond = resolve;
-  });
+  const { promise: pending, resolve: respond } = Promise.withResolvers<void>();
   await page.route("**/account/passkeys", async (route) => {
     if (!route.request().postData()?.includes("action=finish"))
       return route.fallback();

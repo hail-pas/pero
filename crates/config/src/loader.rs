@@ -5,10 +5,7 @@ use pero_validate_core::{
     ValidationResult, ValidationSource,
 };
 use serde::de::DeserializeOwned;
-use std::{
-    path::{Path, PathBuf},
-    str::FromStr,
-};
+use std::{path::PathBuf, str::FromStr};
 
 pub const DEFAULT_CONFIG_DIR: &str = "config";
 pub const DEFAULT_ENV_PREFIX: &str = "PERO";
@@ -45,8 +42,6 @@ fn config_error(err: config_rs::ConfigError) -> ValidationError {
 #[derive(Debug, Clone)]
 pub struct ConfigLoader {
     config_dir: PathBuf,
-    env_prefix: String,
-    run_mode_env: String,
     run_mode: Option<RunMode>,
 }
 
@@ -54,8 +49,6 @@ impl Default for ConfigLoader {
     fn default() -> Self {
         Self {
             config_dir: PathBuf::from(DEFAULT_CONFIG_DIR),
-            env_prefix: DEFAULT_ENV_PREFIX.to_owned(),
-            run_mode_env: DEFAULT_RUN_MODE_ENV.to_owned(),
             run_mode: None,
         }
     }
@@ -68,16 +61,6 @@ impl ConfigLoader {
 
     pub fn config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config_dir = dir.into();
-        self
-    }
-
-    pub fn env_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.env_prefix = prefix.into();
-        self
-    }
-
-    pub fn run_mode_env(mut self, key: impl Into<String>) -> Self {
-        self.run_mode_env = key.into();
         self
     }
 
@@ -122,7 +105,7 @@ impl ConfigLoader {
         Ok(Config::builder()
             .add_source(File::from(default_file).required(true))
             .add_source(File::from(run_mode_file).required(false))
-            .add_source(self.environment_source::<T>()))
+            .add_source(Self::environment_source::<T>()))
     }
 
     fn resolve_run_mode(&self) -> ValidationResult<RunMode> {
@@ -131,15 +114,15 @@ impl ConfigLoader {
         }
 
         let value =
-            std::env::var(&self.run_mode_env).unwrap_or_else(|_| DEFAULT_RUN_MODE.to_string());
+            std::env::var(DEFAULT_RUN_MODE_ENV).unwrap_or_else(|_| DEFAULT_RUN_MODE.to_string());
         RunMode::from_str(&value)
     }
 
-    fn environment_source<T>(&self) -> Environment
+    fn environment_source<T>() -> Environment
     where
         T: ParseConfigurable,
     {
-        let mut env = Environment::with_prefix(&self.env_prefix)
+        let mut env = Environment::with_prefix(DEFAULT_ENV_PREFIX)
             .prefix_separator("__")
             .separator("__")
             .ignore_empty(true)
@@ -155,18 +138,4 @@ impl ConfigLoader {
 
         env
     }
-}
-
-pub fn load<T>() -> ValidationResult<T>
-where
-    T: ParseConfigurable,
-{
-    ConfigLoader::new().load::<T>()
-}
-
-pub fn load_from_dir<T>(dir: impl AsRef<Path>) -> ValidationResult<T>
-where
-    T: ParseConfigurable,
-{
-    ConfigLoader::new().config_dir(dir.as_ref()).load::<T>()
 }

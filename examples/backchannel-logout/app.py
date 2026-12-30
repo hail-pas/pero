@@ -15,8 +15,8 @@ client_id = os.environ["OIDC_CLIENT_ID"]
 if not issuer.startswith("https://"):
     raise ValueError("OIDC_ISSUER must use HTTPS")
 # Fixed trusted URL, never a jku/x5u supplied by an incoming JWT.
-jwks = jwt.PyJWKClient(issuer.rstrip("/") + "/api/oauth2/jwks", lifespan=60)
-store = redis.Redis.from_url(os.environ["REDIS_URL"])
+jwks = jwt.PyJWKClient(issuer.rstrip("/") + "/api/oauth2/jwks", timeout=5, lifespan=60)
+store = redis.Redis.from_url(os.environ["REDIS_URL"], socket_connect_timeout=3, socket_timeout=3)
 prefix = f"rp:{json.dumps([issuer, client_id])}:"
 
 # Only publish the session cookie after register_session succeeds. All local
@@ -60,7 +60,7 @@ def logout():
         claims = jwt.decode(
             token, key, algorithms=["RS256"], audience=client_id,
             issuer=issuer, leeway=30,
-            options={"require": ["iss", "aud", "iat", "exp", "jti", "sid", "sub", "events"]},
+            options={"strict_aud": True, "require": ["iss", "aud", "iat", "exp", "jti", "sid", "sub", "events"]},
         )
         if ("nonce" in claims or claims["events"] != {
             "http://schemas.openid.net/event/backchannel-logout": {}

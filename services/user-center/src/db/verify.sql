@@ -1,3 +1,5 @@
+SELECT reason,request_note FROM tenant_app_requests LIMIT 0;
+SELECT event_id,request_id,kind,applicant,tenant_id,app_id,reviewer,note,reason,status,requested_until,approved_until,requested_at,created_at FROM approval_history LIMIT 0;
 SELECT user_id,handle FROM passkey_users LIMIT 0;
 SELECT pg_visible_in_snapshot(active_since_xid,pg_current_snapshot()) FROM tenant_members LIMIT 0;
 SELECT pg_visible_in_snapshot(inbox_visible_xid,pg_current_snapshot()) FROM apps LIMIT 0;
@@ -6,10 +8,26 @@ SELECT pg_visible_in_snapshot(inbox_visible_xid,pg_current_snapshot()) FROM user
 SELECT id,user_id,credential_id,credential,name,created_at,last_used_at FROM user_passkeys LIMIT 0;
 SELECT id,user_id,kind,event_id,app_id,tenant_id,app_name,tenant_name,deadline,current,created_at,read_at,archived_at,archived FROM account_messages LIMIT 0;
 DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
-        WHERE a.attrelid='inbox_messages'::regclass AND a.attname='published_xid' AND a.atttypid='xid8'::regtype
-          AND pg_get_expr(d.adbin,d.adrelid)='pg_current_xact_id()') THEN
-        RAISE EXCEPTION 'Missing inbox publication guard';
+    IF NOT EXISTS (
+        SELECT FROM pg_attribute WHERE attrelid='oauth_clients'::regclass AND attname='grant_types'
+          AND atttypid='text[]'::regtype AND attnotnull
+    ) THEN
+        RAISE EXCEPTION 'Invalid OAuth grant type column';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM (VALUES
+            ('inbox_messages', 'published_xid'), ('tenant_members', 'active_since_xid'),
+            ('apps', 'inbox_visible_xid'), ('tenants', 'inbox_visible_xid'),
+            ('user_app_access', 'inbox_visible_xid')
+        ) AS expected(relation, col)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+            WHERE a.attrelid=format('%I.%I',current_schema(),expected.relation)::regclass
+              AND a.attname=expected.col AND a.atttypid='xid8'::regtype AND a.attnotnull
+              AND pg_get_expr(d.adbin,d.adrelid)='pg_current_xact_id()'
+        )
+    ) THEN
+        RAISE EXCEPTION 'Missing inbox transaction boundary';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='tenant_members'::regclass
         AND tgname='inbox_member_activation' AND tgenabled IN ('O','A')
@@ -19,13 +37,41 @@ DO $$ BEGIN
     IF EXISTS (
         SELECT 1 FROM (VALUES
             ('apps','inbox_app_reactivated'), ('tenants','inbox_tenant_reactivated'),
-            ('user_app_access','inbox_access_inserted'), ('user_app_access','inbox_access_changed')
+            ('user_app_access','inbox_access_changed')
         ) AS expected(relation,guard)
         WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t
             WHERE t.tgrelid=expected.relation::regclass AND t.tgname=expected.guard
               AND t.tgenabled IN ('O','A') AND t.tgfoid='inbox_visibility_changed()'::regprocedure)
     ) THEN
         RAISE EXCEPTION 'Missing inbox visibility guard';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        WHERE i.indexrelid='ux_enrollments_invitation'::regclass AND i.indrelid='enrollments'::regclass
+          AND i.indisvalid AND i.indisunique AND i.indnullsnotdistinct AND i.indpred IS NOT NULL
+          AND ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,true) FROM generate_series(1,i.indnkeyatts) n)
+              = ARRAY['email','app_id','group_id','tenant_id']
+    ) THEN
+        RAISE EXCEPTION 'Invalid invitation scope index';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM (VALUES
+            ('application_access_requests','record_app_decision','record_approval'),
+            ('tenant_app_requests','record_org_decision','record_approval'),
+            ('enrollments','record_registration_decision','record_approval'),
+            ('oauth_clients','client_credential_lifetime','client_credential_lifetime'),
+            ('users','bind_organization_invitee','bind_organization_invitee'),
+            ('tenant_members','organization_inviter_changed','invalidate_organization_enrollments'),
+            ('users','organization_recipient_changed','invalidate_organization_enrollments'),
+            ('tenants','organization_deleted','invalidate_organization_enrollments'),
+            ('enrollments','organization_email_cancelled','cancel_organization_email')
+        ) AS expected(relation,guard,handler)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t
+            WHERE t.tgrelid=expected.relation::regclass AND t.tgname=expected.guard
+              AND t.tgenabled IN ('O','A')
+              AND t.tgfoid=format('%I.%I()',current_schema(),expected.handler)::regprocedure)
+    ) THEN
+        RAISE EXCEPTION 'Missing or invalid governance trigger';
     END IF;
 END $$;
 SELECT user_id,app_id,favorited_at,last_opened_at FROM user_portal_apps LIMIT 0;
@@ -35,19 +81,20 @@ SELECT user_id,app_id,tenant_id FROM user_portal_spaces LIMIT 0;
 SELECT user_id, app_id, permission FROM admin_app_permissions LIMIT 0;
 SELECT user_id, permission FROM admin_permissions LIMIT 0;
 SELECT user_id, role, permission_revision FROM admin_roles LIMIT 0;
-SELECT id, code, name, description, homepage_url, logo_url, status, system, max_sessions, created_at, updated_at FROM apps LIMIT 0;
+SELECT id, code, name, description, homepage_url, logo_url, status, system, enforce_mfa, max_sessions, created_at, updated_at FROM apps LIMIT 0;
 SELECT details, id, actor_id, actor_username, action, target, ip, user_agent, request_id, outcome, http_status, created_at FROM audit_events LIMIT 0;
 SELECT id, code_hash, authorization_request_id, diagnostic_request_id, user_id, app_id, client_id, session_id, redirect_uri, scopes, nonce, code_challenge, created_at, expires_at, consumed_at, admission_session_id, admission_revoked, takeover_allowed, client_session_id FROM authorization_codes LIMIT 0;
 SELECT id, client_id, app_id, redirect_uri, scopes, client_state, nonce, code_challenge, prompt, max_age, login_hint, authorized_user_id, created_at, expires_at, completed_at, diagnostic_session_id FROM authorization_requests LIMIT 0;
 SELECT id, session_id, client_id, user_id, endpoint, created_at, expires_at, next_attempt_at, attempts, lease_id, leased_until, delivered_at, expired_at, last_error FROM backchannel_logout_deliveries LIMIT 0;
 SELECT id, user_id, change_type, new_value, status, verification_code_hash, nonce, requested_at, expires_at, verified_at, cancelled_at, created_at, updated_at FROM contact_change_requests LIMIT 0;
-SELECT id, app_id, group_id, client_id, auth_request_id, email, phone, invitation, invited_by, manual_delivery, domain_exception, reason, token_hash, status, verified_at, approved_by, approved_at, provider_id, subject, completed_user_id, tenant_id, created_at, expires_at, last_sent_at FROM enrollments LIMIT 0;
+SELECT organization_role,invited_account,id, app_id, group_id, client_id, auth_request_id, email, phone, invitation, invited_by, manual_delivery, domain_exception, reason, token_hash, status, verified_at, approved_by, approved_at, provider_id, subject, completed_user_id, tenant_id, created_at, expires_at, last_sent_at FROM enrollments LIMIT 0;
 SELECT id, user_id, provider_id, kind, subject, password_hash, password_algorithm, password_updated_at, profile, last_login_at, created_at, updated_at, unbound_at FROM identities LIMIT 0;
 SELECT activate_at, last_issued_until, id, provider_id, kid, use, algorithm, public_key_pem, private_key_pem_enc, certificate_pem, active, not_before, expires_at, revoked_at, created_at, updated_at FROM identity_provider_keys LIMIT 0;
 SELECT id, code, name, kind, issuer, authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, end_session_endpoint, client_id, client_secret_enc, scopes, settings, enabled, created_at, updated_at FROM identity_providers LIMIT 0;
 SELECT id, user_id, identity_id, provider_id, event_type, ip, user_agent, detail, created_at FROM login_events LIMIT 0;
 SELECT id, user_id, kind, channel, recipient, status, attempts, last_error, http_status, created_at, updated_at, enrollment_id FROM notification_deliveries LIMIT 0;
 SELECT id, payload_enc, expires_at, next_attempt_at, attempts, user_id, kind, lease_id, leased_until, enrollment_id FROM notification_outbox LIMIT 0;
+SELECT credential_owner,credential_revision,secret_ttl_days,secret_issued_at,secret_expires_at,last_secret_use,last_previous_use FROM oauth_clients LIMIT 0;
 SELECT login_uri, account_sync_enabled, account_sync_uri, backchannel_logout_uri, previous_secret_expires_at, previous_secret_hash, id, app_id, identifier, secret_hash, name, type, redirect_uris, post_logout_redirect_uris, scopes, grant_types, require_pkce, access_token_ttl_seconds, refresh_token_ttl_seconds, id_token_ttl_seconds, status, token_version, created_at, updated_at FROM oauth_clients LIMIT 0;
 SELECT id,user_id,app_id,sso_session_id,created_at,revoked_at,revoke_reason FROM app_sessions LIMIT 0;
 SELECT id,app_session_id,client_id,tenant_id,created_at,revoked_at,revoke_reason FROM client_sessions LIMIT 0;
@@ -81,7 +128,7 @@ BEGIN
         'refresh_tokens', 'registration_policies', 'sso_sessions', 'user_app_access',
         'user_consents', 'user_mfa', 'users', 'tenants', 'tenant_members', 'tenant_invitations',
         'tenant_creation_policies', 'tenant_app_grants', 'tenant_app_history', 'tenant_app_requests',
-        'tenant_app_epochs'
+        'tenant_app_epochs','approval_history'
     ] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace
                        AND relname=object_name AND relkind='r') THEN
@@ -91,12 +138,13 @@ BEGIN
     FOREACH object_name IN ARRAY ARRAY[
         'device_authorizations_user_code_mac_key','device_authorizations_device_code_hash_key','revoked_service_tokens_pkey','passkey_users_handle_key', 'user_passkeys_credential_id_key',
         'uq_oauth_client_app', 'ux_inbox_event', 'ux_inbox_deadline', 'user_portal_apps_pkey',
-        'portal_categories_pkey','portal_categories_name_key','app_portal_settings_pkey','user_portal_spaces_pkey','ix_portal_category','ix_portal_tenant',
+        'portal_categories_pkey','portal_categories_name_key','app_portal_settings_pkey','user_portal_spaces_pkey','ix_portal_category','ix_portal_tenant','ix_portal_directory',
         'ix_device_expiry', 'ix_device_app', 'ix_device_approval', 'ix_device_client', 'ix_device_user', 'ix_device_tenant',
         'ix_revoked_service_tokens_expiry', 'ix_revoked_service_tokens_client', 'ix_passkeys_user', 'ix_portal_opened',
-        'ix_inbox_created', 'ix_inbox_due', 'ix_inbox_user', 'ix_inbox_unread', 'ix_inbox_app', 'ix_inbox_tenant',
+        'ix_audit_request_id',
+        'approval_history_pkey','ix_approval_recent','ix_approval_app','ix_approval_user','ix_enrollment_approval','ix_client_expiry','ix_inbox_suggestions','ix_inbox_created', 'ix_inbox_due', 'ix_inbox_user', 'ix_inbox_unread', 'ix_inbox_app', 'ix_inbox_tenant',
         'account_resync_jobs_pkey','ux_resync_running','ix_resync_client','ix_resync_next','ix_resync_finished',
-        'ix_sync_priority','ix_sync_resync_pending','ix_sync_client_history','ix_logout_history',
+        'ix_sync_priority','ix_sync_resync_pending','ix_sync_client_history','ix_sync_history','ix_logout_history',
         'ix_backchannel_logout_deliveries_due','ix_backchannel_logout_deliveries_pending_expiry',
         'ix_logout_client_history','ix_sync_undelivered_history','ix_logout_undelivered_history',
         'ix_access_due', 'ix_access_request_expiry', 'ix_access_group_members_user', 'ix_access_group_apps_app',
@@ -104,7 +152,7 @@ BEGIN
         'ux_sso_sessions_token_hash', 'ux_identity_provider_keys_active_signing', 'ux_identity_providers_local',
         'ux_refresh_tokens_token_hash', 'ux_app_sessions_active', 'ux_client_sessions_active', 'ux_contact_change_nonce',
         'ux_contact_change_one_pending_per_type', 'ux_contact_change_value_pending',
-        'ux_password_reset_tokens_hash', 'ux_enrollments_invitation', 'uq_registration_policies_app',
+        'ux_password_reset_tokens_hash', 'ix_organization_invitee','ix_organization_enrollments','ux_enrollments_invitation', 'uq_registration_policies_app',
         'ux_tenant_personal_owner', 'ux_tenant_organization_slug', 'ux_tenant_invitation_pending',
         'tenant_app_epochs_pkey'
     ] LOOP
@@ -115,7 +163,8 @@ BEGIN
         END IF;
     END LOOP;
     FOREACH object_name IN ARRAY ARRAY['ck_session_kind','fk_device_client_app','ck_device_decision','ck_device_approval','ck_device_consumption',
-                                      'ck_inbox_subject','ck_inbox_archive_read','ck_portal_preference',
+                                      'ck_credential_policy','ck_enrollment_organization','ck_identity_binding','ck_inbox_subject','ck_inbox_archive_read','ck_portal_preference',
+                                      'ck_group_member_finite_expiry','ck_group_app_finite_expiry','ck_app_name_length','ck_oauth_clients_confidential_secret',
                                       'ck_client_purpose','ck_client_service_inspection','ck_first_login_auto_access','assisted_recovery_pair','ck_previous_client_secret','ck_account_sync_confidential',
                                       'ck_tenant_owner_shape', 'tenants_max_members_check', 'apps_organization_access_check',
                                       'ck_tenant_app_epoch',
@@ -136,7 +185,6 @@ BEGIN
                                       'tenant_session_revocation','tenant_member_session_revocation','notification_outbox_deleted',
                                       'tenant_invitation_notification_cancelled','user_access_notifications_changed',
                                       'invalidate_account_resync',
-                                      'forget_portal_space',
                                       'user_account_sync','membership_account_sync','client_account_sync','app_account_sync',
                                       'tg_pero_personal_tenant','tenant_membership_sync','tenant_status_sync','tenant_member_count_sync',
                                       'aa_tenant_app_history_access','aa_tenant_app_history_member',

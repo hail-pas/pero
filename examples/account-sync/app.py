@@ -18,9 +18,10 @@ client_id = os.environ["OIDC_CLIENT_ID"]
 client_secret = os.environ["OIDC_CLIENT_SECRET"]
 if not issuer.startswith("https://"):
     raise ValueError("OIDC_ISSUER must use HTTPS")
-jwks = jwt.PyJWKClient(issuer.rstrip("/") + "/api/oauth2/jwks", lifespan=60)
-store = redis.Redis.from_url(os.environ["REDIS_URL"])
+jwks = jwt.PyJWKClient(issuer.rstrip("/") + "/api/oauth2/jwks", timeout=5, lifespan=60)
+store = redis.Redis.from_url(os.environ["REDIS_URL"], socket_connect_timeout=3, socket_timeout=3)
 prefix = f"rp:{json.dumps([issuer, client_id])}:"
+PROJECTION_TTL = 7 * 24 * 3600
 events = {
     "sync.requested", "account.updated", "account.status_changed",
     "account.deleted", "membership.granted", "membership.revoked",
@@ -46,7 +47,7 @@ def synchronize():
         claims = jwt.decode(
             token, jwks.get_signing_key_from_jwt(token).key,
             algorithms=["RS256"], audience=client_id, issuer=issuer, leeway=30,
-            options={"require": ["iss", "aud", "sub", "iat", "exp", "jti", "event", "occurred_at"]},
+            options={"strict_aud": True, "require": ["iss", "aud", "sub", "iat", "exp", "jti", "event", "occurred_at"]},
         )
         if "nonce" in claims or claims["event"] not in events or claims["iat"] < time.time() - 180:
             return "invalid event", 400
@@ -69,11 +70,16 @@ def synchronize():
                 return "", 200
             body = urlencode({"sub": sub, "client_id": client_id, "client_secret": client_secret}).encode()
             with http.open(Request(issuer.rstrip("/") + "/api/accounts/sync", data=body), timeout=10) as response:
-                snapshot = json.load(response)
-            if snapshot["sub"] != sub or not isinstance(snapshot["active"], bool):
+                body = response.read(2 * 1024 * 1024 + 1)
+                if len(body) > 2 * 1024 * 1024:
+                    return "invalid snapshot", 503
+                snapshot = json.loads(body)
+            if not isinstance(snapshot, dict) or snapshot.get("sub") != sub or type(snapshot.get("active")) is not bool:
                 return "invalid snapshot", 503
+            if not snapshot["active"]:
+                snapshot["profile"] = {}
             transaction.multi()
-            transaction.set(account, json.dumps(snapshot))
+            transaction.set(account, json.dumps(snapshot), ex=PROJECTION_TTL)
             transaction.set(seen, "1", ex=172800)
             transaction.execute()
     except (HTTPError, URLError, TimeoutError, ValueError, KeyError, redis.RedisError):

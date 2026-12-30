@@ -69,30 +69,12 @@ impl OAuth2Error {
         }
     }
 
-    pub fn invalid_request(description: impl Into<String>) -> Self {
-        Self::new(OAuth2ErrorCode::InvalidRequest).with_description(description)
-    }
-
     pub fn invalid_client(description: impl Into<String>) -> Self {
         Self::new(OAuth2ErrorCode::InvalidClient).with_description(description)
     }
 
-    pub fn invalid_grant(description: impl Into<String>) -> Self {
-        Self::new(OAuth2ErrorCode::InvalidGrant).with_description(description)
-    }
-
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
-        self
-    }
-
-    pub fn with_error_uri(mut self, uri: impl Into<String>) -> Self {
-        self.error_uri = Some(uri.into());
-        self
-    }
-
-    pub fn with_state(mut self, state: impl Into<String>) -> Self {
-        self.state = Some(state.into());
         self
     }
 
@@ -209,11 +191,6 @@ impl BearerError {
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
-        self
-    }
-
-    pub fn with_error_uri(mut self, uri: impl Into<String>) -> Self {
-        self.error_uri = Some(uri.into());
         self
     }
 

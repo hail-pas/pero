@@ -7,7 +7,6 @@ use axum::{
 use axum_extra::extract::CookieJar;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use user_center::{
-    config::AppConfig,
     state::app::AppState,
     web::dashboard::{dto::ProviderFormData, providers},
 };
@@ -26,19 +25,7 @@ fn callback_state_token(authorize_url: &str) -> String {
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn wechat_configuration_roundtrip_and_activation_validation() {
     let fixture = database::DatabaseFixture::new().await;
-    let config: AppConfig = serde_json::from_value(serde_json::json!({
-        "database":{"url":fixture.url,"encrypt_key":"test-only-key","min_connections":1},
-        "redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},
-        "sso":{"cookie_signing_secret":"test-only-signing-secret-long-enough"},
-        "password_reset":{"signing_key":"test-only-reset-secret-long-enough"}
-    }))
-    .unwrap();
-    let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap();
-    let http =
-        pero_http_client_reqwest::ReqwestHttpClient::from_config(&config.http_config).unwrap();
-    let state = AppState::new(config, db.clone(), cache, http);
+    let (db, guard, state) = fixture.start().await;
     let (jar, csrf) = state.web_security().ensure_csrf(CookieJar::new());
     let form = || ProviderFormData {
         csrf_token: csrf.clone(),
@@ -53,6 +40,12 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         enabled: true,
         ..Default::default()
     };
+    assert!(
+        serde_json::to_value(form())
+            .unwrap()
+            .get("client_secret")
+            .is_none()
+    );
     for code in [".", ".."] {
         let mut invalid = form();
         invalid.code = code.into();
@@ -169,7 +162,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         .prepare_login_state(
             &provider.provider,
             "/dashboard",
-            user_center::service::social::LoginFlow::Login,
+            user_center::service::authentication::social::LoginFlow::Login,
         )
         .await
         .ok()
@@ -181,31 +174,33 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     );
     let mut invalid = provider.provider.clone();
     invalid.client_id = None;
-    assert!(user_center::service::provider::validate_configuration(&invalid, true).is_err());
+    assert!(
+        user_center::service::authentication::provider::validate_configuration(&invalid, true)
+            .is_err()
+    );
     invalid.enabled = false;
-    assert!(user_center::service::provider::validate_configuration(&invalid, true).is_ok());
+    assert!(
+        user_center::service::authentication::provider::validate_configuration(&invalid, true)
+            .is_ok()
+    );
     invalid.token_endpoint = Some("https://127.0.0.1/token".into());
-    assert!(user_center::service::provider::validate_configuration(&invalid, true).is_err());
+    assert!(
+        user_center::service::authentication::provider::validate_configuration(&invalid, true)
+            .is_err()
+    );
 
     // A callback or cached account-link flow may outlive provider disablement.
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    use user_center::service::password::PasswordIdentityService;
+    use user_center::service::accounts::password::PasswordIdentityService;
     let user_id = uuid::Uuid::now_v7();
     let local_id = uuid::Uuid::now_v7();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    database::sql(
+        &db,
         "INSERT INTO users(id,username) VALUES($1,'provider_guard_user')",
         [user_id.into()],
-    ))
-    .await
-    .unwrap();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','https://issuer.example.test')",
-        [local_id.into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
+    database::sql(&db, "INSERT INTO identity_providers(id,code,name,kind,issuer) VALUES($1,'local','Local','local','https://issuer.example.test')",
+        [local_id.into()]).await;
     let password = PasswordIdentityService::create(
         &db,
         user_id,
@@ -269,15 +264,16 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         .status(),
         400
     );
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    database::sql(
+        &db,
         "UPDATE identity_provider_keys SET active=false, activate_at=now()-interval '1 minute',
          expires_at=now()+interval '1 day' WHERE provider_id=$1 AND kid='local-signing'",
         [local_id.into()],
-    ))
-    .await
-    .unwrap();
-    user_center::service::keys::maintain(&db).await.unwrap();
+    )
+    .await;
+    user_center::service::oauth2::keys::maintain(&db)
+        .await
+        .unwrap();
     assert_eq!(
         user_center::db::helper::signing_key::require_active_signing_key(&db)
             .await
@@ -289,8 +285,9 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     let link = user_center::cache::key::SocialLinkValue {
         redirect: "/dashboard".into(),
         auth_request_id: None,
-        user_id: user_id.to_string(),
-        provider_id: row.id.to_string(),
+        user_id,
+        provider_id: row.id,
+        provider_updated_at: provider.provider.updated_at,
         provider_name: "WeChat".into(),
         subject: "wechat-user".into(),
         email: None,
@@ -299,7 +296,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
         avatar_url: None,
     };
     let identity_id = service
-        .link_social_identity(&password, row.id, &link)
+        .link_social_identity(&password, &link)
         .await
         .ok()
         .unwrap();
@@ -367,7 +364,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
             .prepare_login_state(
                 &provider.provider,
                 "/account/identities",
-                user_center::service::social::LoginFlow::AccountLink {
+                user_center::service::authentication::social::LoginFlow::AccountLink {
                     user_id,
                     session_id,
                 },
@@ -415,7 +412,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     let pending = service
         .create_social_link(
             &provider,
-            &user_center::service::social::SocialUserInfo {
+            &user_center::service::authentication::social::SocialUserInfo {
                 authenticated_at: None,
                 sub: "another-subject".into(),
                 email: None,
@@ -480,7 +477,16 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     );
     service.delete_social_link_cache(&pending).await;
 
-    user_center::service::provider::set_enabled(
+    let outstanding = service
+        .prepare_login_state(
+            &provider.provider,
+            "/dashboard",
+            user_center::service::authentication::social::LoginFlow::Login,
+        )
+        .await
+        .ok()
+        .unwrap();
+    user_center::service::authentication::provider::set_enabled(
         &db,
         &database::management_actor(&db).await,
         row.id,
@@ -488,10 +494,7 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     )
     .await
     .unwrap();
-    let accepted_link = service
-        .link_social_identity(&password, row.id, &link)
-        .await
-        .is_ok();
+    let accepted_link = service.link_social_identity(&password, &link).await.is_ok();
     let accepted_session = sessions
         .create_social(user_id, identity_id, row.id, None, None, None)
         .await
@@ -499,6 +502,43 @@ async fn wechat_configuration_roundtrip_and_activation_validation() {
     assert!(
         !accepted_link && !accepted_session,
         "disabled provider accepted link={accepted_link}, session={accepted_session}"
+    );
+    // Re-enabling a provider must not revive its earlier callbacks or linking proof.
+    user_center::service::authentication::provider::set_enabled(
+        &db,
+        &database::management_actor(&db).await,
+        row.id,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        service
+            .validate_callback_state(&outstanding.state_hash, "wechat")
+            .await,
+        Err(user_center::service::authentication::social::SocialLoginError::InvalidState)
+    ));
+    assert!(
+        service
+            .link_social_identity(&password, &link)
+            .await
+            .is_err()
+    );
+    let current = service.find_provider_by_code("wechat").await.ok().unwrap();
+    let fresh = service
+        .prepare_login_state(
+            &current,
+            "/dashboard",
+            user_center::service::authentication::social::LoginFlow::Login,
+        )
+        .await
+        .ok()
+        .unwrap();
+    assert!(
+        service
+            .validate_callback_state(&fresh.state_hash, "wechat")
+            .await
+            .is_ok()
     );
     guard.shutdown().await;
     fixture.cleanup().await;

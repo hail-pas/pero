@@ -86,7 +86,7 @@ impl<'a> SsoCookieFactory<'a> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthReqCookieValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) first: Option<crate::service::access::FirstLogin>,
+    pub(crate) first: Option<crate::service::admission::access::FirstLogin>,
     pub auth_request_id: uuid::Uuid,
     pub user_id: uuid::Uuid,
     pub session_id: uuid::Uuid,
@@ -127,6 +127,9 @@ impl<'a> SsoWebSecurity<'a> {
     pub(crate) fn clear_login_cookies(&self, jar: CookieJar) -> CookieJar {
         let cookies = self.cookies();
         crate::web::sso::register::clear_flow(jar)
+            .add(crate::web::sso::reset_password::clear_cookie(
+                self.sso.cookie_secure,
+            ))
             .add(cookies.clear_cookie(cookies.session_cookie_name()))
             .add(cookies.clear_cookie(&cookies.auth_req_cookie_name()))
             .add(cookies.clear_cookie(&cookies.nonce_cookie_name()))

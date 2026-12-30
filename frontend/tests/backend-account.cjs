@@ -153,6 +153,50 @@ let stage = "browser setup";
     await button("使用通行密钥登录").click();
     const failure = await rejected;
     assert.equal((await failure.json()).error, "invalid_credentials");
+
+    stage = "password reset link, refresh and cross-tab binding";
+    const [first, second] = JSON.parse(process.env.PERO_RESET_LINKS);
+    const next = await context.newPage();
+    const resetPath = "/sso/reset-password";
+    const form = (tab) => tab.locator('[name="new_password"]');
+    const submit = async (tab) => {
+      await form(tab).fill("RecoveryPass123!");
+      await tab.locator('[name="confirm_password"]').fill("RecoveryPass123!");
+      await tab.getByRole("button", { name: "保存新密码" }).click();
+    };
+    for (const [tab, link] of [
+      [page, first],
+      [next, second],
+    ]) {
+      const url = new URL(link);
+      assert.equal(url.origin, base);
+      assert.equal(url.search, "");
+      assert.ok(url.hash.startsWith("#token="));
+      await tab.goto(link);
+      await form(tab).waitFor();
+      assert.equal(tab.url(), base + resetPath);
+    }
+    const resetCookie = async () =>
+      (await context.cookies()).find((c) => c.name === "pero_password_reset");
+    assert.equal((await resetCookie()).path, resetPath);
+    assert.equal((await resetCookie()).httpOnly, true);
+    await next.reload();
+    await form(next).waitFor();
+    await submit(page);
+    await page.getByText("重置链接无效或已过期").waitFor();
+    await page.reload();
+    await page.getByRole("link", { name: "重新申请重置链接" }).waitFor();
+    assert.equal(await form(page).count(), 0);
+    const invalid = await context.newPage();
+    await invalid.goto(base + resetPath + "#token=invalid");
+    await invalid.getByRole("link", { name: "重新申请重置链接" }).waitFor();
+    assert.ok(await resetCookie(), "An invalid link cleared an active reset");
+    await invalid.close();
+    await submit(next);
+    await next.getByText("密码已更新，请返回登录。").waitFor();
+    assert.equal(await resetCookie(), undefined);
+    await next.goto(second);
+    await next.getByRole("link", { name: "重新申请重置链接" }).waitFor();
   } finally {
     await browser.close();
   }

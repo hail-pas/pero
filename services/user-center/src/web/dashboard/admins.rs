@@ -1,5 +1,5 @@
 use crate::{
-    service::permissions::{GRANTS_SQL, Grants},
+    service::administration::permissions::{self, GRANTS_SQL, Grants},
     state::app::AppState,
     web::util,
 };
@@ -10,7 +10,7 @@ use axum::{
     response::Response,
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{DbBackend, FromQueryResult, Statement};
+use sea_orm::FromQueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 #[derive(Serialize, FromQueryResult)]
@@ -49,8 +49,7 @@ pub async fn search_users(
     if q.is_empty() {
         return axum::Json(serde_json::json!({"users":[]})).into_response();
     }
-    match User::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    match User::find_by_statement(crate::db::pg(
         "SELECT id,username::text FROM users
          WHERE id<>$2 AND deleted_at IS NULL AND status='active'
            AND strpos(lower(username::text),lower($1))>0
@@ -79,8 +78,7 @@ pub async fn list(
         total: i64,
     }
     let values: Vec<sea_orm::Value> = vec![query.q.trim().into(), query.role.into()];
-    let total = match Count::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let total = match Count::find_by_statement(crate::db::pg(
         format!("SELECT count(*) AS total {filter}"),
         values.clone(),
     ))
@@ -93,8 +91,7 @@ pub async fn list(
     };
     let mut values = values;
     values.extend([page_size.into(), ((page - 1) * page_size).into()]);
-    let rows = Row::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let rows = Row::find_by_statement(crate::db::pg(
         format!(
             "SELECT r.user_id,u.username::text,r.role,{GRANTS_SQL} AS grants {filter}
                  ORDER BY u.username,r.user_id LIMIT $3 OFFSET $4"
@@ -111,11 +108,11 @@ pub async fn list(
             };
 
             let current_user_id = admin.user.id;
-            let page_data = super::guard::AdminPage::new(&state, jar, admin);
+            let (layout, csrf_token, jar) = admin.page(&state, jar);
             util::view_response(
                 "AdminRolesView",
-                serde_json::json!({"rows":rows,"current_user_id":current_user_id,"page":page,"total_pages":total.div_ceil(page_size),"catalog":crate::service::permissions::catalog(),"apps":apps,"csrf_token":page_data.csrf_token,"layout":page_data.layout}),
-                page_data.jar,
+                serde_json::json!({"rows":rows,"current_user_id":current_user_id,"page":page,"total_pages":total.div_ceil(page_size),"catalog":permissions::catalog(),"apps":apps,"csrf_token":csrf_token,"layout":layout}),
+                jar,
             )
         }
         Err(e) => util::dependency_error(e),
@@ -127,10 +124,8 @@ pub async fn update(
     admin: super::guard::AdminContext,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return r;
-    }
-    let result = crate::service::admin::update_role(
+    util::require_csrf!(state, jar, input);
+    let result = crate::service::administration::admin::update_role(
         &state.db,
         &admin.actor(&state),
         input.user_id,
@@ -148,7 +143,7 @@ pub async fn update(
 }
 
 pub async fn catalog() -> Response {
-    axum::Json(crate::service::permissions::catalog()).into_response()
+    axum::Json(permissions::catalog()).into_response()
 }
 pub async fn permissions(
     State(state): State<AppState>,
@@ -156,13 +151,10 @@ pub async fn permissions(
     admin: super::guard::AdminContext,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
     axum::Extension(audit): axum::Extension<super::audit::AuditId>,
-    axum::Json(input): axum::Json<crate::service::permissions::Replace>,
+    axum::Json(input): axum::Json<permissions::Replace>,
 ) -> Response {
-    if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return r;
-    }
+    util::require_csrf!(state, jar, input);
     util::management_response(
-        crate::service::permissions::replace(&state.db, &admin.actor(&state), id, input, audit.0)
-            .await,
+        permissions::replace(&state.db, &admin.actor(&state), id, input, audit.0).await,
     )
 }

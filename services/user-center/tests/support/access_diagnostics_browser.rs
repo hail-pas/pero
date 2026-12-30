@@ -16,37 +16,27 @@ async fn workspace_access_diagnostics() {
         "sso":{"cookie_signing_secret":"diag-browser-cookie-secret-long-enough","base_url":base,"cookie_secure":false},
         "oidc":{"issuer":base},"password_reset":{"signing_key":"diag-browser-reset-secret-long-enough"}
     })).unwrap();
-    let (db, _guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, _guard, state) = database::start(cfg).await;
     let admin = Uuid::now_v7();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    database::sql(
+        &db,
         "INSERT INTO users(id,username) VALUES($1,'diag_admin'),(uuidv7(),'diag_reader')",
         [admin.into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
     db.execute_unprepared("INSERT INTO apps(name,code,tenant_mode) VALUES ('Diagnostic Library','diag-lib','both');
         INSERT INTO user_app_access(user_id,app_id) SELECT u.id,a.id FROM users u CROSS JOIN apps a WHERE u.username='diag_reader';
         INSERT INTO tenants(kind,name,status) VALUES ('organization','Library North','disabled');
         INSERT INTO tenant_members(tenant_id,user_id,role) SELECT t.id,u.id,'member' FROM tenants t CROSS JOIN users u WHERE t.kind='organization' AND u.username='diag_reader';
         INSERT INTO admin_roles(user_id,role) SELECT id,'super_admin' FROM users WHERE username='diag_admin';
         INSERT INTO user_mfa(user_id,secret_enc,enabled) SELECT id,pgp_sym_encrypt('GEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')),true FROM users WHERE username='diag_admin'").await.unwrap();
-    let (browser, session) = state
-        .session_service()
-        .create(admin, None, None, None, None)
-        .await
-        .unwrap();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let (browser, session) = database::create_session(&state, admin).await;
+    database::sql(
+        &db,
         "UPDATE sso_sessions SET mfa_required=true,mfa_verified_at=now() WHERE id=$1",
         [session.into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
     let task = tokio::spawn(async move {
         axum::serve(
             listener,

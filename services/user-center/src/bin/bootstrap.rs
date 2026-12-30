@@ -12,8 +12,8 @@ use user_center::config;
 use user_center::db::entity::{identity_provider_keys, identity_providers, users};
 use user_center::db::enums::{IdentityProviderKind, UserStatus};
 use user_center::db::init::init_db;
-use user_center::service::contact::ContactChannel;
-use user_center::service::password::PasswordIdentityService;
+use user_center::service::accounts::contact::ContactChannel;
+use user_center::service::accounts::password::PasswordIdentityService;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -297,7 +297,7 @@ async fn run_admin(
     .await?;
     tracing::info!("✓ 密码身份创建成功");
 
-    user_center::service::security::execute(
+    user_center::service::authentication::security::execute(
         &txn,
         "INSERT INTO admin_roles(user_id,role) VALUES($1,'super_admin')",
         vec![user_id.into()],

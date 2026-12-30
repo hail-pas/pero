@@ -57,6 +57,30 @@ async fn redis_atomic_limits_take_expiry_and_recovery() {
             .collect::<Vec<_>>(),
         vec![42]
     );
+    // Repair a persistent counter without clearing its previous attempts.
+    store.set_bytes(key.as_str(), b"7", None).await.unwrap();
+    let short = key.clone().with_ttl(Duration::from_millis(900));
+    assert!(matches!(
+        rate_limit_check(&store, &short, 7).await.unwrap(),
+        RateLimitOutcome::Denied { current: 8, .. }
+    ));
+    let remaining = store
+        .command("PTTL", &[CommandArg::str(key.as_str())])
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert!((1..=900).contains(&remaining));
+
+    // Failed decoding must not put key arguments or the rejected value in logs.
+    store
+        .set_bytes(key.as_str(), br#""private-value""#, key.ttl())
+        .await
+        .unwrap();
+    let error = store.take(key.clone()).await.unwrap_err();
+    let diagnostics = format!("{key:?} {error:?} {error}");
+    assert!(!diagnostics.contains(&id) && !diagnostics.contains("private-value"));
+
     // A blocking read on our empty key delays only this test connection.
     let started = std::time::Instant::now();
     assert!(

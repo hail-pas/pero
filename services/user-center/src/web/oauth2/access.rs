@@ -1,26 +1,27 @@
 //! Interactive recovery for missing application entitlement. Silent requests never enter here.
+use crate::{
+    db::{
+        entity::{apps, authorization_requests, oauth_clients, user_app_access, users},
+        enums::CommonStatus,
+    },
+    service::{
+        admission::{access, application_request, enrollment::ApplicationSource},
+        authentication::session::SessionService,
+        oauth2::oauth::{OAuthService, request_requires_login},
+        organizations::tenant_context,
+    },
+    state::{app::AppState, session::SsoSession},
+    web::{error::OAuthError, session::extract_session, util},
+};
 use axum::{
     Form,
     extract::{Query, State},
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-use crate::{
-    db::entity::{apps, authorization_requests, oauth_clients, user_app_access, users},
-    db::enums::CommonStatus,
-    service::{
-        application_request,
-        enrollment::ApplicationSource,
-        oauth::{OAuthService, request_requires_login},
-        session::SessionService,
-    },
-    state::{app::AppState, session::SsoSession},
-    web::{error::OAuthError, session::extract_session, util},
-};
 
 #[derive(Serialize, Deserialize)]
 struct Recovery {
@@ -175,7 +176,7 @@ pub async fn get(
     let tenant_unavailable = if !app.system
         && let Some(tenant) = request.tenant_id
     {
-        match crate::service::tenant_context::eligible(&state.db, user_id, app.id, tenant).await {
+        match tenant_context::eligible(&state.db, user_id, app.id, tenant).await {
             Ok(space) => space.is_none(),
             Err(error) => return util::dependency_error(error),
         }
@@ -192,15 +193,13 @@ pub async fn get(
                     .one(&state.db)
                     .await?;
                 let application = application_request::current(&state.db, user_id, app.id).await?;
-                let granted = access
-                    .as_ref()
-                    .is_some_and(crate::service::access::explicit);
+                let granted = access.as_ref().is_some_and(access::explicit);
                 let self_service = app.status == CommonStatus::Active
                     && app.tenant_mode != "organization"
                     && policy.mode != "managed"
                     && !policy.paused
                     && !granted
-                    && access.is_none_or(|a| !crate::service::access::blocked(&a));
+                    && access.is_none_or(|a| !access::blocked(&a));
                 let admission_error = if self_service {
                     application_request::check_email_domain(&policy.domains, &user).err()
                 } else {
@@ -225,7 +224,7 @@ pub async fn get(
         .view_with_csrf(jar, "AppAccessDeniedView", |csrf_token| {
             serde_json::json!({
                 "csrf_token": csrf_token, "token": params.token, "app_name": app.name,
-                "username": user.username, "expired": false,
+                "username": user.username, "expired": false, "app_id": (!app.system).then_some(app.id),
                 "diagnostic": request.diagnostic_session_id.is_some(),
                 "can_request": can_request, "opens_immediately": opens_immediately,
                 "tenant_unavailable": tenant_unavailable,
@@ -240,9 +239,7 @@ pub async fn post(
     jar: CookieJar,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, input);
     if !matches!(
         input.action.as_str(),
         "retry" | "other" | "cancel" | "join" | "withdraw"
@@ -316,8 +313,7 @@ pub async fn post(
                 ));
             }
             let pending = txn
-                .query_one_raw(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
+                .query_one_raw(crate::db::pg(
                     "SELECT id FROM authorization_requests WHERE id=$1 AND completed_at IS NULL
                      AND expires_at>clock_timestamp() FOR UPDATE",
                     [request.id.into()],
@@ -362,22 +358,18 @@ async fn application_action(
         .validate_pending_authorization(request)
         .await
         .map_err(|error| match error {
-            crate::service::oauth::OAuthError::Internal(error) => Error::Credential(error),
+            crate::service::oauth2::oauth::OAuthError::Internal(error) => Error::Credential(error),
             _ => Error::Invalid("enrollment_unavailable"),
         })?;
     if input.action == "withdraw" {
-        application_request::withdraw(state, session, request.app_id, input.request_id).await?;
+        let id = input.request_id.ok_or(Error::Invalid("invalid_request"))?;
+        application_request::withdraw(state, session, request.app_id, id).await?;
         return Ok(false);
     }
     if let Some(tenant) = request.tenant_id
-        && crate::service::tenant_context::eligible(
-            &state.db,
-            session.user_id,
-            request.app_id,
-            tenant,
-        )
-        .await?
-        .is_none()
+        && tenant_context::eligible(&state.db, session.user_id, request.app_id, tenant)
+            .await?
+            .is_none()
     {
         return Err(Error::Invalid("enrollment_unavailable"));
     }

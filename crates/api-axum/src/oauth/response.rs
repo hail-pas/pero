@@ -1,9 +1,9 @@
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pero_error::protocol::oauth::{BearerError, OAuth2Error, OAuth2ErrorCode};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct TokenSuccessBody {
     pub access_token: String,
     pub token_type: String,
@@ -15,54 +15,46 @@ pub struct TokenSuccessBody {
     pub scope: String,
 }
 
-pub fn token_success_response(body: TokenSuccessBody) -> Response {
+impl std::fmt::Debug for TokenSuccessBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSuccessBody")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
+fn response(status: StatusCode, body: impl Serialize) -> Response {
     (
-        axum::http::StatusCode::OK,
+        status,
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::PRAGMA, "no-cache"),
         ],
-        serde_json::to_string(&body).unwrap_or_default(),
+        axum::Json(body),
     )
         .into_response()
 }
 
+pub fn token_success_response(body: TokenSuccessBody) -> Response {
+    response(StatusCode::OK, body)
+}
+
 pub fn token_error_response(code: OAuth2ErrorCode, desc: Option<&str>) -> Response {
-    let err = match desc {
-        Some(d) => OAuth2Error::new(code).with_description(d),
-        None => OAuth2Error::new(code),
-    };
-    let body = serde_json::to_string(&err.response_body())
-        .unwrap_or_else(|_| "{\"error\":\"server_error\"}".to_owned());
-    (
-        err.status,
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::PRAGMA, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
+    let mut err = OAuth2Error::new(code);
+    err.description = desc.map(str::to_owned);
+    response(err.status, err.response_body())
 }
 
 pub fn token_error_unauthorized_response(desc: &str) -> Response {
     let err = OAuth2Error::invalid_client(desc);
-    let body = serde_json::to_string(&err.response_body())
-        .unwrap_or_else(|_| "{\"error\":\"invalid_client\"}".to_owned());
     (
-        err.status,
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (
-                header::WWW_AUTHENTICATE,
-                "Basic realm=\"OAuth2 token endpoint\"",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::PRAGMA, "no-cache"),
-        ],
-        body,
+        [(
+            header::WWW_AUTHENTICATE,
+            "Basic realm=\"OAuth2 token endpoint\"",
+        )],
+        response(err.status, err.response_body()),
     )
         .into_response()
 }
@@ -73,17 +65,8 @@ pub fn bearer_error_response(err: BearerError) -> Response {
         "error_description": err.description.as_deref().unwrap_or(err.code.as_str()),
     });
     (
-        err.status,
-        [
-            (header::WWW_AUTHENTICATE, err.www_authenticate_value()),
-            (
-                header::CONTENT_TYPE,
-                "application/json; charset=utf-8".to_owned(),
-            ),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-            (header::PRAGMA, "no-cache".to_owned()),
-        ],
-        body.to_string(),
+        [(header::WWW_AUTHENTICATE, err.www_authenticate_value())],
+        response(err.status, body),
     )
         .into_response()
 }

@@ -10,13 +10,6 @@ pub struct HomeView {
     pub layout: Option<UserLayout>,
 }
 
-pub async fn home(state: State<AppState>, jar: CookieJar) -> Response {
-    match super::session::extract_browser_account(&state, &jar).await {
-        Ok(account) => page(state, jar, BrowserAccount(account)).await,
-        Err(status) => status.into_response(),
-    }
-}
-
 pub(super) async fn page(
     State(state): State<AppState>,
     jar: CookieJar,

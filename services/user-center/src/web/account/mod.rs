@@ -1,3 +1,7 @@
+use crate::{
+    service::accounts::contact::ContactChannel::{Email, Phone},
+    state::app::AppState,
+};
 pub mod admission;
 pub mod change_password;
 pub mod contact;
@@ -10,10 +14,8 @@ pub mod profile;
 pub mod security;
 pub mod tenant;
 
-use axum::Router;
 use axum::routing::{get, post};
-
-use crate::state::app::AppState;
+use axum::{Extension, Router};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -52,6 +54,14 @@ pub fn routes() -> Router<AppState> {
             "/account/tenants/{id}/invitations/{invitation}",
             post(tenant::revoke_invite),
         )
+        .route(
+            "/account/tenants/{id}/email-invitations",
+            post(tenant::email_invite),
+        )
+        .route(
+            "/account/tenants/{id}/email-invitations/{invitation}",
+            post(tenant::email_change),
+        )
         .route("/account/requests", get(admission::requests))
         .route("/account/invitations/{id}/accept", post(tenant::accept))
         .route("/account/applications", get(admission::get))
@@ -62,6 +72,7 @@ pub fn routes() -> Router<AppState> {
         .route("/account/applications/{id}", post(admission::app))
         .route("/account/applications/{id}/mfa", post(admission::mfa))
         .route("/account/applications/{id}/open", post(admission::open))
+        .route("/account/applications/{id}/start", post(admission::start))
         .route("/account/close", post(admission::close))
         .route("/account/security", get(mfa::get).post(mfa::post))
         .route(
@@ -95,14 +106,20 @@ pub fn routes() -> Router<AppState> {
         .route("/account/logout", post(logout::logout))
         .route(
             "/account/profile/send-verify-email",
-            post(contact::send_verify_email),
+            post(contact::send_verify).layer(Extension(Email)),
         )
         .route(
             "/account/profile/send-verify-phone",
-            post(contact::send_verify_phone),
+            post(contact::send_verify).layer(Extension(Phone)),
         )
-        .route("/account/profile/change-email", post(contact::change_email))
-        .route("/account/profile/change-phone", post(contact::change_phone))
+        .route(
+            "/account/profile/change-email",
+            post(contact::change).layer(Extension(Email)),
+        )
+        .route(
+            "/account/profile/change-phone",
+            post(contact::change).layer(Extension(Phone)),
+        )
         .route(
             "/account/profile/verify-contact",
             get(contact::verify_contact_get).post(contact::verify_contact),

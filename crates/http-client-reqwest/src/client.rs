@@ -100,7 +100,20 @@ impl HttpClient for ReqwestHttpClient {
         };
         // Convert once. Reqwest clones its buffered body by reference, and the
         // final attempt consumes the original request without another copy.
-        let request = convert_request(&self.client, request)?;
+        let (parts, body) = request.into_parts();
+        let request = self
+            .client
+            .request(parts.method, parts.uri.to_string())
+            .headers(parts.headers)
+            .body(body)
+            .build()
+            .map_err(|error| {
+                AppError::internal(
+                    "http_client_url_parse_failed",
+                    "Failed to parse request URL",
+                )
+                .with_source(error.without_url())
+            })?;
         for attempt in 1..=retries {
             let Some(copy) = request.try_clone() else {
                 break;
@@ -122,47 +135,24 @@ impl HttpClient for ReqwestHttpClient {
     }
 }
 
-fn convert_request(
-    client: &Client,
-    request: http::Request<Vec<u8>>,
-) -> HttpClientResult<reqwest::Request> {
-    let (parts, body) = request.into_parts();
-
-    let url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|err| {
-        AppError::internal(
-            "http_client_url_parse_failed",
-            "Failed to parse request URL",
-        )
-        .with_source(err)
-    })?;
-
-    let mut builder = client.request(parts.method, url);
-
-    for (name, value) in parts.headers.iter() {
-        builder = builder.header(name, value);
-    }
-
-    builder.body(body).build().map_err(|err| {
-        AppError::internal(
-            "http_client_build_failed",
-            "Failed to build reqwest request",
-        )
-        .with_source(err)
-    })
-}
-
 pub async fn read_response(
     mut response: reqwest::Response,
     limit: usize,
 ) -> HttpClientResult<HttpResponse> {
     let status = response.status();
+    let too_large = || {
+        AppError::dependency_failure(
+            "http_response_too_large",
+            "Upstream response exceeded the configured limit",
+        )
+    };
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
         if chunk.len() > limit.saturating_sub(body.len()) {
-            return Err(AppError::dependency_failure(
-                "http_response_too_large",
-                "Upstream response exceeded the configured limit",
-            ));
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
@@ -229,13 +219,17 @@ fn is_retryable(err: &reqwest::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pero_http_client_core::HttpClientExt;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     #[tokio::test]
-    async fn retries_do_not_replay_single_use_exchanges() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn retries_only_replay_idempotent_requests_without_an_opt_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
@@ -256,28 +250,19 @@ mod tests {
             ..Default::default()
         };
         let client = ReqwestHttpClient::from_config(&config).unwrap();
-        let request = http::Request::post(format!("http://{address}/token"))
-            .body(vec![])
-            .unwrap();
-        assert!(client.send(request).await.is_err());
+        let url = format!("http://{address}/token");
+        assert!(client.post(&url).send().await.is_err());
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        use pero_http_client_core::HttpClientExt;
-        assert!(
-            client
-                .get(&format!("http://{address}/token?code=one-time"))
-                .no_retry()
-                .send()
-                .await
-                .is_err()
-        );
+        assert!(client.get(&url).no_retry().send().await.is_err());
         assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(client.get(&url).send().await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 5);
         server.abort();
     }
 
     #[tokio::test]
     async fn redirects_are_returned_without_following_them() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -303,41 +288,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idempotent_retries_and_request_deadlines_remain_bounded() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let observed = count.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                observed.fetch_add(1, Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-        let config = HttpClientConfig {
-            retry: RetryConfig {
-                enabled: true,
-                max_retries: 2,
-                base_delay_millis: 1,
-                max_delay_millis: 2,
-            },
-            ..Default::default()
-        };
-        let client = ReqwestHttpClient::from_config(&config).unwrap();
-        assert!(
-            client
-                .send(
-                    http::Request::get(format!("http://{address}/"))
-                        .body(vec![])
-                        .unwrap()
-                )
-                .await
-                .is_err()
-        );
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-        server.abort();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn global_and_request_deadlines_cover_headers_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (_stream, _) = listener.accept().await.unwrap();
@@ -348,24 +300,16 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let start = std::time::Instant::now();
-        assert!(
-            client
-                .send(
-                    http::Request::post(format!("http://{address}/"))
-                        .body(vec![])
-                        .unwrap()
-                )
-                .await
-                .is_err()
-        );
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let url = format!("http://{address}/");
+        let error = tokio::time::timeout(Duration::from_secs(3), client.post(&url).send())
+            .await
+            .expect("configured transport timeout")
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
         server.abort();
 
         // The request-local deadline also covers a stalled response body.
-        use pero_http_client_core::HttpClientExt;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/slow", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -382,26 +326,21 @@ mod tests {
                 .unwrap();
             std::future::pending::<()>().await;
         });
-        let start = std::time::Instant::now();
-        let error = client
-            .get(&endpoint)
-            .timeout(Duration::from_millis(100))
-            .send()
+        let request = client.get(&endpoint).timeout(Duration::from_millis(100));
+        let error = tokio::time::timeout(Duration::from_millis(900), request.send())
             .await
+            .expect("request timeout takes precedence")
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Timeout);
-        assert!(start.elapsed() < Duration::from_secs(1));
         server.abort();
     }
 
     #[tokio::test]
     async fn response_size_and_private_endpoint_are_bounded() {
-        use tokio::io::AsyncWriteExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            use tokio::io::AsyncReadExt;
             let mut buffer = [0; 1024];
             let _ = stream.read(&mut buffer).await;
             stream
@@ -418,11 +357,8 @@ mod tests {
         let client = ReqwestHttpClient::from_config(&config).unwrap();
         assert!(
             client
-                .send(
-                    http::Request::get(format!("http://{address}/"))
-                        .body(vec![])
-                        .unwrap()
-                )
+                .get(&format!("http://{address}/"))
+                .send()
                 .await
                 .is_err()
         );
@@ -430,11 +366,8 @@ mod tests {
         let public = ReqwestHttpClient::from_public_config(&config).unwrap();
         assert!(
             public
-                .send(
-                    http::Request::get("https://[::ffff:127.0.0.1]/")
-                        .body(vec![])
-                        .unwrap()
-                )
+                .get("https://[::ffff:127.0.0.1]/")
+                .send()
                 .await
                 .is_err()
         );

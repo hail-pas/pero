@@ -1,11 +1,11 @@
-use super::{
-    audit::ResolvedTarget,
-    guard::{AdminContext, AdminPage},
-};
+use super::{audit::ResolvedTarget, guard::AdminContext};
 use crate::{
-    config::DASHBOARD_PAGE_SIZE,
     db::entity::{apps, user_app_access, users},
-    service::{ManagementError, access, application_request, permissions::Permission},
+    service::{
+        ManagementError,
+        administration::permissions::Permission,
+        admission::{access, application_request},
+    },
     state::app::AppState,
     web::util,
 };
@@ -16,8 +16,8 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use sea_orm::{
-    ColumnTrait, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, sea_query::Expr,
+    ColumnTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
+    sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -100,7 +100,7 @@ pub async fn list(
         )),
         _ => return pero_api_axum::json_error("invalid_request"),
     };
-    let paginator = members
+    let members = members
         .select_only()
         .column(user_app_access::Column::UserId)
         .column_as(users::Column::Username, "username")
@@ -115,22 +115,16 @@ pub async fn list(
         )
         .order_by_desc(user_app_access::Column::CreatedAt)
         .order_by_desc(user_app_access::Column::UserId)
-        .into_model::<Member>()
-        .paginate(&state.db, DASHBOARD_PAGE_SIZE);
-    let result = async {
-        let total_pages = paginator.num_pages().await?;
-        let rows = paginator.fetch_page(page - 1).await?;
-        Ok::<_, sea_orm::DbErr>((rows, total_pages))
-    }
-    .await;
-    let p = AdminPage::new(&state, jar, admin);
+        .into_model::<Member>();
+    let result = crate::db::page(&state.db, members, page).await;
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     match result {
         Ok((rows, total_pages)) => util::view_response(
             "AppMembersView",
-            serde_json::json!({"layout":p.layout,"csrf_token":p.csrf_token,"app_id":id,"app_name":app.name,
+            serde_json::json!({"layout":layout,"csrf_token":csrf_token,"app_id":id,"app_name":app.name,
                 "app_status":app.status.to_string(),"system":app.system,"rows":rows,"page":page,"total_pages":total_pages,
                 "requests":requests,"requests_page":requests_page,"more_requests":more_requests}),
-            p.jar,
+            jar,
         ),
         Err(e) => util::dependency_error(e),
     }
@@ -156,9 +150,7 @@ pub async fn change(
     Path(id): Path<Uuid>,
     Form(f): Form<Change>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     if f.action == "grant"
         && let Some(e) = limit(&state, admin.session.user_id).await
     {

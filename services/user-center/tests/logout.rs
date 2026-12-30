@@ -6,7 +6,6 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use tower::ServiceExt;
 use uuid::Uuid;
 const PRIVATE: &str = include_str!("../../../tests/fixtures/rsa-private.pem");
@@ -14,9 +13,7 @@ const PUBLIC: &str = include_str!("../../../tests/fixtures/rsa-public.pem");
 const WEB_CALLBACK: &str = "https://rp.test/out?existing=1";
 const NATIVE_CALLBACK: &str = "com.example.app:/signed-out?existing=1";
 async fn sql(db: &sea_orm::DatabaseConnection, q: &str, v: Vec<sea_orm::Value>) {
-    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, q, v))
-        .await
-        .unwrap();
+    database::sql(db, q, v).await;
 }
 fn token(sub: Uuid, sid: Option<Uuid>, expired: bool) -> String {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -54,11 +51,7 @@ async fn logout_confirmation_expiry_and_form_contract() {
         "sso":{"cookie_signing_secret":"test-only-cookie-secret-long-enough"},
         "oidc":{"issuer":"https://issuer.test"},"password_reset":{"signing_key":"test-only-reset-secret-long-enough"}
     })).unwrap();
-    let (db, guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = user_center::state::app::AppState::new(cfg, db.clone(), cache, http);
+    let (db, guard, state) = database::start(cfg).await;
     let (user, provider, app, client, key) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -88,11 +81,7 @@ async fn logout_confirmation_expiry_and_form_contract() {
         ("recovery_get", WEB_CALLBACK),
         ("post", NATIVE_CALLBACK),
     ] {
-        let (raw, sid) = state
-            .session_service()
-            .create(user, None, None, None, None)
-            .await
-            .unwrap();
+        let (raw, sid) = database::create_session(&state, user).await;
         if mode == "recovery_get" {
             sql(
                 &db,
@@ -159,11 +148,7 @@ async fn logout_confirmation_expiry_and_form_contract() {
         );
     }
     for mode in ["other_user", "other_session", "no_sid", "no_hint"] {
-        let (raw, sid) = state
-            .session_service()
-            .create(user, None, None, None, None)
-            .await
-            .unwrap();
+        let (raw, sid) = database::create_session(&state, user).await;
         let jwt = if mode == "no_hint" {
             String::new()
         } else {
@@ -241,11 +226,7 @@ async fn logout_confirmation_expiry_and_form_contract() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let (other, _) = state
-            .session_service()
-            .create(user, None, None, None, None)
-            .await
-            .unwrap();
+        let (other, _) = database::create_session(&state, user).await;
         let response = router
             .clone()
             .oneshot(request(
@@ -279,11 +260,7 @@ async fn logout_confirmation_expiry_and_form_contract() {
         );
     }
     // Browser form POSTs must reach a real confirmation page while preserving RP context.
-    let (raw, sid) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    let (raw, sid) = database::create_session(&state, user).await;
     let query = params(&token(user, Some(Uuid::now_v7()), false), WEB_CALLBACK);
     let response = router
         .clone()
@@ -378,11 +355,7 @@ async fn logout_confirmation_expiry_and_form_contract() {
             .is_none()
     );
     // Completing a browser POST without a redirect target also ends on an HTML page.
-    let (raw, sid) = state
-        .session_service()
-        .create(user, None, None, None, None)
-        .await
-        .unwrap();
+    let (raw, sid) = database::create_session(&state, user).await;
     let jar = axum_extra::extract::CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
         "pero_sso",
         raw.clone(),
@@ -467,7 +440,7 @@ async fn browser_flow(
     )
     .await;
     for id in [user, other] {
-        user_center::service::password::PasswordIdentityService::create(
+        user_center::service::accounts::password::PasswordIdentityService::create(
             &state.db,
             id,
             provider,

@@ -1,15 +1,14 @@
+use crate::web::navigation::UserLayout;
 use serde::Deserialize;
 
-pub use crate::web::navigation::UserLayout as AccountLayout;
-
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct ProfileView {
-    pub layout: AccountLayout,
+    pub layout: UserLayout,
     pub user: ProfileUser,
     pub csrf_token: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct ProfileUser {
     pub username: String,
     pub email: String,
@@ -27,16 +26,16 @@ pub struct ProfileUser {
     pub has_password: bool,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct ProfileForm {
     pub csrf_token: String,
     pub nickname: Option<String>,
     pub avatar_url: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct VerifyContactView {
-    pub layout: AccountLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub change_type: String,
     pub masked_value: String,
@@ -45,12 +44,12 @@ pub struct VerifyContactView {
 
 #[derive(Debug, serde::Serialize)]
 pub struct ChangePasswordView {
-    pub layout: AccountLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub has_password: bool,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct ChangePasswordForm {
     pub csrf_token: String,
     pub old_password: Option<String>,

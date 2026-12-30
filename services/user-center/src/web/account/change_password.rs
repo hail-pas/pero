@@ -1,13 +1,17 @@
+use crate::{
+    service::accounts::{account::AccountService, password::PasswordIdentityService},
+    state::app::AppState,
+    web::{
+        account::dto::{ChangePasswordForm, ChangePasswordView},
+        navigation::UserLayout,
+        util,
+    },
+};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 
 use super::security::AccountContext;
-use crate::service::account::AccountService;
-use crate::service::password::PasswordIdentityService;
-use crate::state::app::AppState;
-use crate::web::account::dto::{ChangePasswordForm, ChangePasswordView};
-use crate::web::util;
 
 /// EP-22: GET /account/change-password
 pub async fn get(
@@ -20,7 +24,7 @@ pub async fn get(
         Err(error) => return crate::web::util::dependency_error(error),
     };
 
-    let layout = match super::dto::AccountLayout::from_user(&state.db, &account.user).await {
+    let layout = match UserLayout::from_user(&state.db, &account.user).await {
         Ok(layout) => layout,
         Err(error) => return crate::web::util::dependency_error(error),
     };
@@ -41,9 +45,7 @@ pub async fn post(
     account: AccountContext,
     axum::Form(form): axum::Form<ChangePasswordForm>,
 ) -> Response {
-    if let Some(error) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return error;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(
         AccountService::new(&state)
             .change_password(

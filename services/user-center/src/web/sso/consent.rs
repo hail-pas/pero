@@ -1,16 +1,20 @@
+use crate::{
+    db::{
+        entity::{authorization_requests, oauth_clients, users},
+        enums::UserStatus,
+    },
+    service::{admission::access::FirstLogin, oauth2::oauth::OAuthError},
+    state::{app::AppState, session::SsoSession},
+    web::{
+        security::AuthReqCookieValue,
+        session::extract_session,
+        sso::dto::{ConsentForm, ConsentView},
+    },
+};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use sea_orm::EntityTrait;
-
-use crate::db::entity::{authorization_requests, oauth_clients, users};
-use crate::db::enums::UserStatus;
-use crate::service::{access::FirstLogin, oauth::OAuthError};
-use crate::state::app::AppState;
-use crate::state::session::SsoSession;
-use crate::web::security::AuthReqCookieValue;
-use crate::web::session::extract_session;
-use crate::web::sso::dto::{ConsentForm, ConsentView};
 
 struct ConsentContext {
     request: authorization_requests::Model,
@@ -76,7 +80,7 @@ async fn validate_consent_context(
             OAuthError::Internal(error) => Box::new(crate::web::util::dependency_error(error)),
             _ => Box::new(Redirect::to("/sso/error?code=invalid_request").into_response()),
         })?;
-    if crate::service::oauth::request_requires_login(&auth_request, session) {
+    if crate::service::oauth2::oauth::request_requires_login(&auth_request, session) {
         return Err(Box::new(
             (
                 clear_matching_request_cookie(state, jar.clone(), request_token),
@@ -125,14 +129,17 @@ pub async fn get(
     let cookies = state.cookie_factory();
     let (request_token, context) = if let Some(id) = query.diagnostic {
         // Never fall back to another tab's ordinary consent on an expired ticket.
-        let request =
-            match crate::service::integration::authorization_request(&state, &session, id).await {
-                Ok(request) => request,
-                Err(crate::service::ManagementError::Invalid("integration_test_expired")) => {
-                    return Redirect::to("/dashboard/apps").into_response();
-                }
-                Err(error) => return crate::web::util::management_response(Err(error)),
-            };
+        let request = match crate::service::applications::integration::authorization_request(
+            &state, &session, id,
+        )
+        .await
+        {
+            Ok(request) => request,
+            Err(crate::service::ManagementError::Invalid("integration_test_expired")) => {
+                return Redirect::to("/dashboard/apps").into_response();
+            }
+            Err(error) => return crate::web::util::management_response(Err(error)),
+        };
         let token = match cookies.encode_auth_request(&AuthReqCookieValue {
             first: None,
             auth_request_id: request.id,
@@ -173,7 +180,7 @@ pub async fn get(
 
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
 
-    let session_takeover = match crate::service::app_session::needs_confirmation(
+    let session_takeover = match crate::service::oauth2::app_session::needs_confirmation(
         &state.db,
         session.user_id,
         request.app_id,

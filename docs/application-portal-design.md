@@ -1,17 +1,18 @@
 # 应用门户增强
 
-**当前实现**　登录默认进入 `/account/applications`。`AdmissionView` 未指定版本且没有 `app` 时仍返回全量 `rows`；新页面通过 `portal_version=1` 或 `app` 深链启用分页，使用 `page`（从 1 开始，每页 24 条，`has_next`）、`tab=all|active|available|pending|favorites|recent`、`q`（名称、标识、描述，字面搜索最多 100 字）、`category`（分类 UUID 或 `none`）。按名称、ID 排序，最近打开优先按时间倒排。目录仅包含启用的普通应用。`app` 指定 UUID 时独立返回 `selected_app` 和可用空间，不受当前分页和筛选限制；来自消息的 `reminder` 还须与本人当前提醒一致。旧服务不支持直接定位时提示升级，不能以当前列表第一条代替。
+**当前实现**　登录默认进入 `/account/applications`。`AdmissionView` 统一分页，使用 `page`（从 1 开始，每页 24 条，`has_next`）、`tab=all|active|available|pending|favorites|recent`、`q`（名称、标识、描述，字面搜索最多 100 字）、`category`（分类 UUID 或 `none`）。按名称、ID 排序，最近打开优先按时间倒排。目录仅包含启用的普通应用。`app` 指定 UUID 时独立返回 `selected_app` 和可用空间，不受当前分页和筛选限制。来自消息的 `reminder` 还须与本人当前提醒一致。
 
+- 在选中应用的详情返回本人空间的 `guidance`，并支持来源邀请和已批准申请的继续入口。查看详情不创建资格，首次进入仍由 OAuth 决策。详见[访问指引](access-and-governance.md#1-从邀请申请到登录)。
 - 在应用详情管理申请、临时访问、续期、撤回、个人应用 MFA 和退出。待审不取消有效资格。需要审批时，已关闭的申请等待 10 秒，被拒的申请等待 5 分钟。详情返回 `request_retry_at` 并在到期时刷新。提醒使用合并后的有效显式截止，未来 24 小时内显示；仍有已激活且有效的组织来源时单独说明。注销账户在账户安全页。
 - 分页结果的 `observed_at` 是数据库读取目录的时间。可见页面按此时间安排公告、申请和资格的下一次刷新；隐藏时暂停，重新可见时读取当前页面。自动刷新的目录请求带 `X-Pero-Portal-Refresh: 1`，仍验证当前登录，但不延长空闲期限。主动访问、搜索和翻页照常记录活动。
-- `POST /account/applications/{id}/preferences` 保留 `action=favorite|unfavorite|open`，新增 `save_space`（附 `tenant_id`）、`clear_space`。`POST /account/applications/{id}/open` 仅接受 CSRF、可选 `tenant_id` 与 `remember=true`。原生表单返回 303；JSON 请求返回 `redirect`。首次组织开通仍走业务应用原 OAuth 流程，不在门户隐式开通。历史独立限时写入，失败不影响已确认跳转。
-- 迁移 004 为门户新增独立表、索引和触发器，无需回填历史数据。新版目录仅展示已校验的入口域名。未绑定时打开主页，保留路径和查询，不追加身份或空间。主页查询和片段不得含授权码、令牌、客户端密钥等凭据，存量不合规地址需要先更新。超管通过应用详情 → 门户设置绑定同一应用支持授权码、启用且已登记 HTTPS `login_uri` 的用户客户端；先确认业务系统支持 `tenant_id` 并能在已有本地会话时重新发起授权。绑定后仅超管可修改该客户端的 `login_uri`，其他字段沿用原客户端权限。绑定失效停止跳转，修复客户端或显式切换回主页后再打开。
+- `POST /account/applications/{id}/preferences` 支持 `action=favorite|unfavorite`、`save_space`（附 `tenant_id`）、`clear_space`。`POST /account/applications/{id}/open` 仅接受 CSRF、可选 `tenant_id` 与 `remember=true`。原生表单返回 303；JSON 请求返回 `redirect`。首次组织开通仍走业务应用原 OAuth 流程，不在门户隐式开通。历史独立限时写入，失败不影响已确认跳转。
+- 目录仅展示已校验的入口域名。未绑定时打开主页，保留路径和查询，不追加身份或空间。主页查询和片段不得含授权码、令牌、客户端密钥等凭据。超管通过应用详情 → 门户设置绑定同一应用支持授权码、启用且已登记 HTTPS `login_uri` 的用户客户端；先确认业务系统支持 `tenant_id` 并能在已有本地会话时重新发起授权。绑定后仅超管可修改该客户端的 `login_uri`，其他字段沿用原客户端权限。绑定失效停止跳转，修复客户端或显式切换回主页后再打开。
 - `user_portal_spaces` 独立于收藏、近 30 天历史。空间不可用时须重选或清除，物理删除空间保留待重选记录。明确禁止、退出应用和注销清理空间偏好。
 - 超级管理员在「应用管理 → 应用分类」维护分类（`/dashboard/portal/categories`），最多 200 个，名称 1–40 字。应用管理和我的应用均显示启用的分类名。停用后显示为未分类，重新启用可恢复原关联。删除分类会解除关联。
-- 新建应用或以 `apps.manage` 权限编辑应用时，可选择一个启用的分类。超级管理员也可在下拉框旁直接新建分类。应用资料与分类选择一次保存。省略 `category_id` 保留原关联，空字符串解除关联，编辑时变更分类需提交表单返回的 `portal_revision`。
-- 应用详情的「门户设置」用于配置登录入口和最多 300 字的纯文本公告。`/dashboard/apps/{id}/portal` 仍兼容旧表单的分类字段。起止为带时区的 RFC3339，按服务端时间左闭右开，清空撤下。写入携带 `revision` 和 CSRF 并复核近期认证、MFA，冲突返回 409，刷新核对后重试。以上配置不更新令牌版本。
+- 新建应用或以 `apps.manage` 权限编辑应用时，可选择一个启用的分类。应用名称最多 512 个字符，确保多字节名称也可以按名称和 ID 建立目录索引。超级管理员也可在下拉框旁直接新建分类。应用资料与分类选择一次保存。省略 `category_id` 保留原关联，空字符串解除关联，提交时始终携带表单返回的 `portal_revision`。
+- 应用详情的「门户设置」用于配置登录入口和最多 300 字的纯文本公告。`/dashboard/apps/{id}/portal` 只保存公告与启动配置。分类由应用资料表单维护。起止为带时区的 RFC3339，按服务端时间左闭右开，提交时始终传入 `notice`、`notice_from` 和 `notice_until`，三项同时为空表示撤下公告。写入携带 `revision` 和 CSRF 并复核近期认证、MFA，冲突返回 409，刷新核对后重试。以上配置不更新令牌版本。
 - 选择空间登录客户端时，表单同时提交 `launch_client_id` 和页面展示的 `expected_login_uri`。服务端在配置锁内核对地址，地址已变化时返回 409，刷新并重新核对后保存。跳转只使用数据库登记的地址。应用主页变更审计省略查询参数和片段。
-- 无新增开关。按[迁移规范](database-migrations.md)排空旧实例后整体切换；旧二进制拒绝 004，保留数据并优先向前修复。旧缓存页面仅为已开通用户保留校验通过的原主页，不支持指定空间，启用绑定前应刷新页面并验证业务回调。
+- 客户端与服务端使用同一页面契约。应用卡片只提供域名，启动一律提交表单，由服务端复核当前权限和目标地址。
 
 ---
 
@@ -21,7 +22,7 @@
 
 ## 从现有页面演进
 
-[当前页面](../frontend/src/enrollment.tsx)将同一批应用分别展示为“已开通的应用”和“应用访问资格”。[当前查询](../services/user-center/src/web/account/admission.rs)加载所有启用的普通应用，联接注册策略、当前申请和有效访问资格。前端在已开通列表中本地搜索，按 `homepage_url` 打开业务站点。
+改造前，应用页面将同一批应用分别展示为“已开通的应用”和“应用访问资格”。[当前查询](../services/user-center/src/web/account/admission.rs)加载所有启用的普通应用，联接注册策略、当前申请和有效访问资格。前端在已开通列表中本地搜索，按 `homepage_url` 打开业务站点。
 
 增强后保留原 URL、`AdmissionView`、首页入口和登录后的默认落点。把打开、查看来源和管理资格集中到同一个应用详情中。每个分区按应用 ID 去重。个人中心入口不依赖 `UserLayout.has_visible_apps`，该字段表达管理后台的应用读取权限。
 
@@ -49,12 +50,12 @@
 
 ### 统一判断
 
-将 `web/account/admission.rs` 中用于展示的查询抽到 `service/portal.rs`。在同一数据库快照下先确定目录范围，再计算资格、申请、空间、配置和个人偏好。结果用于组织页面，所有业务写入及 OAuth 请求继续在各自事务内复核。
+将 `web/account/admission.rs` 中用于展示的查询抽到 `service/applications/portal/mod.rs`。在同一数据库快照下先确定目录范围，再计算资格、申请、空间、配置和个人偏好。结果用于组织页面，所有业务写入及 OAuth 请求继续在各自事务内复核。
 
 1. 基础范围保持 `apps.status='active' AND NOT apps.system`。站内消息、收藏、历史、搜索建议和计数都无法扩大范围。超级管理员在个人门户也遵循相同条件。
 2. 使用 `effective_user_app_access` 和 `pero_access_summary(u,false)` 得到实时状态、直接来源、匿名的组来源、组织自动准入与合并截止。沿用[用户组和临时访问规则](group-and-temporary-access-design.md)，不向普通用户披露组名。系统按数据库语句时间判断过期，不等待后台清理。
-3. 复用 [application_request](../services/user-center/src/service/application_request.rs) 中的准入模式、域名、紧急停止、申请期限和冷却规则，获取 `current_app_requests`。仅返回本人可理解的错误码和可用动作，不返回域名白名单、其他申请人的资料。
-4. 按 [tenant_context](../services/user-center/src/service/tenant_context.rs) 的实际空间查询检查用户、租户、成员、应用模式、组织准入以及激活的应用来源。目录批量判断是否存在可用空间，打开详情才加载具体名单。禁止在循环中为每张卡片发起独立查询。
+3. 复用 [application_request](../services/user-center/src/service/admission/application_request.rs) 中的准入模式、域名、紧急停止、申请期限和冷却规则，获取 `current_app_requests`。仅返回本人可理解的错误码和可用动作，不返回域名白名单、其他申请人的资料。
+4. 按 [tenant_context](../services/user-center/src/service/organizations/tenant_context.rs) 的实际空间查询检查用户、租户、成员、应用模式、组织准入以及激活的应用来源。目录批量判断是否存在可用空间，打开详情才加载具体名单。禁止在循环中为每张卡片发起独立查询。
 5. 应用访问资格和可用空间分开展示。组织专用应用即使已有显式资格，也可能暂时没有符合条件的组织。未激活的组织自动准入只能由现有交互式 OAuth 流程开通。浏览目录、收藏和更改偏好均不调用 `ensure_oauth_app_access`。
 
 | 实时情况 | 页面和处理 |
@@ -119,7 +120,7 @@
 | `portal_daily_opens` | `(user_id,app_id,day) PK`、`open_count`、`last_opened_at`。索引 `(user_id,last_opened_at DESC,app_id)` 和 `(day,user_id,app_id)` 用于最近排序和过期清理 |
 
 - 以 `oauth_clients(id,app_id)` 的联合唯一键约束入口归属，新增前检查现有索引。被引用的客户端需先解除配置才能物理删除。允许直接停用，停用立即阻断该入口。默认空间外键仅保证对象存在，仍需校验有效成员关系。服务端按用户在偏好行上串行化更新，使用可延迟唯一约束交换收藏位置。
-- 授权路径先按现有应用、资格、账户及会话的次序加锁，最后处理偏好。排序、历史等独立写入先在事务内校验并锁定有效账户和会话，再按需创建并锁定偏好行，用普通查询重新检查有效集合，不反向获取授权写锁。历史计数不增加用户偏好版本。账户注销在 [close_account](../services/user-center/src/service/account_security.rs) 中显式删除三张用户表的记录，历史落库前再次排除已注销及已失去资格用户。
+- 授权路径先按现有应用、资格、账户及会话的次序加锁，最后处理偏好。排序、历史等独立写入先在事务内校验并锁定有效账户和会话，再按需创建并锁定偏好行，用普通查询重新检查有效集合，不反向获取授权写锁。历史计数不增加用户偏好版本。账户注销在 [close_account](../services/user-center/src/service/accounts/account_security.rs) 中显式删除三张用户表的记录，历史落库前再次排除已注销及已失去资格用户。
 - 一应用一个分类，最多 8 个标签，每个 1–24 字符，去空白、去重，按纯文本展示。公告最多 300 字，必须同时有起止时间且开始早于结束，按 `from <= now < until` 显示。不得包含可执行 HTML。管理界面提醒公告可被目录内所有登录用户看到，不填写内部故障细节。
 - 首版维护公告只在对应应用显示，不群发站内消息。停用应用仍需原管理权限和确认。分类名、标签、公告等管理员输入保持原文，界面状态、时间、筛选项提供中英文。
 
@@ -131,7 +132,7 @@
 | `GET /dashboard/apps/{id}` | 沿用 `apps.read`。应用详情增加门户预览和配置摘要，无权读取客户端的管理员只看到入口类型及可用状态 |
 | `POST /dashboard/apps/{id}/portal` | `apps.manage` 可改目标普通应用的分类、标签和公告。入口模式和绑定客户端仅超级管理员可改。对普通管理员提交的受保护字段明确拒绝 |
 
-复用 [AdminContext](../services/user-center/src/web/dashboard/guard.rs)、[permissions::authorize](../services/user-center/src/service/permissions.rs)、应用范围检查、近期认证、CSRF 和后台写审计。配置更新须提交 `revision`，在事务内复核应用与客户端状态。审计保留分类 ID、标签数量、公告时间、入口模式及受影响对象 ID，不记录完整 URL、公告原文或个人搜索和访问明细。门户偏好不授予新的后台权限。
+复用 [AdminContext](../services/user-center/src/web/dashboard/guard.rs)、[permissions::authorize](../services/user-center/src/service/administration/permissions.rs)、应用范围检查、近期认证、CSRF 和后台写审计。配置更新须提交 `revision`，在事务内复核应用与客户端状态。审计保留分类 ID、标签数量、公告时间、入口模式及受影响对象 ID，不记录完整 URL、公告原文或个人搜索和访问明细。门户偏好不授予新的后台权限。
 
 ## 个人端接口与前端落点
 
@@ -149,16 +150,16 @@
 
 关键词最多 100 字符，去首尾空格，按名称、标识、描述、标签做不区分大小写的字面匹配，参数化查询并转义通配符。每页 24 个，默认按名称、ID 排序，排序和计数均在分页前完成。收藏、最近、当前页及指定详情合并应用 ID 后批量获取来源摘要，使用同一可见性规则。空搜索、筛选无结果、暂无资格、加载失败分别展示，不把依赖错误当成空数据。
 
-在 `frontend/src/application-portal.tsx` 拆出目录、收藏区和详情组件，复用 `enrollment.tsx` 中的资格来源、期限表单和申请动作。更新 `contracts.ts`、`page-content.tsx`、管理详情、`forms.tsx` 及语言目录。搜索延迟 250 毫秒并取消过期请求，切换账号立即清空本地数据。沿用 MUI 主题、列表、确认弹窗和移动端断点。窗口重新获得焦点、资格到期、公告开始或结束以及操作完成时刷新页面数据，保留尚未提交的申请内容。
+在[应用门户](../frontend/src/features/applications/application-portal.tsx)拆出目录、收藏区和详情组件，复用[资格来源](../frontend/src/features/access/sources.tsx)和[期限字段](../frontend/src/features/access/fields.ts)。更新页面契约、页面分发、管理详情、应用表单及语言目录。搜索延迟 250 毫秒并取消过期请求，切换账号立即清空本地数据。沿用 MUI 主题、列表、确认弹窗和移动端断点。窗口重新获得焦点、资格到期、公告开始或结束以及操作完成时刷新页面数据，保留尚未提交的申请内容。
 
-门户待办按 [received_invitations](../services/user-center/src/service/tenant.rs) 的待接受状态和资格查询的未来 24 小时显式截止计算。站内消息角标由[消息中心](inbox-design.md)独立提供。标记消息已读、归档均不改变业务待办数。消息模块未启用或暂时不可用时保留“我的申请与邀请”。
+门户待办按 [received_invitations](../services/user-center/src/service/organizations/tenant/invitation.rs) 的待接受状态和资格查询的未来 24 小时显式截止计算。站内消息角标由[消息中心](inbox-design.md)独立提供。标记消息已读、归档均不改变业务待办数。消息模块未启用或暂时不可用时保留“我的申请与邀请”。
 
 ## 上线与验收
 
-1. 按[迁移规则](database-migrations.md)增加表、外键、索引和结构验收。现有应用无须回填，默认未分类、原主页、无公告。禁止从登录审计推算个人打开历史。
-2. 拟以 `[portal].enabled` 控制增强入口。先上线查询和配置，让前端兼容旧的全量 `AdmissionView`，前后端均升级后再启用分页与新界面。通过显式 `portal_version=1` 查询参数区分支持分页的客户端，旧页面继续收到全量结果。切换客户端登录前先验收业务应用的租户切换。
-3. 关闭增强入口时恢复旧页面、旧查询和原主页跳转，停止写入打开历史，保留偏好及清理。已有指定入口的应用需提前验证原主页仍可用。配置变化不重置准入、同意、授权版本或会话。
-4. [清理任务](../services/user-center/src/task/cleanup.rs)滚动清除 30 天窗口外的聚合和不再可见的偏好。观察列表延迟、查询次数、入口失败类别、空间失效、排序冲突与清理积压，避免按用户 ID、域名或检索词打指标。
+1. 用[数据库基线](database-migrations.md)初始化，确认应用默认未分类、无公告，未绑定客户端时仅能打开校验通过的主页。
+2. 验证目录分页、按条件搜索、跨页定位、重选空间和消息提醒。直接访问和刷新使用相同查询契约。
+3. 通过应用启动表单验证回调和租户切换。仅成功校验的目标可写入最近打开记录。
+4. [清理任务](../services/user-center/src/task/cleanup.rs)移除 30 天窗口外的访问时间并保留收藏。观察列表延迟、入口失败及清理积压。
 
 | 验收层次 | 关键场景 |
 | --- | --- |

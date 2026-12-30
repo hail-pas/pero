@@ -9,7 +9,7 @@ pub struct CreateParams<'a> {
     pub request: Option<&'a authorization_requests::Model>,
     pub user_id: Uuid,
     pub app_id: Uuid,
-    pub tenant: Option<crate::service::tenant_context::TenantContext>,
+    pub tenant: Option<crate::service::organizations::tenant_context::TenantContext>,
     pub client_id: Uuid,
     pub session_id: Uuid,
     pub redirect_uri: String,
@@ -28,9 +28,13 @@ where
     C: ConnectionTrait,
 {
     let now = OffsetDateTime::now_utc();
-    let admission =
-        crate::service::app_session::latest(db, params.user_id, params.app_id, params.session_id)
-            .await?;
+    let admission = crate::service::oauth2::app_session::latest(
+        db,
+        params.user_id,
+        params.app_id,
+        params.session_id,
+    )
+    .await?;
     let model = authorization_codes::ActiveModel {
         id: Set(Uuid::now_v7()),
         code_hash: Set(params.code_hash),

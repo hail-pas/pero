@@ -1,10 +1,13 @@
 //! Dedicated browser, listener, RP, account and credentials. Never run against a deployed issuer.
 use super::{PRIVATE, PUBLIC, database};
 
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::ConnectionTrait;
 use serde_json::json;
 use user_center::{config::AppConfig, db::migrate::release_history, state::app::AppState};
 use uuid::Uuid;
+
+const DATABASE_KEY: &str = "release-test-key-only-for-local-acceptance";
+const WRONG_KEY: &str = "wrong-test-key-only-for-local-acceptance";
 
 async fn release_check(db: &sea_orm::DatabaseConnection, url: &str) {
     let root = std::env::temp_dir().join(format!("pero-release-{}", Uuid::now_v7()));
@@ -18,8 +21,9 @@ async fn release_check(db: &sea_orm::DatabaseConnection, url: &str) {
     .unwrap();
     std::fs::write(
         config.join("production.toml"),
-        r#"[database]
-encrypt_key = "release-test-key"
+        format!(
+            r#"[database]
+encrypt_key = "{DATABASE_KEY}"
 [oidc]
 issuer = "https://release.example.test"
 [sso]
@@ -27,7 +31,8 @@ base_url = "https://release.example.test"
 cookie_signing_secret = "test-only-cookie-secret-long-enough"
 [password_reset]
 signing_key = "test-only-reset-secret-long-enough"
-"#,
+"#
+        ),
     )
     .unwrap();
     let check = |override_setting: Option<(&str, &str)>| {
@@ -52,7 +57,7 @@ signing_key = "test-only-reset-secret-long-enough"
         let result = command.output().unwrap();
         for stream in [&result.stdout, &result.stderr] {
             let output = String::from_utf8_lossy(stream);
-            for sensitive in [url, "wrong-test-key", "release-test-key", "PRIVATE KEY"] {
+            for sensitive in [url, WRONG_KEY, DATABASE_KEY, "PRIVATE KEY"] {
                 assert!(!output.contains(sensitive));
             }
         }
@@ -67,7 +72,7 @@ signing_key = "test-only-reset-secret-long-enough"
     );
     assert_eq!(report["issuer"], "https://release.example.test");
     for setting in [
-        ("PERO__DATABASE__ENCRYPT_KEY", "wrong-test-key"),
+        ("PERO__DATABASE__ENCRYPT_KEY", WRONG_KEY),
         ("PERO__REDIS__URL", "redis://127.0.0.1:1"),
     ] {
         assert!(!check(Some(setting)).status.success());
@@ -115,7 +120,7 @@ async fn browser_oauth_roundtrip() {
     let rp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", rp.local_addr().unwrap());
     let config: AppConfig = serde_json::from_value(json!({
-        "database":{"url":fixture.url,"encrypt_key":"release-test-key","max_connections":5},
+        "database":{"url":fixture.url,"encrypt_key":DATABASE_KEY,"max_connections":5},
         "redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},
         "frontend":{"static_dir":concat!(env!("CARGO_MANIFEST_DIR"),"/../../frontend/dist")},
         "sso":{"base_url":base,"cookie_signing_secret":"test-only-cookie-secret-long-enough"},
@@ -123,7 +128,6 @@ async fn browser_oauth_roundtrip() {
     }))
     .unwrap();
     let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
-    fixture.migrate(&db).await;
     let history = release_history(&db).await.unwrap();
     assert_eq!(history.compiled, history.applied);
     let (secret, hash) = pero_utils::crypto::generate_client_secret();
@@ -142,13 +146,24 @@ async fn browser_oauth_roundtrip() {
           VALUES($1,'release-client',$2,'confidential',ARRAY[$3],ARRAY[$4],ARRAY['openid'],true)",
          vec![app.into(),hash.into(),format!("{origin}/callback").into(),format!("{origin}/out").into()]),
     ] {
-        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, args))
-            .await
-            .unwrap();
+        database::sql(&db, sql, args).await;
     }
     release_check(&db, &fixture.url).await;
+    let factor = if std::env::var_os("PERO_RP_PYTHON").is_some_and(|path| !path.is_empty()) {
+        let secret = totp_rs::Secret::generate().to_base32();
+        database::sql(
+            &db,
+            "INSERT INTO user_mfa(user_id,secret_enc,enabled)
+             VALUES($1,pgp_sym_encrypt($2,current_setting('app.encrypt_key')),true)",
+            [user.into(), secret.clone().into()],
+        )
+        .await;
+        Some(user_center::service::authentication::security::totp(&secret, "release_user").unwrap())
+    } else {
+        None
+    };
     let password = format!("Test!9{}", Uuid::now_v7());
-    user_center::service::password::PasswordIdentityService::create(
+    user_center::service::accounts::password::PasswordIdentityService::create(
         &db,
         user,
         provider,
@@ -175,9 +190,10 @@ async fn browser_oauth_roundtrip() {
         .route("/callback", axum::routing::get(|| async { "RP callback" }))
         .route("/out", axum::routing::get(|| async { "Signed out" }));
     let callbacks = tokio::spawn(async move { axum::serve(rp, client).await.unwrap() });
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        tokio::process::Command::new("node")
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut child = tokio::process::Command::new("node")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../frontend/tests/backend-release.cjs"
@@ -188,8 +204,30 @@ async fn browser_oauth_roundtrip() {
             .env("RP_PASSWORD", password)
             .env("RP_USER", user.to_string())
             .kill_on_drop(true)
-            .output(),
-    )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(factor) = factor {
+            let mut signal = [0; 3];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut signal)
+                .await?;
+            if &signal != b"otp" {
+                return Err(std::io::Error::other("browser did not reach step-up"));
+            }
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(factor.generate_current().to_string().as_bytes())
+                .await?;
+        }
+        child.wait_with_output().await
+    })
     .await;
     callbacks.abort();
     service.abort();

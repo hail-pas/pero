@@ -1,10 +1,12 @@
+use crate::web::navigation::UserLayout;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
-use sea_orm::{ActiveModelTrait, DbBackend, FromQueryResult, Set, Statement, TransactionTrait};
+use sea_orm::{ActiveModelTrait, FromQueryResult, Set, TransactionTrait};
 
 use super::security::AccountContext;
 use crate::db::entity::users;
+use crate::service::administration::permissions::{GRANTS_SQL, Role};
 use crate::state::app::AppState;
 use crate::web::account::dto::{ProfileForm, ProfileUser, ProfileView};
 use crate::web::util;
@@ -16,33 +18,28 @@ pub async fn get(
     account: AccountContext,
 ) -> Response {
     let user = account.user;
-    let layout = match super::dto::AccountLayout::from_user(&state.db, &user).await {
-        Ok(layout) => layout,
-        Err(error) => return crate::web::util::dependency_error(error),
-    };
-
-    let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
-
-    // A partial unique index allows one pending change per channel. Fetch
-    // only the fields displayed here, without password or verification hashes.
+    // Read navigation grants and pending contacts in the same snapshot.
     #[derive(FromQueryResult)]
     struct ProfileStatus {
+        #[sea_orm(nested)]
+        role: Option<Role>,
         has_password: bool,
         pending_email_nonce: String,
         pending_email_value: String,
         pending_phone_nonce: String,
         pending_phone_value: String,
     }
-    let status = match ProfileStatus::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT EXISTS (SELECT 1 FROM identities WHERE user_id=$1 AND kind='password'
+    let status = match ProfileStatus::find_by_statement(crate::db::pg(
+        format!("SELECT r.role,{GRANTS_SQL} AS grants,contact.* FROM (
+            SELECT EXISTS (SELECT 1 FROM identities WHERE user_id=$1 AND kind='password'
                         AND unbound_at IS NULL) AS has_password,
             COALESCE(max(nonce) FILTER (WHERE change_type='email'), '') AS pending_email_nonce,
             COALESCE(max(new_value::text) FILTER (WHERE change_type='email'), '') AS pending_email_value,
             COALESCE(max(nonce) FILTER (WHERE change_type='phone'), '') AS pending_phone_nonce,
             COALESCE(max(new_value::text) FILTER (WHERE change_type='phone'), '') AS pending_phone_value
-         FROM contact_change_requests WHERE user_id=$1 AND status='pending' AND expires_at>$2",
-        [user.id.into(), time::OffsetDateTime::now_utc().into()],
+            FROM contact_change_requests WHERE user_id=$1 AND status='pending' AND expires_at>statement_timestamp()
+         ) contact LEFT JOIN admin_roles r ON r.user_id=$1"),
+        [user.id.into()],
     ))
     .one(&state.db)
     .await
@@ -51,6 +48,11 @@ pub async fn get(
         Ok(None) => return util::dependency_error("Missing profile status"),
         Err(error) => return util::dependency_error(error),
     };
+    let layout = match status.role.map(Role::access).transpose() {
+        Ok(access) => UserLayout::build(&user, access),
+        Err(error) => return util::dependency_error(error),
+    };
+    let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
 
     let profile_user = ProfileUser {
         username: user.username,
@@ -100,7 +102,7 @@ pub async fn post(
 
     let result = async {
         let txn = state.db.begin().await?;
-        let user = crate::service::account_security::lock_account_session(
+        let user = crate::service::accounts::account_security::lock_account_session(
             &txn,
             &account.session,
             &state.config.sso,

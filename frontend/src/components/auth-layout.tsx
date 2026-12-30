@@ -1,10 +1,10 @@
-import "../styles/auth.css";
+import "./auth-layout.css";
 import { Box, Stack, Typography } from "@mui/material";
 import type { ReactNode } from "react";
-import { Brand } from "../layout";
-import { LanguageSwitcher } from "../language-switcher";
-import { ThemeSwitcher } from "../theme-switcher";
-import { t, useLocale } from "../i18n";
+import { t, useLocale } from "@/i18n";
+import { LanguageSwitcher } from "@/i18n/language-switcher";
+import { ThemeSwitcher } from "@/theme/theme-switcher";
+import { Brand } from "./brand";
 import { FilingLink } from "./filing-link";
 import { IdentityGraphic } from "./identity-graphic";
 

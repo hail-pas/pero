@@ -2,7 +2,7 @@ import type { SxProps, Theme } from "@mui/material/styles";
 
 // ----------------------------------------------------------------------
 
-export type LabelColor =
+type LabelColor =
   | "default"
   | "primary"
   | "secondary"
@@ -11,7 +11,7 @@ export type LabelColor =
   | "warning"
   | "error";
 
-export type LabelVariant = "filled" | "outlined" | "soft" | "inverted";
+type LabelVariant = "filled" | "outlined" | "soft" | "inverted";
 
 export interface LabelProps extends React.ComponentProps<"span"> {
   sx?: SxProps<Theme>;

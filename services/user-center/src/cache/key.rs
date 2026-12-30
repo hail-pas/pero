@@ -1,3 +1,4 @@
+use crate::service::authentication::passkey;
 use pero_cache_redis::cache_key_specs;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,7 @@ cache_key_specs! {
     pub passkey_login: PasskeyLoginKey => crate::web::sso::passkey::Login {
         pattern: "passkey:login:{hash}", ttl: 120, args: (hash: &str),
     }
-    pub passkey_reauth: PasskeyReauthKey => crate::service::passkey::Reauthentication {
+    pub passkey_reauth: PasskeyReauthKey => passkey::Reauthentication {
         pattern: "passkey:reauth:v1:{hash}", ttl: 120, args: (hash: &str),
     }
     pub passkey_reauth_attempt: PasskeyReauthAttemptKey => u32 {
@@ -16,7 +17,7 @@ cache_key_specs! {
     pub passkey_attempt: PasskeyAttemptKey => u32 {
         pattern: "passkey:attempt:{user}", ttl: 300, args: (user: &str),
     }
-    pub passkey_registration: PasskeyRegistrationKey => crate::service::passkey::Registration {
+    pub passkey_registration: PasskeyRegistrationKey => passkey::Registration {
         pattern: "passkey:register:{hash}", ttl: 120, args: (hash: &str),
     }
 
@@ -43,8 +44,6 @@ cache_key_specs! {
         ttl: 600,
         args: (nonce: &str),
     }
-
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,31 +63,27 @@ pub enum PendingReqStep {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SocialStateValue {
-    #[serde(default)]
     pub reauth_session: Option<uuid::Uuid>,
-    #[serde(default)]
     pub mfa_recovery_session: Option<uuid::Uuid>,
     pub redirect: String,
-    #[serde(default)]
-    pub auth_request_id: Option<String>,
-    #[serde(default)]
+    pub auth_request_id: Option<uuid::Uuid>,
     pub account_link: Option<(uuid::Uuid, uuid::Uuid)>,
-    pub provider_id: String,
+    pub provider_id: uuid::Uuid,
+    pub provider_updated_at: time::OffsetDateTime,
     pub nonce: Option<String>,
     pub code_verifier: Option<String>,
-    #[serde(default)]
     pub reauthenticate_after: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocialLinkValue {
     pub redirect: String,
-    #[serde(default)]
-    pub auth_request_id: Option<String>,
-    pub user_id: String,
-    pub provider_id: String,
+    pub auth_request_id: Option<uuid::Uuid>,
+    pub user_id: uuid::Uuid,
+    pub provider_id: uuid::Uuid,
+    pub provider_updated_at: time::OffsetDateTime,
     pub provider_name: String,
     pub subject: String,
     pub email: Option<String>,
@@ -99,8 +94,7 @@ pub struct SocialLinkValue {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct IntegrationTestValue {
-    #[serde(default)]
-    pub binding: Option<DiagnosticBinding>,
+    pub binding: DiagnosticBinding,
     pub user_id: uuid::Uuid,
     pub session_id: uuid::Uuid,
     pub app_id: uuid::Uuid,

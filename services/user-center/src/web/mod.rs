@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 
 async fn notification_language(request: Request, next: Next) -> Response {
-    use crate::service::notify::{Locale, NOTIFICATION_LOCALE};
+    use crate::service::messaging::notify::{Locale, NOTIFICATION_LOCALE};
 
     let headers = request.headers();
     let cookie_language = || {
@@ -45,6 +45,7 @@ async fn notification_language(request: Request, next: Next) -> Response {
 
 pub fn routes(state: crate::state::app::AppState) -> Router<crate::state::app::AppState> {
     let directory = state.config.frontend.static_dir.clone();
+    let gate = middleware::from_fn_with_state(state.clone(), security_gate::gate);
     let pages = Router::new()
         .route("/", axum::routing::get(home::page))
         .route(
@@ -53,24 +54,20 @@ pub fn routes(state: crate::state::app::AppState) -> Router<crate::state::app::A
         )
         .merge(sso::routes().layer(middleware::from_fn(notification_language)))
         .merge(account::routes().layer(middleware::from_fn(notification_language)))
-        .merge(dashboard::routes(state.clone()))
+        .merge(dashboard::routes(state))
+        .route_layer(gate.clone())
+        // Only the static HTML shell skips the gate. Page data and all mutations
+        // must authenticate, as must protocol requests even during navigation.
         .route_layer(axum::middleware::from_fn(move |req, next| {
             let directory = directory.clone();
             async move { pero_api_axum::spa::serve_page(req, next, directory).await }
         }));
 
     Router::new()
-        .merge(pages)
-        .route(
-            "/.well-known/openid-configuration",
-            axum::routing::get(open::openid_configuration),
-        )
         .merge(oauth2::routes())
+        .route_layer(gate)
         .merge(sso::social_routes().layer(middleware::from_fn(notification_language)))
-        .layer(axum::middleware::from_fn_with_state(
-            state,
-            security_gate::gate,
-        ))
+        .merge(pages)
 }
 
 pub async fn not_found() -> Response {
@@ -87,7 +84,7 @@ pub async fn not_found() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::notify::{Locale, NOTIFICATION_LOCALE};
+    use crate::service::messaging::notify::{Locale, NOTIFICATION_LOCALE};
     use axum::{Json, body::Body, http::header, routing::get};
     use tower::ServiceExt;
 

@@ -1,7 +1,10 @@
-use super::guard::{AdminContext, AdminPage};
+use super::guard::AdminContext;
 use crate::{
     config::{DASHBOARD_PAGE_SIZE, page_number},
-    service::{ManagementError, access_group, enrollment},
+    service::{
+        ManagementError,
+        admission::{access_group, enrollment},
+    },
     state::app::AppState,
     web::util,
 };
@@ -11,7 +14,7 @@ use axum::{
     response::Response,
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::ConnectionTrait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -37,8 +40,9 @@ pub async fn list(
 ) -> Response {
     let page = page_number(search.page);
     let size = DASHBOARD_PAGE_SIZE as i64;
-    let result = state.db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        format!("WITH filtered AS (SELECT * FROM access_groups WHERE {SEARCH} AND ($1='' OR status::text=$1)),
+    let result = state.db.query_one_raw(crate::db::pg(format!(
+        "WITH filtered AS (SELECT * FROM access_groups
+         WHERE {SEARCH} AND ($1='' OR status::text=$1)),
         results AS (SELECT id,code,name,status,description,revision,
            (SELECT count(*) FROM access_group_members WHERE group_id=g.id AND (expires_at IS NULL OR expires_at>now())) AS members,
            (SELECT count(*) FROM access_group_apps WHERE group_id=g.id AND (expires_at IS NULL OR expires_at>now())) AS apps
@@ -50,11 +54,11 @@ pub async fn list(
         Ok(v) => v,
         Err(e) => return util::dependency_error(e),
     };
-    let p = AdminPage::new(&state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     util::view_response(
         "AccessGroupsView",
-        json!({"layout":p.layout,"csrf_token":p.csrf_token,"page":page,"total_pages":rows["total_pages"],"rows":rows["rows"]}),
-        p.jar,
+        json!({"layout":layout,"csrf_token":csrf_token,"page":page,"total_pages":rows["total_pages"],"rows":rows["rows"]}),
+        jar,
     )
 }
 
@@ -72,8 +76,7 @@ pub async fn detail(
     } else {
         "SELECT u.id,u.username::text AS name,u.nickname AS code,r.granted_at,r.expires_at FROM access_group_members r JOIN users u ON u.id=r.user_id WHERE r.group_id=$1"
     };
-    let result = state.db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        format!("WITH filtered AS (SELECT * FROM ({relation}) x WHERE {SEARCH}),
+    let result = state.db.query_one_raw(crate::db::pg(format!("WITH filtered AS (SELECT * FROM ({relation}) x WHERE {SEARCH}),
           results AS (SELECT * FROM filtered ORDER BY granted_at DESC,id DESC LIMIT $3 OFFSET $4)
           SELECT jsonb_build_object('id',id,'name',name,'description',description,'code',code,'status',status,'revision',revision,
             'rows',coalesce((SELECT jsonb_agg(results) FROM results),'[]'),'total_pages',((SELECT count(*) FROM filtered)+$3-1)/$3) AS result
@@ -94,11 +97,11 @@ pub async fn detail(
             Err(e) => return util::management_response(Err(e)),
         }
     }
-    let p = AdminPage::new(&state, jar, admin);
-    data["layout"] = json!(p.layout);
-    data["csrf_token"] = json!(p.csrf_token);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    data["layout"] = json!(layout);
+    data["csrf_token"] = json!(csrf_token);
     data["page"] = json!(page);
-    util::view_response("AccessGroupDetailView", data, p.jar)
+    util::view_response("AccessGroupDetailView", data, jar)
 }
 
 pub async fn candidates(
@@ -122,11 +125,7 @@ pub async fn candidates(
     );
     match state
         .db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            query,
-            [group.into(), search.q.trim().into()],
-        ))
+        .query_one_raw(crate::db::pg(query, [group.into(), search.q.trim().into()]))
         .await
         .and_then(|r| r.unwrap().try_get::<Value>("", "options"))
     {
@@ -136,8 +135,8 @@ pub async fn candidates(
 }
 #[derive(Deserialize)]
 pub struct Input {
-    csrf_token: String,
-    change: String,
+    pub(super) csrf_token: String,
+    pub(super) change: String,
 }
 pub async fn save(
     State(state): State<AppState>,
@@ -146,9 +145,7 @@ pub async fn save(
     id: Option<Path<Uuid>>,
     Form(form): Form<Input>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, form);
     if let Some(e) = super::members::limit(&state, admin.user.id).await {
         return e;
     }

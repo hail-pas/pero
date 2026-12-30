@@ -1,14 +1,15 @@
 //! Application-scoped queries for account, tenant, and membership reconciliation.
 use super::account_sync::authenticate;
-use crate::service::{account_sync, scope};
-use crate::state::app::AppState;
+use crate::{
+    service::{messaging::account_sync, oauth2::scope},
+    state::app::AppState,
+};
 use axum::{
     Form,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
 };
-use sea_orm::{DbBackend, FromQueryResult, Statement};
+use sea_orm::FromQueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -89,33 +90,27 @@ pub async fn membership(
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
     Form(f): Form<MembershipInput>,
-) -> Response {
-    let result = async {
-        let (db, c) = authenticate(
-            &s,
-            &headers,
-            f.client_id,
-            f.client_secret,
-            &format!("tenant-sync:{}", source.for_rate_limit()),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        let row = MemberRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            format!(
-                "WITH membership_history AS ({MEMBERSHIP_HISTORY} AND tenant_id=$2 AND user_id=$3)
+) -> super::ApiResult<axum::Json<MemberRow>> {
+    let (db, c) = authenticate(
+        &s,
+        &headers,
+        f.client_id,
+        f.client_secret,
+        source,
+        "tenant-sync",
+    )
+    .await?;
+    let row = MemberRow::find_by_statement(crate::db::pg(
+        format!(
+            "WITH membership_history AS ({MEMBERSHIP_HISTORY} AND tenant_id=$2 AND user_id=$3)
                  {MEMBERSHIP_SELECT}"
-            ),
-            [c.app_id.into(), f.tenant_id.into(), f.sub.into()],
-        ))
-        .one(&db)
-        .await
-        .map_err(crate::web::util::dependency_error)?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-        Ok(axum::Json(row).into_response())
-    }
-    .await;
-    result.unwrap_or_else(|e| e)
+        ),
+        [c.app_id.into(), f.tenant_id.into(), f.sub.into()],
+    ))
+    .one(&db)
+    .await?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(axum::Json(row))
 }
 
 pub async fn memberships(
@@ -123,55 +118,49 @@ pub async fn memberships(
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
     Form(f): Form<Request>,
-) -> Response {
-    let result = async {
-        if f.after_tenant_id.is_some() != f.after_user_id.is_some() {
-            return Err(StatusCode::BAD_REQUEST.into_response());
-        }
-        let (db, c) = authenticate(
-            &s,
-            &headers,
-            f.client_id,
-            f.client_secret,
-            &format!("reconcile:{}", source.for_rate_limit()),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        let mut values = vec![c.app_id.into()];
-        let cursor = if let (Some(tenant), Some(user)) = (f.after_tenant_id, f.after_user_id) {
-            values.extend([tenant.into(), user.into()]);
-            "AND (tenant_id,user_id)>($2,$3)"
-        } else {
-            ""
-        };
-        let mut rows = MemberRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            // Check both relationships before applying the history page limit.
-            format!(
-                "WITH membership_history AS ({MEMBERSHIP_HISTORY} {cursor} AND ({})
+) -> super::ApiResult<axum::Json<serde_json::Value>> {
+    if f.after_tenant_id.is_some() != f.after_user_id.is_some() {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let (db, c) = authenticate(
+        &s,
+        &headers,
+        f.client_id,
+        f.client_secret,
+        source,
+        "reconcile",
+    )
+    .await?;
+    let mut values = vec![c.app_id.into()];
+    let cursor = if let (Some(tenant), Some(user)) = (f.after_tenant_id, f.after_user_id) {
+        values.extend([tenant.into(), user.into()]);
+        "AND (tenant_id,user_id)>($2,$3)"
+    } else {
+        ""
+    };
+    let mut rows = MemberRow::find_by_statement(crate::db::pg(
+        // Check both relationships before applying the history page limit.
+        format!(
+            "WITH membership_history AS ({MEMBERSHIP_HISTORY} {cursor} AND ({})
                  ORDER BY tenant_id,user_id LIMIT 101)
                  {MEMBERSHIP_SELECT} ORDER BY tenant_id,sub",
-                account_sync::MEMBERSHIP_SOURCE,
-            ),
-            values,
-        ))
-        .all(&db)
-        .await
-        .map_err(crate::web::util::dependency_error)?;
-        let more = rows.len() > 100;
-        rows.truncate(100);
-        let next = if more {
-            rows.last().map(|r| Cursor {
-                tenant_id: r.tenant_id,
-                user_id: r.sub,
-            })
-        } else {
-            None
-        };
-        Ok(axum::Json(serde_json::json!({"rows":rows,"next":next})).into_response())
-    }
-    .await;
-    result.unwrap_or_else(|e| e)
+            account_sync::MEMBERSHIP_SOURCE,
+        ),
+        values,
+    ))
+    .all(&db)
+    .await?;
+    let more = rows.len() > 100;
+    rows.truncate(100);
+    let next = if more {
+        rows.last().map(|r| Cursor {
+            tenant_id: r.tenant_id,
+            user_id: r.sub,
+        })
+    } else {
+        None
+    };
+    Ok(axum::Json(serde_json::json!({"rows":rows,"next":next})))
 }
 #[derive(Deserialize)]
 pub struct AccountsRequest {
@@ -190,35 +179,30 @@ pub async fn accounts(
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
     Form(f): Form<AccountsRequest>,
-) -> Response {
-    let result = async {
-        let limit = f.limit.unwrap_or(account_sync::MAX_PAGE_SIZE);
-        let search = f.search.as_deref().map(str::trim);
-        if f.after_tenant_id.is_some()
-            || !(1..=account_sync::MAX_PAGE_SIZE).contains(&limit)
-            || search.is_some_and(|term| term.is_empty() || term.contains('\0'))
-        {
-            return Err(StatusCode::BAD_REQUEST.into_response());
-        }
-        let (db, c) = authenticate(
-            &s,
-            &headers,
-            f.client_id,
-            f.client_secret,
-            &format!("reconcile:{}", source.for_rate_limit()),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        if search.is_some() && !scope::contains(&c.scopes, "profile") {
-            return Err(StatusCode::FORBIDDEN.into_response());
-        }
-        let (rows, next) = account_sync::page(&db, &c, f.after_user_id, f.active, search, limit)
-            .await
-            .map_err(crate::web::util::dependency_error)?;
-        Ok(axum::Json(serde_json::json!({"rows": rows, "next": next})).into_response())
+) -> super::ApiResult<axum::Json<serde_json::Value>> {
+    let limit = f.limit.unwrap_or(account_sync::MAX_PAGE_SIZE);
+    let search = f.search.as_deref().map(str::trim);
+    if f.after_tenant_id.is_some()
+        || !(1..=account_sync::MAX_PAGE_SIZE).contains(&limit)
+        || search.is_some_and(|term| term.is_empty() || term.contains('\0'))
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    .await;
-    result.unwrap_or_else(|e| e)
+    let (db, c) = authenticate(
+        &s,
+        &headers,
+        f.client_id,
+        f.client_secret,
+        source,
+        "reconcile",
+    )
+    .await?;
+    if search.is_some() && !scope::contains(&c.scopes, "profile") {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let (rows, next) =
+        account_sync::page(&db, &c, f.after_user_id, f.active, search, limit).await?;
+    Ok(axum::Json(serde_json::json!({"rows": rows, "next": next})))
 }
 
 #[derive(Deserialize)]
@@ -257,36 +241,20 @@ SELECT
         FROM tenant_members m
         WHERE m.tenant_id=t.id AND m.status='active'
     ) AS member_count,
-    (
-        app.status='active'
-        AND (app.tenant_mode='both' OR app.tenant_mode=t.kind)
-        AND (
-            t.kind='personal' OR app.organization_access='open'
-            OR EXISTS (
-                SELECT 1 FROM tenant_app_grants g
-                WHERE g.tenant_id=t.id AND g.app_id=app.id
-            )
-        )
-    ) AS app_allowed,
+    policy.app_allowed,
     (
         t.status='active'
-        AND app.status='active'
-        AND (app.tenant_mode='both' OR app.tenant_mode=t.kind)
-        AND (
-            t.kind='personal' OR app.organization_access='open'
-            OR EXISTS (
-                SELECT 1 FROM tenant_app_grants g
-                WHERE g.tenant_id=t.id AND g.app_id=app.id
-            )
-        )
+        AND policy.app_allowed
         AND (
             t.kind<>'personal'
             OR EXISTS (
                 SELECT 1
                 FROM tenant_members m
                 JOIN users u ON u.id=m.user_id
+                JOIN app_access_terms a ON a.user_id=u.id AND a.app_id=app.id
                 WHERE m.tenant_id=t.id
                   AND m.user_id=t.owner_user_id
+                  AND a.status='active' AND a.admission_origin='explicit'
                   AND m.status='active'
                   AND u.status='active'
                   AND u.deleted_at IS NULL
@@ -295,6 +263,12 @@ SELECT
     ) AS active
 FROM tenants t
 JOIN apps app ON app.id=$1
+CROSS JOIN LATERAL (
+    SELECT app.status='active' AND (app.tenant_mode='both' OR app.tenant_mode=t.kind)
+       AND (t.kind='personal' OR app.organization_access='open'
+            OR EXISTS (SELECT 1 FROM tenant_app_grants g WHERE g.tenant_id=t.id AND g.app_id=app.id))
+       AS app_allowed
+) policy
 "#;
 
 pub async fn tenant(
@@ -302,34 +276,28 @@ pub async fn tenant(
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
     Form(f): Form<TenantInput>,
-) -> Response {
-    let result = async {
-        let (db, c) = authenticate(
-            &s,
-            &headers,
-            f.client_id,
-            f.client_secret,
-            &format!("reconcile:{}", source.for_rate_limit()),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        let row = TenantRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            format!(
-                "{TENANT_SELECT} WHERE t.id=$2 AND EXISTS (
+) -> super::ApiResult<axum::Json<TenantRow>> {
+    let (db, c) = authenticate(
+        &s,
+        &headers,
+        f.client_id,
+        f.client_secret,
+        source,
+        "reconcile",
+    )
+    .await?;
+    let row = TenantRow::find_by_statement(crate::db::pg(
+        format!(
+            "{TENANT_SELECT} WHERE t.id=$2 AND EXISTS (
                      SELECT 1 FROM tenant_app_history WHERE app_id=$1 AND tenant_id=$2
                  )"
-            ),
-            [c.app_id.into(), f.tenant_id.into()],
-        ))
-        .one(&db)
-        .await
-        .map_err(crate::web::util::dependency_error)?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-        Ok(axum::Json(row).into_response())
-    }
-    .await;
-    result.unwrap_or_else(|e| e)
+        ),
+        [c.app_id.into(), f.tenant_id.into()],
+    ))
+    .one(&db)
+    .await?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(axum::Json(row))
 }
 
 pub async fn tenants(
@@ -337,33 +305,31 @@ pub async fn tenants(
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
     Form(f): Form<Request>,
-) -> Response {
-    let result = async {
-        if f.after_user_id.is_some() {
-            return Err(StatusCode::BAD_REQUEST.into_response());
-        }
-        let (db, c) = authenticate(
-            &s,
-            &headers,
-            f.client_id,
-            f.client_secret,
-            &format!("reconcile:{}", source.for_rate_limit()),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        let mut values = vec![c.app_id.into()];
-        let cursor = if let Some(tenant) = f.after_tenant_id {
-            values.push(tenant.into());
-            "AND tenant_id>$2"
-        } else {
-            ""
-        };
-        let mut rows = TenantRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            // Seek to the next tenant in the history primary key. DISTINCT would
-            // scan every historical membership before advancing to the next tenant.
-            format!(
-                "WITH RECURSIVE tenant_page(tenant_id, position) AS (
+) -> super::ApiResult<axum::Json<serde_json::Value>> {
+    if f.after_user_id.is_some() {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let (db, c) = authenticate(
+        &s,
+        &headers,
+        f.client_id,
+        f.client_secret,
+        source,
+        "reconcile",
+    )
+    .await?;
+    let mut values = vec![c.app_id.into()];
+    let cursor = if let Some(tenant) = f.after_tenant_id {
+        values.push(tenant.into());
+        "AND tenant_id>$2"
+    } else {
+        ""
+    };
+    let mut rows = TenantRow::find_by_statement(crate::db::pg(
+        // Seek to the next tenant in the history primary key. DISTINCT would
+        // scan every historical membership before advancing to the next tenant.
+        format!(
+            "WITH RECURSIVE tenant_page(tenant_id, position) AS (
                      (SELECT tenant_id, 1 FROM tenant_app_history
                       WHERE app_id=$1 {cursor} ORDER BY tenant_id LIMIT 1)
                      UNION ALL
@@ -377,21 +343,17 @@ pub async fn tenants(
                      WHERE p.position < 101
                  )
                  {TENANT_SELECT} JOIN tenant_page p ON p.tenant_id=t.id ORDER BY t.id"
-            ),
-            values,
-        ))
-        .all(&db)
-        .await
-        .map_err(crate::web::util::dependency_error)?;
-        let more = rows.len() > 100;
-        rows.truncate(100);
-        let next = if more {
-            rows.last().map(|row| row.tenant_id)
-        } else {
-            None
-        };
-        Ok(axum::Json(serde_json::json!({"rows": rows, "next": next})).into_response())
-    }
-    .await;
-    result.unwrap_or_else(|e| e)
+        ),
+        values,
+    ))
+    .all(&db)
+    .await?;
+    let more = rows.len() > 100;
+    rows.truncate(100);
+    let next = if more {
+        rows.last().map(|row| row.tenant_id)
+    } else {
+        None
+    };
+    Ok(axum::Json(serde_json::json!({"rows": rows, "next": next})))
 }

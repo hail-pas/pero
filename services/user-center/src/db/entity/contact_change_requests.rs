@@ -23,8 +23,10 @@ pub struct Model {
     pub new_value: String,
     pub status: ContactChangeStatus,
     #[sea_orm(column_type = "Text")]
+    #[serde(skip_serializing)]
     pub verification_code_hash: String,
     #[sea_orm(column_type = "Text", unique)]
+    #[serde(skip_serializing)]
     pub nonce: String,
     pub requested_at: TimeDateTimeWithTimeZone,
     pub expires_at: TimeDateTimeWithTimeZone,

@@ -1,9 +1,11 @@
+import { setVisibility } from "./requests";
 import { expect, test } from "@playwright/test";
 
 test("delivery history keeps independent cursors and requires explicit resync confirmation", async ({
   page,
 }) => {
-  let supported = false;
+  await page.clock.install();
+  let progressReads = 0;
   let posted = false;
   let retried = false;
   let malformed = false;
@@ -22,8 +24,8 @@ test("delivery history keeps independent cursors and requires explicit resync co
     if (!route.request().headers().accept?.includes("application/json"))
       return route.continue();
     expect(
-      new URL(route.request().url()).searchParams.get("include_history"),
-    ).toBe("false");
+      new URL(route.request().url()).searchParams.has("include_history"),
+    ).toBe(false);
     return route.fulfill({
       json: {
         view: "NotificationListView",
@@ -43,9 +45,6 @@ test("delivery history keeps independent cursors and requires explicit resync co
           page: 1,
           total_pages: 1,
           summary: { pending: 0, overdue: 0, failing: 0 },
-          logout_rows: [row],
-          sync_rows: [],
-          delivery_governance: supported || undefined,
         },
       },
     });
@@ -89,6 +88,7 @@ test("delivery history keeps independent cursors and requires explicit resync co
     if (params.get("client") === "malformed")
       return route.fulfill({ json: { enabled: true } });
     const progress = params.get("progress") === "true";
+    if (progress) progressReads++;
     return route.fulfill({
       json: {
         client_id: reassigned && progress ? "replacement" : "client",
@@ -114,10 +114,7 @@ test("delivery history keeps independent cursors and requires explicit resync co
     return route.fulfill({ json: { code: 0 } });
   });
   await page.goto("/dashboard/notifications");
-  await expect(page.getByText("billing")).toBeVisible();
-  await expect(page.getByText(/升级服务端/)).toBeVisible();
-  supported = true;
-  await page.reload();
+  await expect(page.getByText("logout-current")).toBeVisible();
   await page.getByRole("button", { name: "下一页" }).first().click();
   await expect(page.getByText("logout-old")).toBeVisible();
   await expect(page.getByText("sync-current")).toBeVisible();
@@ -181,7 +178,16 @@ test("delivery history keeps independent cursors and requires explicit resync co
   await page.getByLabel("重新同步客户端 ID").fill("reassigned");
   await page.getByRole("button", { name: "查看同步范围" }).click();
   await expect(page.getByText(/正在安排账户同步/)).toBeVisible();
-  await page.waitForResponse((response) => {
+  await setVisibility(page, "hidden");
+  await page.clock.fastForward(15_000);
+  expect(progressReads).toBe(0);
+  const resumed = page.waitForResponse(
+    "**/account-sync-resync?client=reassigned&progress=false",
+  );
+  await setVisibility(page, "visible", true);
+  await resumed;
+  await expect(page.getByText(/正在安排账户同步/)).toBeVisible();
+  const progressed = page.waitForResponse((response) => {
     const url = new URL(response.url());
     return (
       url.pathname === "/dashboard/account-sync-resync" &&
@@ -189,6 +195,9 @@ test("delivery history keeps independent cursors and requires explicit resync co
       url.searchParams.get("progress") === "true"
     );
   });
+  await page.clock.fastForward(5_100);
+  await progressed;
+  expect(progressReads).toBe(1);
   await expect(page.getByText(/重新查看同步范围/)).toBeVisible();
   await expect(
     page.getByRole("button", { name: "重新同步当前状态" }),
@@ -196,10 +205,11 @@ test("delivery history keeps independent cursors and requires explicit resync co
   malformed = true;
   await logout.getByRole("button", { name: "刷新" }).click();
   await expect(logout.getByText(/服务响应异常/)).toBeVisible();
-  supported = false;
-  await page.getByRole("button", { name: "刷新" }).first().click();
-  await expect(logout.getByText("billing")).toBeVisible();
-  await expect(page.getByRole("button", { name: "查看同步范围" })).toHaveCount(
-    0,
-  );
+  malformed = false;
+  await logout.getByRole("button", { name: "刷新" }).click();
+  await expect(logout.getByText("logout-current")).toBeVisible();
+  await expect(logout.getByText(/服务响应异常/)).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "查看同步范围" }),
+  ).toBeVisible();
 });

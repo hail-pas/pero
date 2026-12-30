@@ -35,6 +35,12 @@ pub fn issuer_endpoint(issuer: &str, path: &str) -> String {
     )
 }
 
+/// Keep the one-time credential out of request URLs and proxy access logs.
+/// Pero's opaque tokens and compact JWTs are already URL safe.
+pub fn credential_link(base: &str, path: &str, token: &str) -> String {
+    format!("{}#token={token}", issuer_endpoint(base, path))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

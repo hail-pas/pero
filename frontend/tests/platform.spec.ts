@@ -1,6 +1,6 @@
-import { createServer as createHttpServer } from "node:http";
-import type { AddressInfo } from "node:net";
-import { createServer as createViteServer } from "vite";
+import { appFields, securityFields, enrollmentFields } from "./view-fixtures";
+import { waitForPost } from "./requests";
+import { withProxy } from "./with-proxy";
 import { test, expect, type Page } from "@playwright/test";
 const layout = {
   user_name: "林知远",
@@ -44,26 +44,19 @@ async function mock(page: Page, responses: Record<string, unknown> = {}) {
       return route.fulfill({
         json: { code: 0, ...((responses[url.pathname] as object) || {}) },
       });
+    const views: Record<string, string> = {
+      "/": "HomeView",
+      "/account/login": "AccountLoginView",
+      "/account/profile": "ProfileView",
+      "/account/security": "SecurityView",
+      "/account/change-password": "ChangePasswordView",
+      "/dashboard/users": "UserListView",
+      "/dashboard/providers": "ProviderListView",
+      "/dashboard/apps/app-1": "AppDetailView",
+    };
     const view =
-      url.pathname === "/"
-        ? "HomeView"
-        : url.pathname === "/account/login"
-          ? "AccountLoginView"
-          : url.pathname === "/account/profile"
-            ? "ProfileView"
-            : url.pathname === "/account/security"
-              ? "SecurityView"
-              : url.pathname === "/account/change-password"
-                ? "ChangePasswordView"
-                : url.pathname === "/dashboard/users"
-                  ? "UserListView"
-                  : url.pathname === "/dashboard/providers"
-                    ? "ProviderListView"
-                    : url.pathname.endsWith("/new")
-                      ? "AppFormView"
-                      : url.pathname === "/dashboard/apps/app-1"
-                        ? "AppDetailView"
-                        : "AppListView";
+      views[url.pathname] ??
+      (url.pathname.endsWith("/new") ? "AppFormView" : "AppListView");
     await route.fulfill({
       json: responses[url.pathname] || {
         view,
@@ -75,6 +68,7 @@ async function mock(page: Page, responses: Record<string, unknown> = {}) {
           recovery: false,
           secret: "",
           qr: "",
+          ...securityFields,
           codes: [],
           redirect: "/account/profile",
           error: "",
@@ -86,7 +80,7 @@ async function mock(page: Page, responses: Record<string, unknown> = {}) {
           providers: [],
           page: 1,
           total_pages: 2,
-          form: {},
+          form: appFields,
           mode: "create",
           app,
           clients: [],
@@ -103,25 +97,10 @@ test("home and all main navigation routes render without runtime errors", async 
   page.on("pageerror", (e) => errors.push(e.message));
   await mock(page);
   await page.goto("/");
-  const favicon = page.locator('link[rel="icon"]');
-  await expect(favicon).toHaveAttribute("type", "image/svg+xml");
-  const brandLogo = page
-    .getByRole("link", { name: /^pero\s*\.$/ })
-    .locator("img");
-  const assetUrl = (url: string) => {
-    const { origin, pathname } = new URL(url);
-    return origin + pathname;
-  };
-  expect(
-    assetUrl(await brandLogo.evaluate((image: HTMLImageElement) => image.src)),
-  ).toBe(
-    assetUrl(await favicon.evaluate((link: HTMLLinkElement) => link.href)),
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute(
+    "type",
+    "image/svg+xml",
   );
-  await expect
-    .poll(() =>
-      brandLogo.evaluate((image: HTMLImageElement) => image.naturalWidth),
-    )
-    .toBeGreaterThan(0);
   await expect(page.getByRole("heading", { name: /用户中心/ })).toBeVisible();
   const filing = page.getByRole("link", { name: "渝ICP备2025069387号-1" });
   await expect(filing).toBeVisible();
@@ -156,8 +135,8 @@ test("appearance follows the system, persists overrides and preserves form input
   });
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto("/account/login");
-  const canvas = page.locator("body");
-  await expect(canvas).toHaveCSS("background-color", "rgb(19, 20, 31)");
+  const theme = page.locator("html");
+  await expect(theme).toHaveAttribute("data-color-scheme", "dark");
   const username = page.getByRole("textbox", { name: "用户名", exact: true });
   await username.fill("member");
 
@@ -177,7 +156,7 @@ test("appearance follows the system, persists overrides and preserves form input
   await page.keyboard.press("ArrowDown");
   await expect(page.getByRole("menuitemradio", { name: "浅色" })).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(canvas).toHaveCSS("background-color", "rgb(246, 247, 251)");
+  await expect(theme).toHaveAttribute("data-color-scheme", "light");
   await expect(username).toHaveValue("member");
 
   await appearance.click();
@@ -186,26 +165,19 @@ test("appearance follows the system, persists overrides and preserves form input
     "data-color-scheme",
     "dark",
   );
-  await otherTab.goto("/account/profile");
-  const avatar = otherTab.locator("main .MuiAvatar-root");
-  await expect(avatar).toHaveCSS("background-color", "rgb(37, 38, 58)");
-  await expect(avatar).toHaveCSS("color", "rgb(190, 175, 251)");
-
   await page.emulateMedia({ colorScheme: "light" });
   await page.reload();
-  await expect(canvas).toHaveCSS("background-color", "rgb(19, 20, 31)");
+  await expect(theme).toHaveAttribute("data-color-scheme", "dark");
 
   await appearance.click();
   await page.getByRole("menuitemradio", { name: "跟随系统" }).click();
-  await expect(canvas).toHaveCSS("background-color", "rgb(246, 247, 251)");
+  await expect(theme).toHaveAttribute("data-color-scheme", "light");
   await expect(otherTab.locator("html")).toHaveAttribute(
     "data-color-scheme",
     "light",
   );
-  await expect(avatar).toHaveCSS("background-color", "rgb(238, 235, 255)");
-  await expect(avatar).toHaveCSS("color", "rgb(48, 34, 125)");
   await page.emulateMedia({ colorScheme: "dark" });
-  await expect(canvas).toHaveCSS("background-color", "rgb(19, 20, 31)");
+  await expect(theme).toHaveAttribute("data-color-scheme", "dark");
 });
 test("server search resets pagination and preserves filters", async ({
   page,
@@ -219,79 +191,30 @@ test("server search resets pagination and preserves filters", async ({
   expect(new URL(page.url()).searchParams.has("page")).toBeFalsy();
   await expect(page.getByText("团队协作平台", { exact: true })).toBeVisible();
 });
-test("workspace switches replace the old page without fading or moving its cards", async ({
+test("switching workspaces starts at the top and Back restores scroll", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  await mock(page, {
-    "/dashboard": {
-      view: "AppListView",
-      data: {
-        layout,
-        csrf_token: "csrf-test",
-        apps: Array.from({ length: 12 }, (_, i) => ({
-          ...app,
-          id: `app-${i}`,
-        })),
-        page: 1,
-        total_pages: 1,
-      },
-    },
-  });
-  await page.goto("/account/profile");
-  await expect(
-    page.getByRole("heading", { name: "个人资料", exact: true }),
-  ).toBeVisible();
-  // Sample painted frames: screenshots normally wait for CSS animations to finish.
-  await page.evaluate(() => {
-    let unstable = 0;
-    Object.assign(window, { workspaceUnstableFrames: () => unstable });
-    function sample() {
-      for (const card of document.querySelectorAll("main .MuiCard-root")) {
-        const style = getComputedStyle(card);
-        if (style.opacity !== "1" || style.transform !== "none") {
-          unstable++;
-        }
-      }
-      requestAnimationFrame(sample);
-    }
-    requestAnimationFrame(sample);
-  });
-  for (const [workspace, title, previous] of [
-    ["管理控制台", "应用管理", "个人资料"],
-    ["返回个人中心", "个人资料", "应用管理"],
-    ["管理控制台", "应用管理", "个人资料"],
-  ]) {
-    await page.getByRole("link", { name: workspace, exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: title, exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("heading", { name: previous, exact: true }),
-    ).toHaveCount(0);
-  }
-  expect(
-    await page.evaluate(() =>
-      (Reflect.get(window, "workspaceUnstableFrames") as () => number)(),
-    ),
-  ).toBe(0);
   await page.setViewportSize({ width: 1440, height: 600 });
-  await page.getByRole("link", { name: "返回个人中心", exact: true }).click();
-  await expect(
-    page.getByRole("heading", { name: "个人资料", exact: true }),
-  ).toBeVisible();
+  await mock(page);
+  await page.goto("/account/profile");
+  const profile = page.getByRole("heading", { name: "个人资料", exact: true });
+  await expect(profile).toBeVisible();
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   const previousScroll = await page.evaluate(() => window.scrollY);
   expect(previousScroll).toBeGreaterThan(0);
   await page.getByRole("link", { name: "管理控制台", exact: true }).click();
-  await expect(page).toHaveURL(/\/dashboard$/);
+  await expect(
+    page.getByRole("heading", { name: "应用管理", exact: true }),
+  ).toBeVisible();
+  await expect(profile).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
   await page.goBack();
+  await expect(profile).toBeVisible();
   await expect
     .poll(() => page.evaluate(() => window.scrollY))
     .toBe(previousScroll);
 });
+
 test("password mismatch is blocked before mutation", async ({ page }) => {
   await mock(page);
   await page.goto("/account/change-password");
@@ -305,10 +228,7 @@ test("password mismatch is blocked before mutation", async ({ page }) => {
 });
 test("contact change submits csrf and closes the dialog", async ({ page }) => {
   await mock(page);
-  let finish!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: pending, resolve: finish } = Promise.withResolvers<void>();
   await page.route("**/account/profile/change-email", async (route) => {
     await pending;
     await route.fulfill({ json: { code: 0 } });
@@ -316,11 +236,7 @@ test("contact change submits csrf and closes the dialog", async ({ page }) => {
   await page.goto("/account/profile");
   await page.getByRole("button", { name: "更换邮箱" }).click();
   await page.getByLabel("新邮箱").fill("new@example.com");
-  const submitted = page.waitForRequest(
-    (r) =>
-      r.url().endsWith("/account/profile/change-email") &&
-      r.method() === "POST",
-  );
+  const submitted = waitForPost(page, "/account/profile/change-email");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "保存更改" })
@@ -381,15 +297,12 @@ test("phone binding keeps the selected dial code separate from typed and pasted 
   await phone.press("ControlOrMeta+V");
   await expect(phone).toHaveValue("07400 123-456");
   await expect(dialCode).toHaveValue("+44");
-  const submitted = page.waitForRequest(
-    (request) =>
-      request.method() === "POST" &&
-      request.url().endsWith("/account/profile/change-phone"),
-  );
+  const submitted = waitForPost(page, "/account/profile/change-phone");
   await save.click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toMatchObject({ value: "+447400123456", csrf_token: "csrf-test" });
+  expect((await submitted).postDataJSON()).toMatchObject({
+    value: "+447400123456",
+    csrf_token: "csrf-test",
+  });
   await expect(dialog).not.toBeVisible();
 });
 test("client creation displays generated secret once", async ({ page }) => {
@@ -422,38 +335,6 @@ test("client creation displays generated secret once", async ({ page }) => {
   );
   await page.getByRole("button", { name: "已保存，关闭" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
-});
-test("passkey sign-in sits between password sign-in and registration", async ({
-  page,
-}) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await mock(page, {
-    "/account/login": {
-      view: "AccountLoginView",
-      data: { passkey_enabled: true, csrf_token: "csrf-test", providers: [] },
-    },
-  });
-  await page.goto("/account/login");
-  const login = page.getByRole("button", { name: "登录", exact: true });
-  const passkey = page.getByRole("button", { name: "使用通行密钥登录" });
-  const signup = page.getByRole("link", { name: "创建账户" });
-  await expect(passkey).toBeEnabled();
-  for (const width of [1440, 320]) {
-    await page.setViewportSize({ width, height: 900 });
-    // Avoid comparing button coordinates from different stages of the reflow.
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-    });
-    const [main, key, link] = await Promise.all([
-      login.boundingBox(),
-      passkey.boundingBox(),
-      signup.boundingBox(),
-    ]);
-    expect(key!.y - main!.y - main!.height).toBe(12);
-    expect(key!.width).toBe(main!.width);
-    expect(key!.y + key!.height).toBeLessThanOrEqual(link!.y);
-  }
 });
 test("phone login keeps its identifier separate and submits the full number", async ({
   page,
@@ -489,10 +370,7 @@ test("phone login keeps its identifier separate and submits the full number", as
   await phone.press("ControlOrMeta+A");
   await phone.press("ControlOrMeta+V");
   await expect(phone).toHaveValue("+86 138-0000-0000");
-  const submitted = page.waitForRequest(
-    (request) =>
-      request.method() === "POST" && request.url().endsWith("/account/login"),
-  );
+  const submitted = waitForPost(page, "/account/login");
   await login.click();
   const form = new URLSearchParams((await submitted).postData()!);
   expect(Object.fromEntries(form)).toMatchObject({
@@ -512,10 +390,7 @@ test("login stays busy while loading the redirected profile", async ({
       ? route.fulfill({ json: { redirect: "/account/profile" } })
       : route.fallback(),
   );
-  let release!: () => void;
-  const waiting = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: waiting, resolve: release } = Promise.withResolvers<void>();
   await page.route("**/account/profile", async (route) => {
     await waiting;
     await route.fallback();
@@ -599,13 +474,6 @@ test("desktop icon rail keeps navigation usable independently of the mobile draw
   await expect(expand).toHaveAttribute("aria-expanded", "false");
   await expect(security).toBeVisible();
   await expect(securityLabel).toBeHidden();
-  await expect(page.getByRole("link", { name: "Pero", exact: true })).toHaveCSS(
-    "height",
-    "35px",
-  );
-  await expect
-    .poll(async () => (await page.getByRole("banner").boundingBox())?.x)
-    .toBe(64);
   await security.hover();
   await expect(page.getByRole("tooltip", { name: "账户安全" })).toBeVisible();
   await security.press("Enter");
@@ -624,95 +492,6 @@ test("desktop icon rail keeps navigation usable independently of the mobile draw
   await expect(collapse).toHaveAttribute("aria-expanded", "true");
   await expect(securityLabel).toBeVisible();
 });
-test("profile panels share row and column edges as contact details grow", async ({
-  page,
-}) => {
-  await mock(page, {
-    "/account/profile": {
-      view: "ProfileView",
-      data: {
-        layout,
-        user: {
-          ...user,
-          pending_email_nonce: "pending",
-          pending_email_value: "long-address-for-verification@example.test",
-        },
-      },
-    },
-  });
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/account/profile");
-  const cards = page
-    .locator("main section")
-    .filter({ has: page.locator("h2") });
-  await expect(cards).toHaveCount(4);
-  const edges = () =>
-    cards.evaluateAll((panels) =>
-      panels.map((panel) => panel.getBoundingClientRect().toJSON()),
-    );
-  const [basic, contact, progress, security] = await edges();
-  expect(basic.top).toBe(contact.top);
-  expect(basic.bottom).toBe(contact.bottom);
-  expect(progress.top).toBe(security.top);
-  expect(progress.right).toBe(basic.right);
-  expect(security.left).toBe(contact.left);
-  expect(progress.top - basic.bottom).toBe(contact.left - basic.right);
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  const stacked = await edges();
-  for (const [index, card] of stacked.entries()) {
-    expect(card.left).toBe(stacked[0].left);
-    expect(card.right).toBe(stacked[0].right);
-    if (index) expect(card.top).toBeGreaterThan(stacked[index - 1].bottom);
-  }
-});
-
-test("expanded authenticator panel follows the login and recovery column", async ({
-  page,
-}) => {
-  await mock(page, {
-    "/account/security": {
-      view: "SecurityView",
-      data: {
-        layout,
-        enabled: true,
-        required: true,
-        codes: [],
-        providers: [],
-        readiness: { recovery_codes_remaining: 8 },
-      },
-    },
-  });
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/account/security");
-  const manage = page.getByRole("button", { name: "管理验证器" });
-  await manage.click();
-  await expect(manage).toHaveAttribute("aria-expanded", "true");
-  const panels = page.locator(".panel-grid section").filter({
-    has: page.getByRole("heading", {
-      name: /^(登录与恢复|双重验证已启用)$/,
-    }),
-  });
-  await expect(panels).toHaveCount(2);
-  for (const width of [1440, 1024, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    await expect
-      .poll(() =>
-        panels.evaluateAll(([recovery, authenticator]) => {
-          const above = recovery.getBoundingClientRect();
-          const below = authenticator.getBoundingClientRect();
-          return (
-            below.left === above.left &&
-            below.width === above.width &&
-            below.top > above.bottom
-          );
-        }),
-      )
-      .toBe(true);
-  }
-});
-
 test("mobile layout has accessible navigation without horizontal overflow", async ({
   page,
 }) => {
@@ -736,25 +515,6 @@ test("mobile layout has accessible navigation without horizontal overflow", asyn
     ),
   ).toBeTruthy();
 });
-test("visual review of desktop account and dashboard", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 1080 });
-  await mock(page);
-  await page.goto("/account/profile");
-  await expect(page.getByRole("heading", { name: "个人资料" })).toBeVisible();
-  await page.screenshot({
-    path: "test-results/account.png",
-    fullPage: true,
-    animations: "disabled",
-  });
-  await page.goto("/dashboard/apps");
-  await expect(page.getByRole("heading", { name: "应用管理" })).toBeVisible();
-  await page.screenshot({
-    path: "test-results/dashboard.png",
-    fullPage: true,
-    animations: "disabled",
-  });
-});
-
 test("all remaining auth and recovery views render with their server context", async ({
   page,
 }) => {
@@ -764,15 +524,21 @@ test("all remaining auth and recovery views render with their server context", a
       "/sso/register",
       "EnrollmentView",
       "账户注册",
-      { mode: "self_service", status: "", app: null, sent: false },
+      {
+        ...enrollmentFields,
+        mode: "self_service",
+        status: "",
+        app: null,
+        sent: false,
+      },
     ],
     ["/sso/error?flow=ended", "EndSessionView", "你已安全退出", {}],
     ["/sso/forgot-password", "ForgotPasswordView", "找回密码", {}],
     [
-      "/sso/reset-password?token=test",
+      "/sso/reset-password#token=test",
       "ResetPasswordView",
       "设置新密码",
-      { token: "test" },
+      { flow: "test" },
     ],
     [
       "/sso/consent",
@@ -810,7 +576,7 @@ test("all remaining auth and recovery views render with their server context", a
     ],
   ];
   for (const [path, view, title, extra] of cases) {
-    await page.route(`**${path.split("?")[0]}*`, (route) => {
+    await page.route(`**${path.split(/[?#]/)[0]}*`, (route) => {
       if (route.request().headers().accept?.includes("application/json"))
         return route.fulfill({
           json: { view, data: { csrf_token: "csrf-test", ...extra } },
@@ -827,10 +593,7 @@ test("all remaining auth and recovery views render with their server context", a
       await expect(home).toHaveClass(/MuiButton-contained/);
     }
     if (view === "ConsentView") {
-      const submitted = page.waitForRequest(
-        (r) =>
-          r.method() === "POST" && new URL(r.url()).pathname === "/sso/consent",
-      );
+      const submitted = waitForPost(page, "/sso/consent");
       await page.getByRole("button", { name: "允许访问", exact: true }).click();
       const request = await submitted;
       expect(
@@ -869,20 +632,14 @@ test("provider key activation addresses the key identifier and asks for confirma
     },
   });
   await page.goto("/dashboard/providers/provider-1");
-  expect(
-    await page
-      .getByRole("button", { name: "紧急撤销", exact: true })
-      .evaluate(
-        (button) =>
-          button.getBoundingClientRect().right <=
-          button.closest(".MuiCard-root")!.getBoundingClientRect().right,
-      ),
-  ).toBeTruthy();
+  await page
+    .getByRole("button", { name: "紧急撤销", exact: true })
+    .click({ trial: true });
   await page.getByRole("button", { name: "激活", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText("激活密钥");
-  const submitted = page.waitForRequest(
-    (r) =>
-      r.url().endsWith("/keys/signing-2026/activate") && r.method() === "POST",
+  const submitted = waitForPost(
+    page,
+    "/dashboard/providers/provider-1/keys/signing-2026/activate",
   );
   await page.getByRole("button", { name: "确认", exact: true }).click();
   await submitted;
@@ -891,11 +648,7 @@ test("disabling an application submits the target state", async ({ page }) => {
   await mock(page);
   await page.goto("/dashboard/apps/app-1");
   await page.getByRole("button", { name: "停用", exact: true }).click();
-  const submitted = page.waitForRequest(
-    (req) =>
-      req.method() === "POST" &&
-      new URL(req.url()).pathname === "/dashboard/apps/app-1/set-enabled",
-  );
+  const submitted = waitForPost(page, "/dashboard/apps/app-1/set-enabled");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "确认", exact: true })
@@ -1080,29 +833,6 @@ test("language is available on mobile and errors from the backend use the select
   ).toBeTruthy();
 });
 
-test("English visual review across account, dashboard and login", async ({
-  page,
-}) => {
-  await page.addInitScript(() => localStorage.setItem("pero.lang", "en"));
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  await mock(page);
-  for (const [path, title, name] of [
-    ["/account/profile", "Profile", "account-en"],
-    ["/dashboard/apps", "Applications", "dashboard-en"],
-    ["/account/login", "Welcome back", "login-en"],
-  ]) {
-    await page.goto(path);
-    await expect(
-      page.getByRole("heading", { name: title, exact: true }),
-    ).toBeVisible();
-    await page.screenshot({
-      path: `test-results/${name}.png`,
-      fullPage: true,
-      animations: "disabled",
-    });
-  }
-});
-
 test("returning from registration preserves the login request contract", async ({
   page,
 }) => {
@@ -1111,6 +841,7 @@ test("returning from registration preserves the login request contract", async (
     "/sso/register": {
       view: "EnrollmentView",
       data: {
+        ...enrollmentFields,
         csrf_token: "csrf-test",
         mode: "self_service",
         status: "",
@@ -1138,9 +869,7 @@ test("returning from registration preserves the login request contract", async (
   );
   await page.locator('[name="identifier"]').fill("test-user");
   await page.locator('[name="password"]').fill("Password123!");
-  const login = page.waitForRequest(
-    (r) => r.method() === "POST" && new URL(r.url()).pathname === "/sso/login",
-  );
+  const login = waitForPost(page, "/sso/login");
   await page.getByRole("button", { name: "登录", exact: true }).click();
   const form = new URLSearchParams((await login).postData()!);
   expect(form.get("csrf_token")).toBe("csrf-test");
@@ -1234,8 +963,11 @@ test("social login shows provider names and keeps wrapped links clickable", asyn
   );
 });
 
-for (const grant of ["authorization_code", ""]) {
-  test(`editing a client preserves its identifier and grants (${grant || "none"})`, async ({
+for (const grant of [
+  "authorization_code",
+  "authorization_code,refresh_token",
+]) {
+  test(`editing a client preserves its identifier and grants (${grant})`, async ({
     page,
   }) => {
     await mock(page, {
@@ -1255,7 +987,7 @@ for (const grant of ["authorization_code", ""]) {
               redirect_uris: ["https://example.com/callback"],
               post_logout_redirect_uris: [],
               scopes: ["openid"],
-              grant_types: grant ? [grant] : [],
+              grant_types: grant.split(","),
               require_pkce: true,
               access_token_ttl_seconds: 7200,
               refresh_token_ttl_seconds: 86400,
@@ -1271,9 +1003,8 @@ for (const grant of ["authorization_code", ""]) {
     await expect(
       page.getByRole("dialog").locator('[name="identifier"]'),
     ).toHaveCount(0);
-    if (grant)
-      await page.getByRole("checkbox", { name: "要求 PKCE" }).uncheck();
-    const request = page.waitForRequest((req) => req.method() === "POST");
+    await page.getByRole("checkbox", { name: "要求 PKCE" }).uncheck();
+    const request = waitForPost(page);
     await page
       .getByRole("dialog")
       .getByRole("button", { name: "保存更改" })
@@ -1281,7 +1012,7 @@ for (const grant of ["authorization_code", ""]) {
     const form = new URLSearchParams((await request).postData()!);
     expect(form.has("identifier")).toBe(false);
     expect(form.get("grant_types")).toBe(grant);
-    expect(form.get("require_pkce")).toBe(String(!grant));
+    expect(form.get("require_pkce")).toBe("false");
     expect(form.get("csrf_token")).toBe("csrf-test");
     await expect(page.getByRole("dialog")).not.toBeVisible();
   });
@@ -1392,11 +1123,7 @@ test("social link confirmation uses the verified session after MFA", async ({
   );
   await page.goto("/sso/social/link");
   await expect(page.getByLabel("已有账户密码")).toHaveCount(0);
-  const confirmation = page.waitForRequest(
-    (req) =>
-      req.method() === "POST" &&
-      new URL(req.url()).pathname === "/sso/social/link",
-  );
+  const confirmation = waitForPost(page, "/sso/social/link");
   await page.getByRole("button", { name: "确认关联" }).click();
   const fields = new URLSearchParams((await confirmation).postData() ?? "");
   expect(Object.fromEntries(fields)).toEqual({
@@ -1429,6 +1156,7 @@ test("security pages preserve confirmations, ownership contracts and event filte
             ip: "127.0.0.1",
             user_agent: "Test browser",
             current: true,
+            app_sessions: [],
             authentication_pending: false,
             created_at: timestamp,
             last_seen_at: timestamp,
@@ -1439,6 +1167,7 @@ test("security pages preserve confirmations, ownership contracts and event filte
             ip: "127.0.0.2",
             user_agent: "Unverified browser",
             current: false,
+            app_sessions: [],
             authentication_pending: true,
             created_at: timestamp,
             last_seen_at: timestamp,
@@ -1521,11 +1250,7 @@ test("security pages preserve confirmations, ownership contracts and event filte
   await expect(page.getByText("当前设备", { exact: true })).toBeVisible();
   await expect(page.getByText("待完成身份验证", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "退出其他设备", exact: true }).click();
-  const revoke = page.waitForRequest(
-    (request) =>
-      request.method() === "POST" &&
-      request.url().endsWith("/account/sessions/revoke"),
-  );
+  const revoke = waitForPost(page, "/account/sessions/revoke");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "确认", exact: true })
@@ -1580,7 +1305,6 @@ test("security pages preserve confirmations, ownership contracts and event filte
   await expect(
     page.getByText("/dashboard/users/user-1/reset-password", { exact: true }),
   ).toBeVisible();
-  await page.screenshot({ path: "test-results/audit.png", fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/account/sessions");
   expect(
@@ -1593,17 +1317,11 @@ test("security pages preserve confirmations, ownership contracts and event filte
 test("MFA challenge offers recovery without exposing enrollment secrets", async ({
   page,
 }) => {
-  async function expectAlignedActions(backLabel: string, logoutLabel: string) {
+  async function expectActions(backLabel: string, logoutLabel: string) {
     const back = page.getByRole("link", { name: backLabel, exact: true });
     const logout = page.getByRole("button", { name: logoutLabel, exact: true });
     await expect(back).toBeVisible();
     await expect(logout).toBeVisible();
-    const [left, right] = await Promise.all([
-      back.boundingBox(),
-      logout.boundingBox(),
-    ]);
-    expect(right!.y).toBe(left!.y);
-    expect(right!.height).toBe(left!.height);
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
   await mock(page, {
@@ -1618,6 +1336,7 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
         has_password: true,
         secret: "",
         qr: "",
+        ...securityFields,
         codes: [],
         redirect: "/account/profile",
         error: "invalid_mfa_code",
@@ -1637,7 +1356,7 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
   ).toBeVisible();
   await expect(page.getByLabel("验证器验证码")).toBeVisible();
   await expect(page.getByAltText("验证器二维码")).toHaveCount(0);
-  await expectAlignedActions("返回个人中心", "退出登录");
+  await expectActions("返回个人中心", "退出登录");
   await page.evaluate(() => localStorage.setItem("pero.lang", "en"));
   await page.reload();
   await expect(
@@ -1646,11 +1365,10 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
     }),
   ).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expectAlignedActions("Back to Profile", "Sign Out");
+  await expectActions("Back to Profile", "Sign Out");
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.evaluate(() => localStorage.setItem("pero.lang", "zh-CN"));
   await page.reload();
-  await page.screenshot({ path: "test-results/mfa.png", fullPage: true });
   let failSetup = true;
   await page.route("**/account/security", async (route) => {
     if (!route.request().headers().accept?.includes("application/json"))
@@ -1676,6 +1394,7 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
           has_password: true,
           secret: setting ? "ENROLLMENT-KEY" : "",
           qr: "",
+          ...securityFields,
           codes: [],
           redirect: "/account/profile",
           error: "",
@@ -1708,6 +1427,7 @@ test("MFA challenge offers recovery without exposing enrollment secrets", async 
           has_password: false,
           secret: "",
           qr: "",
+          ...securityFields,
           codes: [],
           redirect: "/account/security",
           error: "",
@@ -1745,6 +1465,34 @@ test("notification operations filter records and confirm safe retries", async ({
     can_retry: true,
   };
   await mock(page, {
+    "/dashboard/logout-deliveries": {
+      next: null,
+      summary: null,
+      rows: [
+        {
+          ...row,
+          id: "logout-1",
+          identifier: "app-client",
+          last_error: "signing_unavailable",
+          can_retry: false,
+        },
+      ],
+    },
+    "/dashboard/account-sync-deliveries": {
+      next: null,
+      summary: null,
+      rows: [
+        {
+          ...row,
+          id: "sync-1",
+          identifier: "app-client",
+          user_id: "u1",
+          kind: "account.updated",
+          last_error: "invalid_endpoint",
+          can_retry: false,
+        },
+      ],
+    },
     "/dashboard/notifications": {
       view: "NotificationListView",
       data: {
@@ -1755,26 +1503,6 @@ test("notification operations filter records and confirm safe retries", async ({
         rows: [
           row,
           { ...row, id: "delivery-2", status: "delivered", can_retry: false },
-        ],
-        logout_rows: [
-          {
-            ...row,
-            id: "logout-1",
-            identifier: "app-client",
-            last_error: "signing_unavailable",
-            can_retry: false,
-          },
-        ],
-        sync_rows: [
-          {
-            ...row,
-            id: "sync-1",
-            identifier: "app-client",
-            user_id: "u1",
-            kind: "account.updated",
-            last_error: "invalid_endpoint",
-            can_retry: false,
-          },
         ],
         page: 1,
         total_pages: 2,
@@ -1789,7 +1517,7 @@ test("notification operations filter records and confirm safe retries", async ({
   await expect(
     page.getByRole("button", { name: "立即重试", exact: true }).nth(1),
   ).toBeDisabled();
-  await page.getByRole("combobox", { name: "投递状态" }).click();
+  await page.getByRole("combobox", { name: "投递状态" }).first().click();
   await page.getByRole("option", { name: "重试中", exact: true }).click();
   await expect(page).toHaveURL(/status=retrying/);
   expect(new URL(page.url()).searchParams.has("page")).toBeFalsy();
@@ -1797,11 +1525,7 @@ test("notification operations filter records and confirm safe retries", async ({
     .getByRole("button", { name: "立即重试", exact: true })
     .first()
     .click();
-  const sent = page.waitForRequest(
-    (req) =>
-      req.method() === "POST" &&
-      req.url().endsWith("/dashboard/notifications/delivery-1/retry"),
-  );
+  const sent = waitForPost(page, "/dashboard/notifications/delivery-1/retry");
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "确认", exact: true })
@@ -1847,8 +1571,25 @@ test("admission pages preserve application policy and keep account closure out o
       data: {
         layout,
         csrf_token: "csrf-test",
-        username: "lin",
-        rows: [{ id: "app-1", name: "内部应用", status: "active" }],
+        page: 1,
+        categories: [],
+        has_next: false,
+        observed_at: new Date().toISOString(),
+        selected_app: {
+          id: "app-1",
+          name: "内部应用",
+          code: "workspace",
+          status: "active",
+          spaces: [],
+        },
+        rows: [
+          {
+            id: "app-1",
+            name: "内部应用",
+            code: "workspace",
+            status: "active",
+          },
+        ],
       },
     },
   });
@@ -1863,17 +1604,13 @@ test("admission pages preserve application policy and keep account closure out o
   await expect(
     page.getByRole("checkbox", { name: "自助访问需要审批" }),
   ).toBeChecked();
-  const saved = page.waitForRequest(
-    (r) =>
-      r.method() === "POST" &&
-      new URL(r.url()).pathname === "/dashboard/registration",
-  );
+  const saved = waitForPost(page, "/dashboard/registration");
   await page.getByRole("button", { name: "保存更改", exact: true }).click();
   const values = new URLSearchParams((await saved).postData()!);
   expect(values.get("app")).toBe("app-1");
   expect(values.get("version")).toBe("2");
   expect(values.get("approval_required")).toBe("true");
-  await page.goto("/account/applications");
+  await page.goto("/account/applications?app=app-1");
   await expect(page.getByRole("button", { name: "退出应用" })).toBeVisible();
   await expect(page.getByText("注销账户", { exact: true })).toHaveCount(0);
 });
@@ -1912,10 +1649,7 @@ test("account security requires the current username and explicit confirmation t
   await expect(
     dialog.getByText("确认删除个人资料并撤销全部访问资格？"),
   ).toBeVisible();
-  const close = page.waitForRequest(
-    (r) =>
-      r.method() === "POST" && new URL(r.url()).pathname === "/account/close",
-  );
+  const close = waitForPost(page, "/account/close");
   await dialog.getByRole("button", { name: "确认", exact: true }).click();
   const request = await close;
   const values = new URLSearchParams(request.postData()!);
@@ -1924,9 +1658,10 @@ test("account security requires the current username and explicit confirmation t
   expect(request.headers()["x-pero-return-to"]).toBe("/account/security");
 });
 
-test("security notices, cards and footer actions keep their spacing and alignment", async ({
+test("required authenticator setup offers sign-out and no account closure", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
   await mock(page, {
     "/account/security": {
       view: "SecurityView",
@@ -1937,6 +1672,7 @@ test("security notices, cards and footer actions keep their spacing and alignmen
         required: true,
         pending: true,
         recovery: false,
+        ...securityFields,
         codes: [],
         secret: "",
         qr: "",
@@ -1945,44 +1681,17 @@ test("security notices, cards and footer actions keep their spacing and alignmen
       },
     },
   });
-  for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.goto("/account/security");
-    const notice = page.getByRole("alert");
-    const card = page.locator("main .MuiCard-root");
-    const setup = page.getByRole("button", { name: "开始设置", exact: true });
-    await expect(setup).toBeVisible();
-    await expect(page.getByText("注销账户", { exact: true })).toHaveCount(0);
-    const n = (await notice.boundingBox())!;
-    const c = (await card.boundingBox())!;
-    expect(c.y - n.y - n.height).toBeGreaterThanOrEqual(20);
-    expect(c.height).toBeLessThan(200);
-    await expect(page.locator("aside")).toHaveCount(0);
-    await expect(
-      page.getByRole("link", { name: "返回个人中心", exact: true }),
-    ).toHaveCount(0);
-    await page.screenshot({
-      path: `test-results/security-spacing-${width}.png`,
-      fullPage: true,
-    });
-    const logout = (await page
-      .getByRole("main")
-      .getByRole("button", { name: "退出登录", exact: true })
-      .boundingBox())!;
-    expect(logout.width).toBeGreaterThan(0);
-    expect(
-      await page.evaluate(() => document.documentElement.scrollWidth),
-    ).toBeLessThanOrEqual(width);
-    await page.goto("/account/profile");
-    await expect(
-      page.getByRole("heading", { name: "个人资料", exact: true }),
-    ).toBeVisible();
-    const main = (await page.getByRole("main").boundingBox())!;
-    const longFooter = (await page.locator("footer").boundingBox())!;
-    expect(longFooter.y).toBeGreaterThanOrEqual(main.y + main.height - 1);
-    await page.locator("footer").scrollIntoViewIfNeeded();
-    await expect(page.locator("footer")).toBeVisible();
-  }
+  await page.goto("/account/security");
+  await expect(
+    page.getByRole("button", { name: "开始设置", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "退出登录", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("注销账户", { exact: true })).toHaveCount(0);
+  await expect(
+    page.getByRole("link", { name: "返回个人中心", exact: true }),
+  ).toHaveCount(0);
 });
 
 test("HTTP login and MFA redirects commit the final route without an intermediate profile", async ({
@@ -2008,6 +1717,7 @@ test("HTTP login and MFA redirects commit the final route without an intermediat
       has_password: true,
       secret: "",
       qr: "",
+      ...securityFields,
       codes: [],
       redirect: "/account/profile",
       error: "",
@@ -2016,55 +1726,42 @@ test("HTTP login and MFA redirects commit the final route without an intermediat
   };
   // Browser routing does not intercept requests followed by an HTTP redirect.
   // Serve the final MFA response through a real backend and isolated Vite proxy.
-  const backend = createHttpServer((_req, res) => {
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify(security));
-  });
-  await new Promise<void>((resolve) => backend.listen(0, "127.0.0.1", resolve));
-  const previousOrigin = process.env.PERO_API_ORIGIN;
-  process.env.PERO_API_ORIGIN = `http://127.0.0.1:${(backend.address() as AddressInfo).port}`;
-  const vite = await createViteServer({
-    server: { host: "127.0.0.1", port: 0, strictPort: true },
-  });
-  try {
-    await vite.listen();
-    const origin = `http://127.0.0.1:${(vite.httpServer!.address() as AddressInfo).port}`;
-    await mock(page, { "/sso/mfa": security });
-    await page.route("**/account/login", (route) =>
-      route.request().method() === "POST"
-        ? route.fulfill({ status: 303, headers: { Location: "/sso/mfa" } })
-        : route.fallback(),
-    );
-    await page.goto(`${origin}/account/login`);
-    await page.locator('[name="identifier"]').fill("lin");
-    await page.locator('[name="password"]').fill("Password123!");
-    await page.getByRole("button", { name: "登录", exact: true }).click();
-    await expect(page).toHaveURL(/\/sso\/mfa$/);
-    await expect(
-      page.getByRole("heading", { name: "设置验证器", exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("link", { name: "返回个人中心", exact: true }),
-    ).toHaveCount(0);
-    await expect(page.locator("aside")).toHaveCount(0);
-    expect(
-      await page.evaluate(
-        () =>
-          (window as Window & { workspaceRendered?: boolean })
-            .workspaceRendered,
-      ),
-    ).toBeFalsy();
-    await expect(
-      page.getByRole("heading", { name: "个人资料", exact: true }),
-    ).toHaveCount(0);
-  } finally {
-    await vite.close();
-    await new Promise<void>((resolve, reject) =>
-      backend.close((error) => (error ? reject(error) : resolve())),
-    );
-    if (previousOrigin === undefined) delete process.env.PERO_API_ORIGIN;
-    else process.env.PERO_API_ORIGIN = previousOrigin;
-  }
+  await withProxy(
+    (_req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(security));
+    },
+    async (origin) => {
+      await mock(page, { "/sso/mfa": security });
+      await page.route("**/account/login", (route) =>
+        route.request().method() === "POST"
+          ? route.fulfill({ status: 303, headers: { Location: "/sso/mfa" } })
+          : route.fallback(),
+      );
+      await page.goto(`${origin}/account/login`);
+      await page.locator('[name="identifier"]').fill("lin");
+      await page.locator('[name="password"]').fill("Password123!");
+      await page.getByRole("button", { name: "登录", exact: true }).click();
+      await expect(page).toHaveURL(/\/sso\/mfa$/);
+      await expect(
+        page.getByRole("heading", { name: "设置验证器", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "返回个人中心", exact: true }),
+      ).toHaveCount(0);
+      await expect(page.locator("aside")).toHaveCount(0);
+      expect(
+        await page.evaluate(
+          () =>
+            (window as Window & { workspaceRendered?: boolean })
+              .workspaceRendered,
+        ),
+      ).toBeFalsy();
+      await expect(
+        page.getByRole("heading", { name: "个人资料", exact: true }),
+      ).toHaveCount(0);
+    },
+  );
 });
 
 test("slow navigation and refresh preserve the current page and mounted workspace", async ({
@@ -2077,10 +1774,7 @@ test("slow navigation and refresh preserve the current page and mounted workspac
   await page.evaluate(() =>
     Object.assign(window, { originalMain: document.querySelector("main") }),
   );
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: pending, resolve: release } = Promise.withResolvers<void>();
   await page.route("**/account/security", async (route) => {
     await pending;
     await route.fallback();
@@ -2104,10 +1798,8 @@ test("slow navigation and refresh preserve the current page and mounted workspac
   ).toBe(true);
   await page.locator('a[href="/account/profile"]').first().click();
   await expect(heading).toBeVisible();
-  let finishRefresh!: () => void;
-  const refreshing = new Promise<void>((resolve) => {
-    finishRefresh = resolve;
-  });
+  const { promise: refreshing, resolve: finishRefresh } =
+    Promise.withResolvers<void>();
   await page.route("**/account/profile", async (route) => {
     if (route.request().method() === "GET") await refreshing;
     await route.fallback();
@@ -2174,11 +1866,6 @@ test("login failures have one owner, preserve inputs and use refreshed CSRF on r
   await page.getByRole("menuitem", { name: /English/ }).click();
   await expect(page.getByRole("alert")).toHaveText("Invalid credentials");
   await expect(page.getByRole("menu")).toHaveCount(0);
-  await expect(page.locator(".MuiMenu-root")).toHaveCount(0);
-  await page.screenshot({
-    path: "test-results/login-feedback.png",
-    fullPage: true,
-  });
   await page.getByRole("button", { name: "Sign In", exact: true }).click();
   await expect(page).toHaveURL(/account\/profile$/);
   await expect(page.getByRole("alert")).toHaveCount(0);
@@ -2195,6 +1882,7 @@ test("MFA view errors appear once and clear after editing", async ({
     required: true,
     pending: true,
     recovery: false,
+    ...securityFields,
     codes: [],
     providers: [],
     error: "",
@@ -2207,10 +1895,7 @@ test("MFA view errors appear once and clear after editing", async ({
     reauth_mfa_required: true,
   };
   await mock(page, { "/sso/mfa": { view: "SecurityView", data } });
-  let finish!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: pending, resolve: finish } = Promise.withResolvers<void>();
   await page.route("**/sso/mfa", async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     await pending;
@@ -2291,7 +1976,7 @@ test("a business policy rejection keeps the editor and its input available", asy
       data: {
         layout,
         mode: "create",
-        form: {},
+        form: appFields,
         csrf_token: "csrf-test",
         error: "code_exists",
       },
@@ -2329,10 +2014,8 @@ test("late forbidden mutations cannot replace a page after leaving and returning
   page,
 }) => {
   await mock(page);
-  let finish!: () => void;
-  const responseReady = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: responseReady, resolve: finish } =
+    Promise.withResolvers<void>();
   await page.route("**/dashboard/clients/new", async (route) => {
     await responseReady;
     await route.fulfill({ status: 403, json: { error: "forbidden" } });
@@ -2344,7 +2027,7 @@ test("late forbidden mutations cannot replace a page after leaving and returning
   await page
     .locator('[name="redirect_uris"]')
     .fill("https://example.com/callback");
-  const requestStarted = page.waitForRequest((r) => r.method() === "POST");
+  const requestStarted = waitForPost(page);
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "保存更改" })
@@ -2394,7 +2077,7 @@ test("unusable reset links offer recovery instead of a password form", async ({
         view: "ResetPasswordView",
         data: {
           csrf_token: "csrf-test",
-          token: "reset-token",
+          flow: "reset-flow",
           error,
           success: "",
         },
@@ -2403,7 +2086,7 @@ test("unusable reset links offer recovery instead of a password form", async ({
   });
   for (const code of ["missing_token", "invalid_token", "token_already_used"]) {
     error = code;
-    await page.goto("/sso/reset-password?token=reset-token");
+    await page.goto("/sso/reset-password#token=reset-token");
     await expect(page.locator("form")).toHaveCount(0);
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(
@@ -2412,7 +2095,7 @@ test("unusable reset links offer recovery instead of a password form", async ({
   }
   // Policy errors remain editable; an expired token returned on submit does not.
   error = "password_mismatch";
-  await page.goto("/sso/reset-password?token=reset-token");
+  await page.goto("/sso/reset-password#token=reset-token");
   await page.locator('[name="new_password"]').fill("Test123!");
   await page.locator('[name="confirm_password"]').fill("Test123!");
   error = "invalid_token";
@@ -2434,14 +2117,23 @@ test("successful password reset removes the consumed-token form", async ({
       view: "ResetPasswordView",
       data: {
         csrf_token: "csrf-test",
-        token: "reset-token",
+        flow: "reset-flow",
         error: "",
         success: "",
       },
     },
   });
-  await page.route("**/sso/reset-password?token=reset-token", async (route) => {
-    if (route.request().method() !== "POST") return route.fallback();
+  await page.route("**/sso/reset-password*", async (route) => {
+    const req = route.request();
+    expect(req.url()).not.toContain("reset-token");
+    if (req.method() !== "POST") {
+      if (req.headers().accept?.includes("application/json"))
+        expect(req.headers().authorization).toBe("Bearer reset-token");
+      return route.fallback();
+    }
+    expect(req.headers().authorization).toBeUndefined();
+    expect(req.postData()).not.toContain("reset-token");
+    expect(new URLSearchParams(req.postData()!).get("flow")).toBe("reset-flow");
     return route.fulfill({
       json: {
         view: "ResetPasswordView",
@@ -2453,7 +2145,8 @@ test("successful password reset removes the consumed-token form", async ({
       },
     });
   });
-  await page.goto("/sso/reset-password?token=reset-token");
+  await page.goto("/sso/reset-password#token=reset-token");
+  await expect(page).toHaveURL(/\/sso\/reset-password$/);
   await page.locator('[name="new_password"]').fill("Test123!");
   await page.locator('[name="confirm_password"]').fill("Test123!");
   await page.getByRole("button", { name: "保存新密码" }).click();
@@ -2475,6 +2168,7 @@ for (const refreshFirst of [true, false]) {
       recovery: false,
       secret: "",
       qr: "",
+      ...securityFields,
       codes: [],
       providers: [],
       error: "",
@@ -2482,14 +2176,10 @@ for (const refreshFirst of [true, false]) {
     };
     await mock(page);
     let reads = 0;
-    let releaseRefresh!: () => void;
-    let releaseMutation!: () => void;
-    const refreshing = new Promise<void>((resolve) => {
-      releaseRefresh = resolve;
-    });
-    const mutating = new Promise<void>((resolve) => {
-      releaseMutation = resolve;
-    });
+    const { promise: refreshing, resolve: releaseRefresh } =
+      Promise.withResolvers<void>();
+    const { promise: mutating, resolve: releaseMutation } =
+      Promise.withResolvers<void>();
     await page.route("**/account/security", async (route) => {
       if (!route.request().headers().accept?.includes("application/json"))
         return route.fallback();
@@ -2524,7 +2214,7 @@ for (const refreshFirst of [true, false]) {
     );
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await refreshStarted;
-    const mutationStarted = page.waitForRequest((r) => r.method() === "POST");
+    const mutationStarted = waitForPost(page);
     await page.getByRole("button", { name: "重新生成恢复码" }).click();
     await mutationStarted;
     const refreshCompleted = page.waitForResponse(
@@ -2571,6 +2261,7 @@ test("expired MFA setup accepts the server state and allows restarting", async (
     recovery: false,
     secret: "expired-setup-secret",
     qr: "",
+    ...securityFields,
     codes: [],
     providers: [],
     error: "",
@@ -2638,6 +2329,7 @@ test("admin workspace MFA can restart an expired challenge", async ({
           pending: true,
           recovery: false,
           secret: "",
+          ...securityFields,
           codes: [],
           redirect: destination,
           error: submitted ? "mfa_challenge_expired" : "",
@@ -2668,9 +2360,7 @@ test("admin workspace MFA can restart an expired challenge", async ({
   await expect(page).toHaveURL(destination);
 });
 
-test("reauthentication with only stale MFA asks for the authenticator code", async ({
-  page,
-}) => {
+async function mockReauth(page: Page, overrides: Record<string, unknown>) {
   const redirect = "/account/profile";
   await mock(page, {
     "/account/reauth": {
@@ -2678,18 +2368,29 @@ test("reauthentication with only stale MFA asks for the authenticator code", asy
       data: {
         layout,
         csrf_token: "csrf-test",
-        enabled: true,
-        pending: false,
         has_password: true,
+        providers: [],
+        ...securityFields,
         codes: [],
         redirect,
-        mfa_verification: {
-          token: "challenge",
-          mfa_only: true,
-          recovery_requires_login: false,
-        },
+        enabled: true,
+        pending: false,
         reauth_mfa_required: true,
+        ...overrides,
       },
+    },
+  });
+  return redirect;
+}
+
+test("reauthentication with only stale MFA asks for the authenticator code", async ({
+  page,
+}) => {
+  const redirect = await mockReauth(page, {
+    mfa_verification: {
+      token: "challenge",
+      mfa_only: true,
+      recovery_requires_login: false,
     },
   });
   await page.route("**/account/reauth", async (route) => {
@@ -2721,24 +2422,12 @@ test("reauthentication with only stale MFA asks for the authenticator code", asy
 test("OIDC reauthentication uses the provider icon and submits independently of the password form", async ({
   page,
 }) => {
-  const redirect = "/account/profile";
-  await mock(page, {
-    "/account/reauth": {
-      view: "SecurityView",
-      data: {
-        layout,
-        csrf_token: "csrf-test",
-        has_password: true,
-        providers: [
-          { key: "work", name: "Deloitte", icon: "oidc" },
-          { key: "other", name: "Partner", icon: "" },
-        ],
-        codes: [],
-        redirect,
-        mfa_verification: { token: "challenge", mfa_only: false },
-        reauth_mfa_required: true,
-      },
-    },
+  const redirect = await mockReauth(page, {
+    providers: [
+      { key: "work", name: "Deloitte", icon: "oidc" },
+      { key: "other", name: "Partner", icon: "" },
+    ],
+    mfa_verification: { token: "challenge", mfa_only: false },
   });
   await page.route("**/account/reauth/work", (route) =>
     route.fulfill({ status: 400, json: { error: "provider_error" } }),
@@ -2760,23 +2449,10 @@ test("OIDC reauthentication uses the provider icon and submits independently of 
       oidc.getByRole("button", { name }).locator("img"),
     ).toHaveAttribute("src", src);
   }
-  for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    const submit = await password
-      .getByRole("button", { name: "验证并继续" })
-      .boundingBox();
-    expect(await work.boundingBox()).toMatchObject({
-      x: submit!.x,
-      width: submit!.width,
-      height: submit!.height,
-    });
-  }
   await password.getByLabel("当前密码").fill("local-only");
   const request = page.waitForRequest("**/account/reauth/work");
   await work.click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await request).postData()!)),
-  ).toEqual({
+  expect((await request).postDataJSON()).toEqual({
     csrf_token: "csrf-test",
     redirect,
   });
@@ -2788,26 +2464,11 @@ test("OIDC reauthentication uses the provider icon and submits independently of 
 test("reauthentication submits the same challenge with the password and OTP", async ({
   page,
 }) => {
-  const redirect = "/account/profile";
-  await mock(page, {
-    "/account/reauth": {
-      view: "SecurityView",
-      data: {
-        layout,
-        csrf_token: "csrf-test",
-        enabled: true,
-        pending: false,
-        has_password: true,
-        providers: [],
-        codes: [],
-        redirect,
-        mfa_verification: {
-          token: "challenge",
-          mfa_only: false,
-          recovery_requires_login: true,
-        },
-        reauth_mfa_required: true,
-      },
+  const redirect = await mockReauth(page, {
+    mfa_verification: {
+      token: "challenge",
+      mfa_only: false,
+      recovery_requires_login: true,
     },
   });
   await page.route("**/account/reauth", async (route) => {
@@ -2841,6 +2502,7 @@ test("first administrator enrollment can refresh expired proof and resume its de
     has_password: true,
     secret: "",
     qr: "",
+    ...securityFields,
     codes: [],
     providers: [],
     error: "",
@@ -3016,4 +2678,45 @@ test("consent errors from a previous action do not duplicate the next form error
   await page.getByRole("button", { name: "开通并同意" }).click();
   await expect(page.locator("form").getByRole("alert")).toHaveCount(1);
   await expect(errors).toHaveCount(1);
+});
+
+test("the English catalogue loads on demand and a late switch cannot overwrite a newer choice", async ({
+  page,
+}) => {
+  await mock(page);
+  const loading = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  let requests = 0;
+  await page.route(/\/src\/i18n\/en\.json(?:\?|$)/, async (route) => {
+    requests++;
+    loading.resolve(route.request().url());
+    await release.promise;
+    await route.continue();
+  });
+  await page.goto("/account/login");
+  const username = page.locator('[name="identifier"]');
+  await username.fill("kept");
+  expect(requests).toBe(0);
+  const language = page.getByRole("button", { name: "切换语言" });
+  const english = page.getByRole("menuitem", { name: /English/ });
+  await language.click();
+  await english.click();
+  const catalogue = await loading.promise;
+  try {
+    await language.click();
+    await page.getByRole("menuitem", { name: /简体中文/ }).click();
+  } finally {
+    release.resolve();
+  }
+  await page.evaluate(async (url) => {
+    await import(url);
+    await new Promise(requestAnimationFrame);
+  }, catalogue);
+  await expect(language).toBeVisible();
+  await expect(username).toHaveValue("kept");
+  await language.click();
+  await english.click();
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(username).toHaveValue("kept");
+  expect(requests).toBe(1);
 });

@@ -9,6 +9,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     #[sea_orm(column_type = "Text", unique)]
+    #[serde(skip_serializing)]
     pub code_hash: String,
     pub authorization_request_id: Option<Uuid>,
     pub user_id: Uuid,
@@ -26,8 +27,10 @@ pub struct Model {
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    #[serde(skip_serializing)]
     pub nonce: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    #[serde(skip_serializing)]
     pub code_challenge: Option<String>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub expires_at: TimeDateTimeWithTimeZone,

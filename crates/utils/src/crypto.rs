@@ -102,24 +102,32 @@ pub fn decode_signed_json<T: serde::de::DeserializeOwned>(
 pub async fn run_crypto<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {
-    tokio::task::spawn_blocking(job)
-        .await
-        .map_err(|_| AppError::internal("crypto_task_failed", "Credential processing failed"))?
-}
+    use std::sync::LazyLock;
+    use tokio::sync::Semaphore;
 
-pub async fn verify_secret_async(secret: &str, hash: &str) -> Result<bool, AppError> {
-    verify_secret(secret, hash)
+    // Password work is CPU-bound. Leave the blocking pool available for I/O,
+    // and keep the permit until the job finishes even if the request goes away.
+    static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+        Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from))
+    });
+    let permit = SLOTS.acquire().await.expect("static semaphore stays open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| AppError::internal("crypto_task_failed", "Credential processing failed"))?
 }
 
 #[cfg(test)]
 mod secret_tests {
-    #[tokio::test]
-    async fn generated_client_secrets_use_a_fast_digest() {
+    #[test]
+    fn generated_client_secrets_use_a_fast_digest() {
         let (secret, hash) = super::generate_client_secret();
         assert!(hash.starts_with("sha256:"));
         assert_eq!(secret.len(), 43);
-        assert!(super::verify_secret_async(&secret, &hash).await.unwrap());
-        assert!(!super::verify_secret_async("wrong", &hash).await.unwrap());
-        assert!(!super::verify_secret_async(&hash, &hash).await.unwrap());
+        assert!(super::verify_secret(&secret, &hash).unwrap());
+        assert!(!super::verify_secret("wrong", &hash).unwrap());
+        assert!(!super::verify_secret(&hash, &hash).unwrap());
     }
 }

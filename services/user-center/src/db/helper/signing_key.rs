@@ -1,9 +1,8 @@
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait,
-    FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, Statement, sea_query::Expr,
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, ExprTrait, FromQueryResult,
+    JoinType, QueryFilter, QuerySelect, RelationTrait, sea_query::Expr,
 };
 
-use super::identity_provider::find_local_provider;
 use crate::db::crypto_expr::pgp_decrypt_expr;
 use crate::db::entity::{identity_provider_keys as ipk, identity_providers as providers};
 use crate::db::enums::{IdentityProviderKind, KeyAlgorithm, KeyUse};
@@ -17,7 +16,7 @@ pub struct SigningKeyRow {
     pub private_key_pem: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(FromQueryResult)]
 pub struct SigningKeyMaterial {
     id: uuid::Uuid,
     pub kid: String,
@@ -48,29 +47,80 @@ fn verifiable() -> Condition {
     )
 }
 
-pub(crate) fn verification_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
-    ipk::Entity::find()
-        .filter(ipk::Column::ProviderId.eq(provider))
-        .filter(verifiable())
-}
-
-/// A missing local provider is a service error. A missing key is an invalid token.
-/// Read only the PEM needed for verification, without loading encrypted private keys.
-async fn public_key<C: ConnectionTrait>(
-    db: &C,
-    kid: &str,
-    usage: Condition,
-) -> Result<Option<String>, DbErr> {
-    let condition = usage.add(ipk::Column::Kid.eq(kid));
+/// An outer join distinguishes a missing local issuer from an empty key set.
+fn local_keys(usage: Condition) -> sea_orm::Select<providers::Entity> {
     providers::Entity::find()
         .filter(providers::Column::Kind.eq(IdentityProviderKind::Local))
         .join(
             JoinType::LeftJoin,
             providers::Relation::IdentityProviderKeys
                 .def()
-                .on_condition(move |_, _| condition.clone()),
+                .on_condition(move |_, _| usage.clone()),
         )
         .select_only()
+}
+
+pub(crate) async fn verification_keys(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<(String, String)>, DbErr> {
+    let rows = local_keys(verifiable())
+        .columns([ipk::Column::Kid, ipk::Column::PublicKeyPem])
+        .into_tuple::<(Option<String>, Option<String>)>()
+        .all(db)
+        .await?;
+    if rows.is_empty() {
+        return Err(DbErr::Custom("local provider not found".into()));
+    }
+    Ok(rows
+        .into_iter()
+        .filter_map(|(kid, pem)| kid.zip(pem))
+        .collect())
+}
+
+#[derive(FromQueryResult)]
+pub(crate) struct UserTokenKey {
+    pub public_key_pem: String,
+    pub id: uuid::Uuid,
+    pub app_id: uuid::Uuid,
+    pub identifier: String,
+}
+
+/// Resolve both indexed selectors in one round trip. Only a registered user
+/// client can be the audience. Its live policy is checked after verification.
+pub(crate) async fn user_token_key(
+    db: &impl ConnectionTrait,
+    kid: &str,
+    audience: &str,
+) -> Result<Option<UserTokenKey>, DbErr> {
+    use crate::db::entity::oauth_clients as oc;
+    #[derive(FromQueryResult)]
+    struct Row {
+        #[sea_orm(nested)]
+        selected: Option<UserTokenKey>,
+    }
+    let mut keys = local_keys(verifiable().add(ipk::Column::Kid.eq(kid)));
+    sea_orm::QueryTrait::query(&mut keys).join(
+        JoinType::LeftJoin,
+        oc::Entity,
+        oc::Column::Identifier
+            .eq(audience)
+            .and(oc::Column::Purpose.eq("user")),
+    );
+    keys.column(ipk::Column::PublicKeyPem)
+        .columns([oc::Column::Id, oc::Column::AppId, oc::Column::Identifier])
+        .into_model::<Row>()
+        .one(db)
+        .await?
+        .map(|row| row.selected)
+        .ok_or_else(|| DbErr::Custom("local provider not found".into()))
+}
+
+async fn public_key<C: ConnectionTrait>(
+    db: &C,
+    kid: &str,
+    usage: Condition,
+) -> Result<Option<String>, DbErr> {
+    local_keys(usage.add(ipk::Column::Kid.eq(kid)))
         .column(ipk::Column::PublicKeyPem)
         .into_tuple::<Option<String>>()
         .one(db)
@@ -78,14 +128,10 @@ async fn public_key<C: ConnectionTrait>(
         .ok_or_else(|| DbErr::Custom("local provider not found".into()))
 }
 
-pub async fn find_active_signing_key<C>(db: &C) -> Result<Option<SigningKeyRow>, DbErr>
-where
-    C: ConnectionTrait,
-{
-    let provider = find_local_provider(db).await?;
-
+fn active_local_key() -> sea_orm::Select<ipk::Entity> {
     ipk::Entity::find()
-        .filter(ipk::Column::ProviderId.eq(provider.id))
+        .inner_join(providers::Entity)
+        .filter(providers::Column::Kind.eq(IdentityProviderKind::Local))
         .filter(unrevoked())
         .filter(ipk::Column::Active.eq(true))
         .filter(
@@ -93,6 +139,13 @@ where
                 .is_null()
                 .or(ipk::Column::ExpiresAt.gt(time::OffsetDateTime::now_utc())),
         )
+}
+
+pub async fn find_active_signing_key<C>(db: &C) -> Result<Option<SigningKeyRow>, DbErr>
+where
+    C: ConnectionTrait,
+{
+    active_local_key()
         .expr_as(
             pgp_decrypt_expr(Expr::col(ipk::Column::PrivateKeyPemEnc)),
             "private_key_pem",
@@ -106,17 +159,20 @@ pub async fn require_active_signing_key<C>(db: &C) -> Result<SigningKeyMaterial,
 where
     C: ConnectionTrait,
 {
-    let row = find_active_signing_key(db)
+    // Issuance only needs these three fields. Keep the ciphertext, certificate
+    // and provider configuration out of the signing path.
+    active_local_key()
+        .filter(ipk::Column::PrivateKeyPemEnc.is_not_null())
+        .select_only()
+        .columns([ipk::Column::Id, ipk::Column::Kid])
+        .expr_as(
+            pgp_decrypt_expr(Expr::col(ipk::Column::PrivateKeyPemEnc)),
+            "private_key",
+        )
+        .into_model::<SigningKeyMaterial>()
+        .one(db)
         .await?
-        .ok_or_else(|| DbErr::Custom("no active signing key".into()))?;
-    let private_key = row
-        .private_key_pem
-        .ok_or_else(|| DbErr::Custom("private key decrypt returned null".into()))?;
-    Ok(SigningKeyMaterial {
-        id: row.key.id,
-        kid: row.key.kid,
-        private_key,
-    })
+        .ok_or_else(|| DbErr::Custom("no active signing key".into()))
 }
 
 impl SigningKeyMaterial {
@@ -128,8 +184,7 @@ impl SigningKeyMaterial {
         C: ConnectionTrait,
     {
         // Only lock rows that already cover this token; never upgrade a shared lock.
-        let statement = Statement::from_sql_and_values(
-            DbBackend::Postgres,
+        let statement = crate::db::pg(
             "SELECT 1 FROM identity_provider_keys
              WHERE id=$1 AND active AND revoked_at IS NULL
                AND (not_before IS NULL OR not_before<=clock_timestamp())
@@ -143,8 +198,9 @@ impl SigningKeyMaterial {
         }
 
         // Reserve one additional minute to amortize writes without shortening retention.
-        let result = db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-            "UPDATE identity_provider_keys SET last_issued_until=GREATEST(last_issued_until,clock_timestamp()+make_interval(secs=>$2::bigint+360))
+        let result = db.execute_raw(crate::db::pg(
+            "UPDATE identity_provider_keys
+             SET last_issued_until=GREATEST(last_issued_until,clock_timestamp()+make_interval(secs=>$2::bigint+360))
              WHERE id=$1 AND active AND revoked_at IS NULL
                AND (not_before IS NULL OR not_before<=clock_timestamp())
                AND (expires_at IS NULL OR expires_at>clock_timestamp())",
@@ -156,13 +212,19 @@ impl SigningKeyMaterial {
     }
 }
 
-pub async fn find_verification_key_by_kid<C>(db: &C, kid: &str) -> Result<Option<ipk::Model>, DbErr>
+#[cfg(test)]
+pub(crate) async fn find_verification_key_by_kid<C>(
+    db: &C,
+    kid: &str,
+) -> Result<Option<ipk::Model>, DbErr>
 where
     C: ConnectionTrait,
 {
-    let provider = find_local_provider(db).await?;
+    let provider = super::identity_provider::find_local_provider(db).await?;
 
-    verification_keys(provider.id)
+    ipk::Entity::find()
+        .filter(ipk::Column::ProviderId.eq(provider.id))
+        .filter(verifiable())
         .filter(ipk::Column::Kid.eq(kid))
         .one(db)
         .await

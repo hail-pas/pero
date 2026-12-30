@@ -1,4 +1,22 @@
-use crate::service::monitor::{Outcome, Stage};
+use crate::{
+    db::enums::UserStatus,
+    service::{
+        authentication::{
+            login::LoginService,
+            social::{
+                IdentityResolution, LoginFlow, LoginPurpose, SocialLinkError, SocialLoginError,
+            },
+        },
+        monitor::{Outcome, Stage},
+    },
+    state::app::AppState,
+    web::{
+        account::mfa,
+        login_flow::{LoginFormError, verify_password_for_user},
+        security::SOCIAL_LINK_COOKIE,
+        sso::dto::{SocialLinkForm, SocialLinkView},
+    },
+};
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -6,17 +24,6 @@ use axum_extra::extract::cookie::CookieJar;
 use pero_api_axum::extractor::ClientIp;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
-
-use crate::db::enums::UserStatus;
-use crate::service::login::LoginService;
-use crate::service::social::{
-    IdentityResolution, LoginFlow, LoginPurpose, SocialLinkError, SocialLoginError,
-};
-use crate::state::app::AppState;
-use crate::web::account::mfa;
-use crate::web::login_flow::{LoginFormError, verify_password_for_user};
-use crate::web::security::SOCIAL_LINK_COOKIE;
-use crate::web::sso::dto::{SocialLinkForm, SocialLinkView};
 
 use super::login::{
     PendingLogin, authorization_login_url, changed_authorization, pending_authorization,
@@ -166,7 +173,7 @@ pub async fn login(
     };
     let provider = if let Some(session) = &recovery_session {
         use crate::db::entity::identity_providers;
-        match crate::service::provider::bound_oidc(session.user_id)
+        match crate::service::authentication::provider::bound_oidc(session.user_id)
             .filter(identity_providers::Column::Code.eq(&provider_code))
             .one(&state.db)
             .await
@@ -285,7 +292,10 @@ pub async fn callback(
     let return_to_registration = registration_redirect.split('?').next() == Some("/sso/register");
     let recovery_session = cb_state.social_value.mfa_recovery_session;
     let reauth_session = cb_state.social_value.reauth_session;
-    let oauth_login = cb_state.auth_request_id.filter(|_| !return_to_registration);
+    let oauth_login = cb_state
+        .social_value
+        .auth_request_id
+        .filter(|_| !return_to_registration);
     let record_failure = |outcome| {
         if cb_state.social_value.account_link.is_none() && !return_to_registration {
             state.monitor.record(Stage::Primary, outcome);
@@ -367,7 +377,7 @@ pub async fn callback(
             return callback_error(jar, "userinfo_failed", userinfo_outcome(&e));
         }
         // At this point TokenExchangeFailed means ID token validation failed.
-        Err(SocialLoginError::TokenExchangeFailed(_)) => {
+        Err(SocialLoginError::TokenExchangeFailed) => {
             return callback_error(jar, "userinfo_failed", Outcome::Rejected);
         }
         Err(_) => return callback_error(jar, "userinfo_failed", Outcome::Unknown),
@@ -382,7 +392,7 @@ pub async fn callback(
                 return (jar, e).into_response();
             }
         };
-        let token = match crate::service::mfa::record_oidc_reauthentication(
+        let token = match crate::service::authentication::mfa::record_oidc_reauthentication(
             &state,
             &session,
             cb_state.provider.provider.id,
@@ -449,7 +459,7 @@ pub async fn callback(
         &state,
         &jar,
         &cb_state.social_value.redirect,
-        cb_state.auth_request_id,
+        cb_state.social_value.auth_request_id,
     )
     .await
     {
@@ -463,7 +473,7 @@ pub async fn callback(
         .resolve_identity(
             &cb_state.provider,
             &user_info,
-            cb_state.auth_request_id,
+            cb_state.social_value.auth_request_id,
             &cb_state.social_value.redirect,
             if let Some(user) = expected_user {
                 LoginPurpose::BoundAccount(user)
@@ -589,23 +599,9 @@ pub async fn link_post(
         return render_social_link(&state, jar, "invalid_csrf").await;
     }
 
-    let user_id = match Uuid::parse_str(&link.user_id) {
-        Ok(id) => id,
-        Err(_) => return Redirect::to(&login_error_url("social_link_expired")).into_response(),
-    };
-    let provider_id = match Uuid::parse_str(&link.provider_id) {
-        Ok(id) => id,
-        Err(_) => return Redirect::to(&login_error_url("social_link_expired")).into_response(),
-    };
-    let auth_request_id = match link.auth_request_id.as_deref() {
-        Some(raw) => match Uuid::parse_str(raw) {
-            Ok(id) => Some(id),
-            Err(_) => return Redirect::to(&login_error_url("social_link_expired")).into_response(),
-        },
-        None => None,
-    };
-
-    let pending = match validate_login_context(&state, &jar, &link.redirect, auth_request_id).await
+    let user_id = link.user_id;
+    let pending = match validate_login_context(&state, &jar, &link.redirect, link.auth_request_id)
+        .await
     {
         Ok(pending)
             if pending
@@ -636,7 +632,7 @@ pub async fn link_post(
         let Some(cookie) = jar.get(state.cookie_factory().session_cookie_name()) else {
             return axum::http::StatusCode::UNAUTHORIZED.into_response();
         };
-        svc.confirm_social_link(&session, provider_id, &link)
+        svc.confirm_social_link(&session, &link)
             .await
             .map(|_| cookie.value().to_owned())
     } else {
@@ -667,9 +663,7 @@ pub async fn link_post(
                     return render_social_link(&state, jar, key).await;
                 }
             };
-        let result = svc
-            .link_social_identity(&password_identity, provider_id, &link)
-            .await;
+        let result = svc.link_social_identity(&password_identity, &link).await;
         match result {
             Ok(_) | Err(SocialLinkError::ReauthenticationRequired) => {
                 // Keep the local identity and authentication time proved by the password.
@@ -877,14 +871,11 @@ async fn render_social_link(state: &AppState, jar: CookieJar, error: &str) -> Re
         Err(_) => return Redirect::to("/sso/error?code=internal_error").into_response(),
     };
 
-    let user_id = match Uuid::parse_str(&link.user_id) {
-        Ok(id) => id,
-        Err(_) => return Redirect::to(&login_error_url("social_link_expired")).into_response(),
-    };
+    let user_id = link.user_id;
     let can_confirm = if password_verified {
         match link_session(state, &jar, user_id).await {
             Ok(session) => session.is_some_and(|session| {
-                crate::service::security::RecentAuthPolicy::from(&state.config.sso)
+                crate::service::authentication::security::RecentAuthPolicy::from(&state.config.sso)
                     .allows_sensitive(&session, time::OffsetDateTime::now_utc())
             }),
             Err(status) => return status.into_response(),

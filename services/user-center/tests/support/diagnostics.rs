@@ -1,8 +1,10 @@
 use super::*;
-use user_center::service::{access, integration, tenant_context};
+use user_center::service::{
+    admission::access, applications::integration, organizations::tenant_context,
+};
 
 pub(super) async fn roundtrip(f: &Fixture, cookies: &str, csrf: &str, tenant: Option<Uuid>) {
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let path = format!("/dashboard/apps/{}/integration", f.app);
     let client = f.client.to_string();
     let mut fields = vec![
@@ -20,31 +22,25 @@ pub(super) async fn roundtrip(f: &Fixture, cookies: &str, csrf: &str, tenant: Op
         let url = url::Url::parse(value["redirect"].as_str().unwrap()).unwrap();
         format!("{}?{}", url.path(), url.query().unwrap())
     };
-    let (_, redirect, _) = call(&router, cookies, &local(&start), None).await;
-    let (_, view, _) = call(
-        &router,
-        cookies,
-        redirect["redirect"].as_str().unwrap(),
-        None,
-    )
-    .await;
+    let redirect = get_json(&router, cookies, &local(&start)).await;
+    let view = get_json(&router, cookies, redirect["redirect"].as_str().unwrap()).await;
     assert_eq!(view["data"]["diagnostic"], true);
-    let (_, approved, _) = call(
+    let approved = post_form(
         &router,
         cookies,
         "/sso/consent",
-        Some(&[
+        &[
             ("csrf_token", csrf),
             ("action", "allow_takeover"),
             (
                 "request_token",
                 view["data"]["request_token"].as_str().unwrap(),
             ),
-        ]),
+        ],
     )
     .await;
-    let (_, result, _) = call(&router, cookies, &local(&approved), None).await;
-    let (_, ready, _) = call(&router, cookies, result["redirect"].as_str().unwrap(), None).await;
+    let result = get_json(&router, cookies, &local(&approved)).await;
+    let ready = get_json(&router, cookies, result["redirect"].as_str().unwrap()).await;
     assert_eq!(ready["data"]["test_ready"], true);
     let ticket = ready["data"]["test"].as_str().unwrap();
     let fields = [
@@ -81,7 +77,7 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
     let f = Fixture::new().await;
     let (cookies, csrf) = f.admin_login().await;
     let path = format!("/dashboard/apps/{}/integration", f.app);
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     f.sql("UPDATE oauth_clients SET redirect_uris=array_append(redirect_uris,$2),require_pkce=true WHERE id=$1",vec![f.client.into(),integration::callback_uri(&f.state).into()]).await;
     f.sql(
         "UPDATE apps SET tenant_mode='organization',organization_auto_access=true WHERE id=$1",
@@ -95,9 +91,9 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
         ("action", "start"),
         ("client_id", &client),
     ];
-    let (_, page, _) = call(&router, &cookies, &path, None).await;
+    let page = get_json(&router, &cookies, &path).await;
     assert_eq!(page["data"]["diagnostic_tenants"], json!([]));
-    let (_, rejected, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let rejected = post_form(&router, &cookies, &path, &fields).await;
     assert_eq!(rejected["error"], "integration_tenant_selection_required");
     assert!(
         access::active_app_access(&f.state.db, f.admin, f.app)
@@ -113,7 +109,7 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
     )
     .await
     .unwrap();
-    let (_, page, _) = call(&router, &cookies, &path, None).await;
+    let page = get_json(&router, &cookies, &path).await;
     assert_eq!(
         page["data"]["diagnostic_tenants"][0]["id"],
         first.to_string()
@@ -144,17 +140,22 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
             .unwrap();
         integration::authorization_request(&f.state, &sid, id)
     };
-    let (_, started, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let missing = post_form(&router, &cookies, &path, &fields).await;
+    assert_eq!(missing["error"], "integration_tenant_selection_required");
+    let first_id = first.to_string();
+    fields.push(("tenant_id", &first_id));
+    let started = post_form(&router, &cookies, &path, &fields).await;
+    fields.pop();
     let tab = request(started["redirect"].as_str().unwrap())
         .await
         .unwrap();
     assert_eq!(tab.tenant_id, Some(first));
     let second = organization(&f).await;
-    let (_, ambiguous, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let ambiguous = post_form(&router, &cookies, &path, &fields).await;
     assert_eq!(ambiguous["error"], "integration_tenant_selection_required");
     let hidden = Uuid::now_v7().to_string();
     fields.push(("tenant_id", &hidden));
-    let (_, unavailable, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let unavailable = post_form(&router, &cookies, &path, &fields).await;
     assert_eq!(
         unavailable["error"],
         "integration_tenant_selection_required"
@@ -162,7 +163,7 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
     let selected = second.to_string();
     fields.pop();
     fields.push(("tenant_id", &selected));
-    let (_, started, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let started = post_form(&router, &cookies, &path, &fields).await;
     let another = request(started["redirect"].as_str().unwrap())
         .await
         .unwrap();
@@ -202,35 +203,34 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
         tabs.push((tenant, target["redirect"].as_str().unwrap().to_owned()));
     }
     let (other, _, _, _) = f.login(f.user).await;
-    let (_, denied, _) = call(&router, &other, &tabs[0].1, None).await;
+    let denied = get_json(&router, &other, &tabs[0].1).await;
     assert_eq!(denied["redirect"], "/dashboard/apps");
     for (tenant, target) in tabs.into_iter().rev() {
-        let (_, page, _) = call(&router, &shared, &target, None).await;
+        let page = get_json(&router, &shared, &target).await;
         assert_eq!(page["data"]["diagnostic"], true);
-        let (_, approved, _) = call(
+        let approved = post_form(
             &router,
             &shared,
             "/sso/consent",
-            Some(&[
+            &[
                 ("csrf_token", &csrf),
                 ("action", "allow"),
                 (
                     "request_token",
                     page["data"]["request_token"].as_str().unwrap(),
                 ),
-            ]),
+            ],
         )
         .await;
         let callback = url::Url::parse(approved["redirect"].as_str().unwrap()).unwrap();
         let local = format!("{}?{}", callback.path(), callback.query().unwrap());
-        let (_, result, _) = call(&router, &shared, &local, None).await;
-        let (_, ready, _) =
-            call(&router, &shared, result["redirect"].as_str().unwrap(), None).await;
+        let result = get_json(&router, &shared, &local).await;
+        let ready = get_json(&router, &shared, result["redirect"].as_str().unwrap()).await;
         assert_eq!(ready["data"]["test_tenant_id"], tenant.to_string());
-        let (_, expired, _) = call(&router, &shared, &target, None).await;
+        let expired = get_json(&router, &shared, &target).await;
         assert_eq!(expired["redirect"], "/dashboard/apps");
     }
-    let (_, ordinary, _) = call(&router, &shared, "/sso/consent", None).await;
+    let ordinary = get_json(&router, &shared, "/sso/consent").await;
     assert_eq!(ordinary["data"]["diagnostic"], false);
     let ticket = tab.client_state.as_deref().unwrap();
     let key = user_center::cache::key::integration_test
@@ -242,7 +242,12 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
             .await
             .is_err()
     );
-    cached.binding = None;
+    let mut invalid = serde_json::to_value(&cached).unwrap();
+    invalid.as_object_mut().unwrap().remove("binding");
+    assert!(
+        serde_json::from_value::<user_center::cache::key::IntegrationTestValue>(invalid).is_err()
+    );
+    cached.binding.expires_at = 0;
     f.state.cache.set(key, &cached).await.unwrap();
     assert!(
         integration::flow(&f.state, ticket, &sid, f.app)
@@ -275,7 +280,7 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
             .await
             .is_err()
     );
-    let (_, started, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let started = post_form(&router, &cookies, &path, &fields).await;
     let another = request(started["redirect"].as_str().unwrap())
         .await
         .unwrap();
@@ -294,7 +299,7 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
     )
     .await
     .unwrap();
-    let (_, ready, _) = call(&router, &cookies, &target, None).await;
+    let ready = get_json(&router, &cookies, &target).await;
     let ticket = ready["data"]["test"].as_str().unwrap();
     f.sql(
         "UPDATE apps SET organization_access='restricted' WHERE id=$1",
@@ -307,26 +312,26 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
             .unwrap()
             .is_none()
     );
-    let (_, done, _) = call(
+    let done = post_form(
         &router,
         &cookies,
         &path,
-        Some(&[
+        &[
             ("csrf_token", &csrf),
             ("action", "finish"),
             ("client_id", &client),
             ("client_secret", &f.secret),
             ("test", ticket),
-        ]),
+        ],
     )
     .await;
     assert_eq!(done["data"]["test_success"], false);
     assert_eq!(done["data"]["error"], "integration_test_expired");
     f.sql("UPDATE apps SET system=true,tenant_mode='personal',organization_auto_access=false WHERE id=$1",vec![f.app.into()]).await;
-    let (_, invalid, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let invalid = post_form(&router, &cookies, &path, &fields).await;
     assert_eq!(invalid["error"], "integration_tenant_selection_required");
     fields.pop();
-    let (_, started, _) = call(&router, &cookies, &path, Some(&fields)).await;
+    let started = post_form(&router, &cookies, &path, &fields).await;
     assert!(
         request(started["redirect"].as_str().unwrap())
             .await
@@ -350,7 +355,7 @@ async fn diagnostics_require_an_existing_unambiguous_workspace() {
         database::client_session(&f.state.db, f.admin, f.app, f.client, other, None).await;
     roundtrip(&f, &cookies, &csrf, None).await;
     assert_eq!(
-        user_center::service::app_session::sso_for_client(
+        user_center::service::oauth2::app_session::sso_for_client(
             &f.state.db,
             business,
             f.admin,

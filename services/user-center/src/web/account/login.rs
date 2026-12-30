@@ -122,10 +122,9 @@ async fn render(
 ) -> Response {
     let flow = (redirect == "/sso/register").then(|| register::flow_binding(state, &jar));
     let providers = if let Some(user_id) = recovery_user {
-        crate::service::provider::bound_oidc(user_id)
-            .all(&state.db)
+        utility::primary_methods(state, user_id)
             .await
-            .map(|providers| providers.into_iter().map(Into::into).collect())
+            .map(|(_, providers)| providers)
     } else {
         let request = if flow.is_some() {
             match register::registration_request(state, &jar).await {

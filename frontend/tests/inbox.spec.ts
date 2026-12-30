@@ -1,3 +1,4 @@
+import { setVisibility, waitForPost } from "./requests";
 import { expect, test, type Page } from "@playwright/test";
 
 const path = "/account/messages";
@@ -5,6 +6,7 @@ const id = "01900000-0000-7000-8000-000000000001";
 const invitation = "01900000-0000-7000-8000-000000000002";
 const layout = {
   user_username: "member",
+  inbox_scope: "member",
   user_name: "Reader",
   user_avatar_url: "",
   can_access_dashboard: false,
@@ -69,7 +71,9 @@ test("failed read leaves explicit route to the exact invitation and filtered inb
       });
     return route.fulfill({
       json:
-        url.pathname === path ? box : { code: 0, data: { unread_count: 1 } },
+        url.pathname === path
+          ? box
+          : { code: 0, data: { inbox_scope: "member", unread_count: 1 } },
     });
   });
   await page.goto(path + "?unread=true");
@@ -101,6 +105,9 @@ test("a cached list cannot substitute a different invitation; a switched account
             layout,
             csrf_token: "csrf",
             applications: [],
+            target_id: invitation,
+            progress: null,
+            history: null,
             invitations: [{ id, tenant_name: "Wrong team", status: "pending" }],
           },
         },
@@ -112,19 +119,23 @@ test("a cached list cannot substitute a different invitation; a switched account
               ...box,
               data: {
                 ...box.data,
-                layout: { ...layout, user_username: "other" },
+                layout: {
+                  ...layout,
+                  user_username: "other",
+                  inbox_scope: "other",
+                },
                 csrf_token: "other",
                 rows: [],
               },
             }
           : box,
       });
-    return route.fulfill({ json: { code: 0, data: { unread_count: 1 } } });
+    return route.fulfill({
+      json: { code: 0, data: { inbox_scope: "member", unread_count: 1 } },
+    });
   });
   await page.goto("/account/requests?invitation=" + invitation);
-  await expect(
-    page.getByText("请刷新页面或升级服务后定位原记录。"),
-  ).toBeVisible();
+  await expect(page.getByText("原记录已失效或不可见。")).toBeVisible();
   await expect(page.getByRole("button", { name: "接受邀请" })).toHaveCount(0);
   await page.goto(path);
   await page.getByRole("button", { name: "查看", exact: true }).click();
@@ -149,7 +160,9 @@ test("a slow read cannot override a newer folder navigation", async ({
       return route.fulfill({ json: { code: 0 } });
     }
     if (request.url().endsWith("/summary"))
-      return route.fulfill({ json: { code: 0, data: { unread_count: 1 } } });
+      return route.fulfill({
+        json: { code: 0, data: { inbox_scope: "member", unread_count: 1 } },
+      });
     if (request.url().endsWith("?archived=true")) {
       await archive.promise;
       return route.fulfill({
@@ -160,7 +173,7 @@ test("a slow read cannot override a newer folder navigation", async ({
   });
   await page.goto(path + "?unread=true");
   const view = page.getByRole("button", { name: "查看", exact: true });
-  const posted = page.waitForRequest((req) => req.method() === "POST");
+  const posted = waitForPost(page);
   await view.click();
   await posted;
   const loading = page.waitForRequest("**/account/messages?archived=true");
@@ -179,36 +192,39 @@ test("a slow read cannot override a newer folder navigation", async ({
 test("hidden tabs stop polling and resume once visible", async ({ page }) => {
   await page.clock.install();
   let count = 0;
+  let pageReads = 0;
   await page.route("**/account/messages**", async (route) => {
     if (!route.request().headers().accept?.includes("application/json"))
       return route.continue();
-    if (!route.request().url().endsWith("/summary"))
+    if (!route.request().url().endsWith("/summary")) {
+      pageReads++;
       return route.fulfill({ json: box });
+    }
     return route.fulfill({
-      json: { code: 0, data: { unread_count: ++count } },
+      json: { code: 0, data: { inbox_scope: "member", unread_count: ++count } },
     });
   });
   await page.goto(path);
   const bell = page.locator('a[aria-label^="站内消息，"]');
   await expect(bell).toHaveAccessibleName(/1 条未读/);
-  await page.evaluate(() => {
-    Object.defineProperty(document, "visibilityState", {
-      value: "hidden",
-      configurable: true,
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
+  await setVisibility(page, "hidden");
   await page.clock.fastForward(65000);
   await focus(page);
   expect(count).toBe(1);
-  await page.evaluate(() => {
-    Object.defineProperty(document, "visibilityState", {
-      value: "visible",
-      configurable: true,
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
+  await setVisibility(page, "visible", true);
   await expect(bell).toHaveAccessibleName(/2 条未读/);
+  await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
+  expect(pageReads).toBe(2);
+  expect(count).toBe(2);
+  // A focus refresh just before the next interval replaces that poll.
+  await page.clock.fastForward(27_000);
+  await focus(page);
+  await expect(bell).toHaveAccessibleName(/3 条未读/);
+  await page.clock.fastForward(5_000);
+  expect(count).toBe(3);
+  await page.clock.fastForward(25_000);
+  await expect(bell).toHaveAccessibleName(/4 条未读/);
+  expect(count).toBe(4);
 });
 test("a cross-tab change supersedes the pending count without concurrent fetches", async ({
   page,
@@ -320,7 +336,7 @@ test("bell distinguishes temporary failure, recovery and invalid session", async
       status,
       json:
         status === 200
-          ? { code: 0, data: { unread_count: count } }
+          ? { code: 0, data: { inbox_scope: "member", unread_count: count } }
           : { error: "unavailable" },
     });
   });

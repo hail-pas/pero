@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 
-use crate::service::oauth::OAuthError as ServiceOAuthError;
+use crate::service::oauth2::oauth::OAuthError as ServiceOAuthError;
 
 #[derive(Debug)]
 pub enum OAuthError {
@@ -79,9 +79,15 @@ impl IntoResponse for OAuthError {
                 Redirect::to(&url).into_response()
             }
             OAuthError::Internal(e) => {
-                tracing::error!("OAuth internal error: {:?}", e);
+                tracing::error!(code = e.code(), "OAuth internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
             }
         }
+    }
+}
+
+impl IntoResponse for crate::service::ManagementError {
+    fn into_response(self) -> Response {
+        super::util::management_response(Err(self))
     }
 }

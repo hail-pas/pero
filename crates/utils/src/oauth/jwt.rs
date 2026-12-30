@@ -217,7 +217,7 @@ pub fn verify_password_reset_token(
 ) -> Result<PasswordResetClaims, jsonwebtoken::errors::Error> {
     let decoding_key = DecodingKey::from_secret(signing_key.as_bytes());
     let mut validation = Validation::new(Algorithm::HS256);
-    validation.iss = None;
+    validation.leeway = 0;
 
     let token_data = decode::<PasswordResetClaims>(token, &decoding_key, &validation)?;
     Ok(token_data.claims)
@@ -293,22 +293,14 @@ fn decode_rsa_claims<T: DeserializeOwned>(
     Ok(serde_json::from_value(data.claims)?)
 }
 
-pub fn decode_access_token_claims_unverified(
-    token: &str,
-) -> Result<AccessTokenClaims, jsonwebtoken::errors::Error> {
-    decode_claims_unverified(token)
-}
-
-pub fn decode_id_token_claims_unverified(
-    token: &str,
-) -> Result<IdTokenClaims, jsonwebtoken::errors::Error> {
-    decode_claims_unverified(token)
-}
-
 pub fn decode_jwt_kid(token: &str) -> Result<String, jsonwebtoken::errors::Error> {
     let header = jsonwebtoken::decode_header(token)?;
+    if header.alg != Algorithm::RS256 {
+        return Err(jsonwebtoken::errors::ErrorKind::InvalidAlgorithm.into());
+    }
     header
         .kid
+        .filter(|kid| !kid.is_empty() && !kid.contains('\0'))
         .ok_or(jsonwebtoken::errors::ErrorKind::MissingRequiredClaim("kid".into()).into())
 }
 
@@ -322,19 +314,24 @@ fn rsa_validation(issuer: &str, audience: &str) -> Validation {
     validation
 }
 
-fn decode_claims_unverified<T>(token: &str) -> Result<T, jsonwebtoken::errors::Error>
-where
-    T: DeserializeOwned,
-{
-    jsonwebtoken::decode_header(token)?;
-    let payload = token
-        .split('.')
-        .nth(1)
-        .expect("decode_header validates JWT shape before payload extraction");
+/// Read only the lookup keys. Both are untrusted until signature, issuer,
+/// audience and token purpose have been verified against local policy.
+pub fn unverified_selectors(token: &str) -> Result<(String, String), jsonwebtoken::errors::Error> {
+    use jsonwebtoken::errors::ErrorKind;
+    #[derive(Deserialize)]
+    struct Audience {
+        aud: String,
+    }
+    let kid = decode_jwt_kid(token)?;
+    let payload = token.split('.').nth(1).ok_or(ErrorKind::InvalidToken)?;
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
-        .map_err(|_| jsonwebtoken::errors::ErrorKind::InvalidToken)?;
-    Ok(serde_json::from_slice(&payload)?)
+        .map_err(|_| ErrorKind::InvalidToken)?;
+    let Audience { aud } = serde_json::from_slice(&payload)?;
+    if aud.trim().is_empty() || aud.contains('\0') {
+        return Err(ErrorKind::InvalidAudience.into());
+    }
+    Ok((kid, aud))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -383,6 +380,22 @@ mod tests {
     use super::*;
     const PRIVATE: &[u8] = include_bytes!("../../../../tests/fixtures/rsa-private.pem");
     const PUBLIC: &str = include_str!("../../../../tests/fixtures/rsa-public.pem");
+
+    #[test]
+    fn malformed_key_and_audience_selectors_are_rejected_before_lookup() {
+        let key = EncodingKey::from_rsa_pem(PRIVATE).unwrap();
+        for (kid, aud) in [
+            ("", "client"),
+            ("bad\0kid", "client"),
+            ("id", "  "),
+            ("id", "bad\0aud"),
+        ] {
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some(kid.into());
+            let token = encode(&header, &serde_json::json!({"aud":aud}), &key).unwrap();
+            assert!(unverified_selectors(&token).is_err());
+        }
+    }
 
     #[test]
     fn token_types_cannot_cross_purposes() {

@@ -13,7 +13,7 @@ use crate::guard::DatabaseGuard;
 pub struct EmptyExtras {}
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"))]
+#[serde(deny_unknown_fields, bound(deserialize = "E: Deserialize<'de>"))]
 pub struct DatabaseConfig<E: Clone + Send + Sync + 'static = EmptyExtras> {
     pub url: PgUrl,
     #[serde(default = "default_max_connections")]

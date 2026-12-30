@@ -1,7 +1,7 @@
 use crate::{
     service::{
-        device,
         monitor::{Outcome, Stage},
+        oauth2::device,
     },
     state::app::AppState,
     web::{session::extract_account, util},
@@ -41,9 +41,7 @@ pub async fn post(
     source: pero_api_axum::extractor::ClientIp,
     Form(form): Form<Action>,
 ) -> Response {
-    if let Some(r) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &s) {
-        return r;
-    }
+    util::require_csrf!(s, jar, form);
     let failure = |outcome| {
         if form.is_decision() {
             s.monitor.record(Stage::Device, outcome);

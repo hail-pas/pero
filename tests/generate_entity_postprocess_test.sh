@@ -2,15 +2,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SERVICE="__entity_postprocess_test"
-SERVICE_DIR="${REPO_ROOT}/services/${SERVICE}"
-DB_DIR="${SERVICE_DIR}/src/db"
+SERVICE="test-entity"
+TEMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEMP_ROOT"' EXIT
+cd "$TEMP_ROOT"
+DB_DIR="services/${SERVICE}/src/db"
 ENTITY_DIR="${DB_DIR}/entity"
-
-cleanup() {
-    rm -rf "$SERVICE_DIR"
-}
-trap cleanup EXIT
 
 fail() {
     echo "FAIL: $*" >&2
@@ -33,7 +30,6 @@ assert_not_contains() {
     fi
 }
 
-cleanup
 mkdir -p "$ENTITY_DIR"
 
 cat >"${ENTITY_DIR}/login_events.rs" <<'RS'
@@ -88,6 +84,10 @@ cat >"${ENTITY_DIR}/oauth_clients.rs" <<'RS'
 pub struct Model {
     pub secret_hash: Option<String>,
     pub previous_secret_hash: Option<String>,
+    pub password_hash: Option<String>,
+    pub token_hash: String,
+    pub payload_enc: Vec<u8>,
+    pub nonce: String,
 }
 RS
 
@@ -98,7 +98,20 @@ pub mod sea_orm_active_enums;
 pub mod users;
 RS
 
+mkdir scripts
+cp "$REPO_ROOT/scripts/generate-entity.sh" scripts/
+cat >sea-orm-cli <<'SH'
+#!/usr/bin/env bash
+set -eu
+[[ "$DATABASE_URL" = postgres://test-only/example ]]
+[[ "$*" != *"$DATABASE_URL"* ]]
+SH
+chmod +x sea-orm-cli
+PATH="$PWD:$PATH" DATABASE_URL=postgres://test-only/example \
+    make -f "$REPO_ROOT/Makefile" entity SERVICE="$SERVICE"
+cp "$ENTITY_DIR/oauth_clients.rs" original.rs
 "${REPO_ROOT}/scripts/generate-entity.sh" --postprocess-only "$SERVICE"
+cmp original.rs "$ENTITY_DIR/oauth_clients.rs"
 
 assert_contains "${ENTITY_DIR}/login_events.rs" "use super::super::enums::LoginEventType;"
 assert_contains "${ENTITY_DIR}/login_events.rs" "use ipnetwork::IpNetwork;"
@@ -108,7 +121,7 @@ assert_not_contains "${ENTITY_DIR}/login_events.rs" "select_as = \"text\""
 assert_contains "${ENTITY_DIR}/users.rs" "column_type = \"custom(\\\"citext\\\")\""
 assert_not_contains "${ENTITY_DIR}/users.rs" "ignore,"
 
-for field in secret_hash previous_secret_hash; do
+for field in secret_hash previous_secret_hash password_hash token_hash payload_enc nonce; do
     awk -v field="pub ${field}:" '
         index($0, field) && previous ~ /serde\(skip_serializing\)/ { found=1 }
         { previous=$0 }

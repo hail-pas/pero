@@ -20,7 +20,7 @@ bash scripts/build-docker-image.sh
 
 ### [package-production-config.sh](package-production-config.sh)
 
-首次部署、清空重部署或重新安装生产配置时使用。默认从 `local/deploy/pero/config/` 读取 `production.toml`、`bootstrap.toml`、`keys/private.pem` 和 `keys/public.pem`。将源码的 `default.toml` 和同步后的生产配置一并归档，生成 `deploy/pero-config.tar.gz` 和对应的 `.sha256`。
+首次部署、清空重部署或重新安装生产配置时使用。默认从 `local/deploy/pero/config/` 读取 `production.toml`、`bootstrap.toml`、`keys/private.pem` 和 `keys/public.pem`。将源码的 `default.toml` 和原样保留的私有配置分别归档，生成 `deploy/pero-config.tar.gz` 和对应的 `.sha256`。
 
 ```bash
 bash scripts/package-production-config.sh
@@ -29,18 +29,7 @@ bash scripts/package-production-config.sh --config-dir /path/to/private/config
 
 需要 Python 3.11+、tar 和 shasum。默认解释器是 `python3`，可通过 `PERO_PYTHON` 指定。归档包含数据库凭据和私钥，权限为 `0600`，应通过 SSH 传输并保存在受限目录。配置字段见 [user-center 配置指南](../services/user-center/config/README.md)。
 
-### [sync-deploy-config.py](sync-deploy-config.py)
-
-供配置打包脚本调用。按当前 `default.toml` 的字段生成配置，保留仍受支持的生产覆盖项和已知可选字段，补充缺省值并移除已废弃的未知字段。解析并验证生成的 TOML 后，通过临时文件原子写入指定输出，文件权限为 `0600`。
-
-```bash
-python3 scripts/sync-deploy-config.py \
-  --defaults services/user-center/config/default.toml \
-  --previous /path/to/private/production.toml \
-  --output /path/to/private/production.next.toml
-```
-
-需要 Python 3.11+。单独调用时，可先写到新文件，核对结果后再替换运行配置。
+打包脚本只检查 TOML、生产配置分区和默认模板中已有字段的基本类型。字段合并和完整校验由服务端执行。配置校验失败时保留上一次打包结果。
 
 ## 本地开发与数据库维护
 
@@ -69,10 +58,6 @@ DATABASE_URL='postgres://USER@127.0.0.1:5432/pero_dev' bash scripts/migrate.sh
 ```
 
 迁移历史和恢复流程见 [数据库迁移指南](../docs/database-migrations.md)。
-
-### [restore-inbox-visibility.sql](restore-inbox-visibility.sql)
-
-用于迁移 004 及以后版本的跨集群逻辑恢复。在隔离副本停写期间校正消息可见性的事务号。执行条件和验证方法见[跨集群逻辑恢复](../docs/database-migrations.md#跨集群逻辑恢复)。
 
 ### [generate-entity.sh](generate-entity.sh)
 

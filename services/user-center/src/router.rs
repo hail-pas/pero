@@ -31,10 +31,21 @@ pub fn build(state: AppState) -> Router {
 
     Router::new()
         .nest("/api", api::routes())
+        .route(
+            "/.well-known/openid-configuration",
+            get(web::open::openid_configuration),
+        )
+        // A client allowed to call the API must not read browser sessions or CSRF tokens.
+        .layer(cors)
         .merge(web::routes(state.clone()))
         .route("/health", get(api::health::health))
         .route("/ready", get(api::health::ready))
-        .nest_service("/static", ServeDir::new(static_dir.clone()))
+        .nest_service(
+            "/static",
+            ServeDir::new(static_dir.clone())
+                .precompressed_br()
+                .precompressed_gzip(),
+        )
         .fallback(web::not_found)
         .layer(axum::middleware::from_fn(move |req, next| {
             let directory = static_dir.clone();
@@ -44,7 +55,6 @@ pub fn build(state: AppState) -> Router {
             pero_api_axum::headers::security_headers,
         ))
         .layer(tracing)
-        .layer(cors)
         .layer(propagate_req_id)
         .layer(set_req_id)
         .layer(body_limit)

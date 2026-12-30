@@ -1,8 +1,33 @@
 import react from "@vitejs/plugin-react";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import { defineConfig } from "vite";
 export default defineConfig(({ command }) => ({
   base: command === "build" ? "/static/" : "/",
-  plugins: [react()],
+  resolve: { tsconfigPaths: true },
+  plugins: [
+    react(),
+    {
+      name: "precompress-assets",
+      apply: "build",
+      writeBundle({ dir }, files) {
+        if (!dir) return;
+        for (const name of Object.keys(files)) {
+          if (!/\.(js|css|svg)$/.test(name)) continue;
+          const path = join(dir, name);
+          const bytes = readFileSync(path);
+          writeFileSync(
+            path + ".br",
+            brotliCompressSync(bytes, {
+              params: { [constants.BROTLI_PARAM_QUALITY]: 7 },
+            }),
+          );
+          writeFileSync(path + ".gz", gzipSync(bytes));
+        }
+      },
+    },
+  ],
   build: {
     outDir: "dist",
     emptyOutDir: true,
@@ -14,8 +39,27 @@ export default defineConfig(({ command }) => ({
               name: "react",
               test: /node_modules\/(react|react-dom|react-router)(\/|$)/,
             },
-            { name: "mui", test: /node_modules\/@mui\// },
-            { name: "phone", test: /node_modules\/libphonenumber-js\// },
+            // Shared by lazy routes, but neither is used by home or sign-in.
+            // Leave common MUI dependencies in the main vendor chunk.
+            {
+              name: "lists",
+              test: /\/src\/components\/(data-list|pagination)\.|\/node_modules\/@mui\/material\/(Pagination|PaginationItem|usePagination|Table\w*)\//,
+              priority: 10,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "pickers",
+              test: /\/src\/components\/user-picker\.|\/node_modules\/@mui\/material\/(Autocomplete|useAutocomplete)\//,
+              priority: 10,
+              includeDependenciesRecursively: false,
+            },
+            { name: "mui", test: /node_modules\/@mui\//, minShareCount: 2 },
+            // Keep frequently shared helpers together while page modules load on demand.
+            {
+              name: "shared",
+              test: /\/src\/(api|components|i18n|shared)\//,
+              minShareCount: 2,
+            },
           ],
         },
       },
@@ -86,7 +130,9 @@ export default defineConfig(({ command }) => ({
               /^\/dashboard\/apps\/[^/]+\/(members|integration|portal)$/.test(
                 pathname,
               ) ||
-              /^\/dashboard\/users\/[^/]+\/security$/.test(pathname) ||
+              /^\/dashboard\/users\/[^/]+\/(security|lifecycle)$/.test(
+                pathname,
+              ) ||
               /^\/dashboard\/audit\/[^/]+$/.test(pathname) ||
               /^\/(?:account|dashboard)\/tenants(?:\/[^/]+)?$/.test(pathname) ||
               /^\/dashboard(?:\/(?:apps|users|providers|groups)(?:\/[^/]+(?:\/edit)?)?)?$/.test(

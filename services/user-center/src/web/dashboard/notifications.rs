@@ -1,27 +1,29 @@
+use crate::{
+    service::{
+        administration::permissions,
+        messaging::{
+            delivery::{Filter, Queue, Summary},
+            notify, resync,
+        },
+    },
+    state::app::AppState,
+    web::{navigation::UserLayout, util},
+};
 use axum::{
     Form,
     extract::{Path, Query, State},
     response::Response,
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{DbBackend, FromQueryResult, Statement};
+use sea_orm::FromQueryResult;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::guard::{AdminContext, AdminPage};
-use crate::{
-    service::{
-        delivery::{Event, Filter, Queue, Summary},
-        resync,
-    },
-    state::app::AppState,
-    web::util,
-};
+use super::guard::AdminContext;
 
 #[derive(Default, Deserialize)]
 pub struct ListQuery {
     page: Option<u64>,
-    include_history: Option<bool>,
     #[serde(default)]
     status: String,
 }
@@ -47,12 +49,9 @@ struct Count {
 }
 #[derive(Serialize)]
 struct NotificationListView {
-    layout: super::dto::DashboardLayout,
+    layout: UserLayout,
     csrf_token: String,
     rows: Vec<DeliveryRow>,
-    logout_rows: Vec<Event>,
-    sync_rows: Vec<Event>,
-    delivery_governance: bool,
     page: u64,
     total_pages: u64,
     enabled: bool,
@@ -65,69 +64,61 @@ pub async fn list(
     admin: AdminContext,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    if !matches!(
-        query.status.as_str(),
-        "" | "queued" | "retrying" | "delivered" | "expired" | "cancelled"
-    ) {
-        return pero_api_axum::json_error("invalid_request");
-    }
-    let super_admin = admin.access.super_admin;
+    // Use fixed predicates so that both the count and the ordered page can
+    // use the status index even when PostgreSQL reuses a generic plan.
+    let filter = match query.status.as_str() {
+        "" => "",
+        "queued" => "WHERE d.status='queued'",
+        "retrying" => "WHERE d.status='retrying'",
+        "delivered" => "WHERE d.status='delivered'",
+        "expired" => "WHERE d.status='expired'",
+        "cancelled" => "WHERE d.status='cancelled'",
+        _ => return pero_api_axum::json_error("invalid_request"),
+    };
     let can_retry = admin
         .access
-        .can_global(crate::service::permissions::Permission::NotificationsRetry);
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-    } = AdminPage::new(&state, jar, admin);
+        .can_global(permissions::Permission::NotificationsRetry);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     let page = crate::config::page_number(query.page);
     let size = crate::config::DASHBOARD_PAGE_SIZE;
-    let result = async {
-        let summary=crate::service::notify::summary(&state.db).await?;
-        let count = Count::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-            "SELECT count(*) AS total FROM notification_deliveries WHERE ($1='' OR status=$1)",[query.status.clone().into()])).one(&state.db).await?.expect("aggregate row");
-        let rows = DeliveryRow::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-            "SELECT d.*,COALESCE(o.attempts>0 AND o.expires_at>now() AND o.next_attempt_at>now() AND (o.leased_until IS NULL OR o.leased_until<=now()),false) AS can_retry FROM notification_deliveries d LEFT JOIN notification_outbox o ON o.id=d.id WHERE ($1='' OR d.status=$1) ORDER BY d.created_at DESC,d.id DESC LIMIT $2 OFFSET $3",
-            [query.status.into(),(size as i64).into(),((page-1)*size).into()])).all(&state.db).await?;
-        Ok::<_,sea_orm::DbErr>((summary,count.total,rows))
-    }.await;
-    // Older dashboards consume these rows directly. The paged dashboard opts out.
-    let (logout_rows, sync_rows) = if super_admin && query.include_history.unwrap_or(true) {
-        match tokio::try_join!(
-            Queue::Logout.recent(&state.db),
-            Queue::Sync.recent(&state.db)
-        ) {
-            Ok(rows) => rows,
-            Err(error) => return util::management_response(Err(error)),
-        }
-    } else {
-        (Vec::new(), Vec::new())
+    let count = Count::find_by_statement(crate::db::pg(
+        format!("SELECT count(*) AS total FROM notification_deliveries d {filter}"),
+        [],
+    ));
+    let rows = DeliveryRow::find_by_statement(crate::db::pg(
+        format!(
+            "SELECT d.*,COALESCE(o.attempts>0 AND o.expires_at>now() AND o.next_attempt_at>now()
+                    AND (o.leased_until IS NULL OR o.leased_until<=now()),false) AS can_retry
+                 FROM notification_deliveries d LEFT JOIN notification_outbox o ON o.id=d.id
+                 {filter} ORDER BY d.created_at DESC,d.id DESC LIMIT $1 OFFSET $2"
+        ),
+        [(size as i64).into(), (((page - 1) * size) as i64).into()],
+    ));
+    let (summary, total, mut rows) = match tokio::try_join!(
+        notify::summary(&state.db),
+        count.one(&state.db),
+        rows.all(&state.db)
+    ) {
+        Ok((summary, count, rows)) => (summary, count.expect("aggregate row").total, rows),
+        Err(error) => return util::dependency_error(error),
     };
-    match result {
-        Ok((summary, total, mut rows)) => {
-            for row in &mut rows {
-                row.can_retry &= can_retry;
-            }
-            util::view_response(
-                "NotificationListView",
-                NotificationListView {
-                    layout,
-                    csrf_token,
-                    rows,
-                    logout_rows,
-                    sync_rows,
-                    delivery_governance: super_admin,
-                    page,
-                    total_pages: (total as u64).div_ceil(size),
-                    enabled: (state.config.notification.available("email")
-                        || state.config.notification.available("phone")),
-                    summary,
-                },
-                jar,
-            )
-        }
-        Err(error) => util::dependency_error(error),
+    for row in &mut rows {
+        row.can_retry &= can_retry;
     }
+    util::view_response(
+        "NotificationListView",
+        NotificationListView {
+            layout,
+            csrf_token,
+            rows,
+            page,
+            total_pages: (total as u64).div_ceil(size),
+            enabled: (state.config.notification.available("email")
+                || state.config.notification.available("phone")),
+            summary,
+        },
+        jar,
+    )
 }
 
 pub async fn retry(
@@ -137,10 +128,8 @@ pub async fn retry(
     Path(id): Path<Uuid>,
     Form(form): Form<util::CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    util::management_response(crate::service::notify::retry(&state, &admin.actor(&state), id).await)
+    util::require_csrf!(state, jar, form);
+    util::management_response(notify::retry(&state, &admin.actor(&state), id).await)
 }
 
 pub async fn retry_logout(
@@ -150,12 +139,10 @@ pub async fn retry_logout(
     Path(id): Path<Uuid>,
     Form(form): Form<util::CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(
         Queue::Logout
-            .retry(&state.db, &admin.actor(&state), id)
+            .retry(&state.db, &admin.actor(&state), id, None)
             .await,
     )
 }
@@ -167,10 +154,12 @@ pub async fn retry_account_sync(
     Path(id): Path<Uuid>,
     Form(form): Form<util::CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    util::management_response(Queue::Sync.retry(&state.db, &admin.actor(&state), id).await)
+    util::require_csrf!(state, jar, form);
+    util::management_response(
+        Queue::Sync
+            .retry(&state.db, &admin.actor(&state), id, None)
+            .await,
+    )
 }
 
 fn json<T: Serialize>(result: Result<T, crate::service::ManagementError>) -> Response {
@@ -181,12 +170,44 @@ fn json<T: Serialize>(result: Result<T, crate::service::ManagementError>) -> Res
     }
 }
 
+pub(crate) async fn by_app(
+    admin: AdminContext,
+    State(state): State<AppState>,
+    Path((app, queue)): Path<(Uuid, Queue)>,
+    Query(filter): Query<Filter>,
+) -> Response {
+    let can_retry = admin
+        .access
+        .can_app(app, permissions::Permission::DeliveriesRetry);
+    json(
+        queue
+            .page(&state.db, filter, Some(app))
+            .await
+            .map(|page| page.for_operator(can_retry)),
+    )
+}
+
+pub(crate) async fn retry_for_app(
+    admin: AdminContext,
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((app, queue, event)): Path<(Uuid, Queue, Uuid)>,
+    Form(form): Form<util::CsrfOnly>,
+) -> Response {
+    util::require_csrf!(state, jar, form);
+    util::management_response(
+        queue
+            .retry(&state.db, &admin.actor(&state), event, Some(app))
+            .await,
+    )
+}
+
 pub async fn logouts(State(state): State<AppState>, Query(filter): Query<Filter>) -> Response {
-    json(Queue::Logout.page(&state.db, filter).await)
+    json(Queue::Logout.page(&state.db, filter, None).await)
 }
 
 pub async fn syncs(State(state): State<AppState>, Query(filter): Query<Filter>) -> Response {
-    json(Queue::Sync.page(&state.db, filter).await)
+    json(Queue::Sync.page(&state.db, filter, None).await)
 }
 
 #[derive(Deserialize)]
@@ -214,9 +235,7 @@ pub async fn resync(
     Path(client): Path<Uuid>,
     Form(form): Form<ResyncForm>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     let result = resync::request(
         &state.db,
         &admin.actor(&state),

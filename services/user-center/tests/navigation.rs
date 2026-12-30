@@ -8,7 +8,6 @@ use axum::{
 };
 use sea_orm::ConnectionTrait;
 use tower::ServiceExt;
-use user_center::{config::AppConfig, service::security as sec, state::app::AppState};
 use uuid::Uuid;
 
 async fn get(app: &Router, token: &str, path: &str) -> (StatusCode, serde_json::Value) {
@@ -33,25 +32,11 @@ async fn get(app: &Router, token: &str, path: &str) -> (StatusCode, serde_json::
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn navigation_and_dashboard_share_live_administrator_entitlement() {
     let fixture = database::DatabaseFixture::new().await;
-    let config: AppConfig = serde_json::from_value(serde_json::json!({
-        "database": {"url": fixture.url, "encrypt_key": "navigation-test-key", "min_connections": 1},
-        "redis": {"url": std::env::var("PERO_TEST_REDIS_URL").unwrap()},
-        "sso": {"cookie_signing_secret": "navigation-test-signing-secret-long-enough"}
-    })).unwrap();
-    let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap();
-    let http =
-        pero_http_client_reqwest::ReqwestHttpClient::from_config(&config.http_config).unwrap();
-    let state = AppState::new(config, db.clone(), cache, http);
+    let (db, guard, mut state) = fixture.start().await;
+    std::sync::Arc::make_mut(&mut state.config)
+        .frontend
+        .static_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../frontend").into();
     let app = user_center::router::build(state.clone());
-    let direct = Router::new()
-        .route("/", axum::routing::get(user_center::web::home::home))
-        .route(
-            "/account/messages/summary",
-            axum::routing::get(user_center::web::account::inbox::summary),
-        )
-        .with_state(state.clone());
     let (status, value) = get(&app, "", "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(value["data"]["layout"].is_null());
@@ -63,35 +48,28 @@ async fn navigation_and_dashboard_share_live_administrator_entitlement() {
         ("member", None, false),
     ] {
         let user = Uuid::now_v7();
-        sec::execute(
+        database::sql(
             &db,
             "INSERT INTO users(id,username) VALUES($1,$2)",
             vec![user.into(), username.into()],
         )
-        .await
-        .unwrap();
+        .await;
         if let Some(role) = role {
-            sec::execute(
+            database::sql(
                 &db,
                 "INSERT INTO admin_roles(user_id,role) VALUES($1,$2)",
                 vec![user.into(), role.into()],
             )
-            .await
-            .unwrap();
+            .await;
         }
-        let (token, session) = state
-            .session_service()
-            .create(user, None, None, None, None)
-            .await
-            .unwrap();
-        sec::execute(&db, "INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')),true)", vec![user.into()]).await.unwrap();
-        sec::execute(
+        let (token, session) = database::create_session(&state, user).await;
+        database::sql(&db, "INSERT INTO user_mfa(user_id,secret_enc,enabled) VALUES($1,pgp_sym_encrypt('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')),true)", vec![user.into()]).await;
+        database::sql(
             &db,
             "UPDATE sso_sessions SET mfa_verified_at=now() WHERE id=$1",
             vec![session.into()],
         )
-        .await
-        .unwrap();
+        .await;
         for path in ["/", "/account/profile", "/account/security"] {
             let (status, value) = get(&app, &token, path).await;
             assert_eq!(status, StatusCode::OK, "{username} {path}: {value}");
@@ -112,35 +90,30 @@ async fn navigation_and_dashboard_share_live_administrator_entitlement() {
         if allowed {
             assert_eq!(value["data"]["layout"]["can_access_dashboard"], true);
             // MFA remains mandatory for both administrator roles.
-            sec::execute(
+            database::sql(
                 &db,
                 "UPDATE user_mfa SET enabled=false WHERE user_id=$1",
                 vec![user.into()],
             )
-            .await
-            .unwrap();
+            .await;
             let (_, challenge) = get(&app, &token, "/dashboard/apps").await;
             assert_eq!(
                 challenge["redirect"],
                 "/account/security?redirect=%2Fdashboard%2Fapps"
             );
-            sec::execute(
+            database::sql(
                 &db,
                 "UPDATE user_mfa SET enabled=true WHERE user_id=$1",
                 vec![user.into()],
             )
-            .await
-            .unwrap();
+            .await;
         }
         if username == "admin" {
             admin_token = token;
         } else if username == "member" {
-            for path in ["/", "/account/messages/summary"] {
-                assert_eq!(
-                    get(&app, &token, path).await,
-                    get(&direct, &token, path).await
-                );
-            }
+            let (status, summary) = get(&app, &token, "/account/messages/summary").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(summary["data"]["unread_count"], 0);
         }
     }
 
@@ -180,5 +153,25 @@ async fn navigation_and_dashboard_share_live_administrator_entitlement() {
         );
     }
     guard.shutdown().await;
+    // A document request only serves index.html. The follow-up data request
+    // must still validate the same cookie, even for a previously active user.
+    let html = app
+        .clone()
+        .oneshot(
+            Request::get("/dashboard/apps")
+                .header("accept", "text/html")
+                .header("cookie", format!("pero_sso={admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html.status(), StatusCode::OK);
+    assert_eq!(html.headers()["cache-control"], "no-store");
+    assert_eq!(html.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        get(&app, &admin_token, "/dashboard/apps").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     fixture.cleanup().await;
 }

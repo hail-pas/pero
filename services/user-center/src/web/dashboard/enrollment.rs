@@ -1,6 +1,6 @@
-use super::guard::{AdminContext, AdminPage};
+use super::guard::AdminContext;
 use crate::{
-    service::{ManagementError, enrollment as svc},
+    service::{ManagementError, admission::enrollment as svc},
     state::app::AppState,
     web::util,
 };
@@ -34,34 +34,27 @@ pub async fn get(
     jar: CookieJar,
     admin: AdminContext,
     Query(scope): Query<svc::ListQuery>,
-) -> Response {
-    let page = AdminPage::new(&state, jar, admin);
-    let result = async {
-        let scoped = svc::policy_with_app(&state.db, scope.app).await?;
-        let list = svc::list(&state.db, &scope, None).await?;
-        Ok::<_, ManagementError>((scoped, list))
-    }
-    .await;
-    match result {
-        Ok((scoped, list)) => {
-            let mut policy = scoped.policy;
-            let inherited = scope.app.is_some() && policy.app_id.is_none();
-            policy.app_id = scope.app;
-            util::view_response(
-                "EnrollmentAdminView",
-                serde_json::json!({
-                    "layout": page.layout, "csrf_token": page.csrf_token,
-                    "policy": policy, "app_name": scoped.app_name, "inherited": inherited,
-                    "supports_personal_enrollment": scoped.supports_personal_enrollment,
-                    "can_invite": policy.invitations_open() && scoped.supports_personal_enrollment,
-                    "rows": list.rows, "page": list.page, "total_pages": list.total_pages,
-                    "pending_count": list.pending_count,
-                }),
-                page.jar,
-            )
-        }
-        Err(e) => util::management_response(Err(e)),
-    }
+) -> util::PageResult {
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    let (scoped, list) = tokio::try_join!(
+        svc::policy_with_app(&state.db, scope.app),
+        svc::list(&state.db, &scope, None)
+    )?;
+    let mut policy = scoped.policy;
+    let inherited = scope.app.is_some() && policy.app_id.is_none();
+    policy.app_id = scope.app;
+    Ok(util::view_response(
+        "EnrollmentAdminView",
+        serde_json::json!({
+            "layout": layout, "csrf_token": csrf_token,
+            "policy": policy, "app_name": scoped.app_name, "inherited": inherited,
+            "supports_personal_enrollment": scoped.supports_personal_enrollment,
+            "can_invite": policy.invitations_open() && scoped.supports_personal_enrollment,
+            "rows": list.rows, "page": list.page, "total_pages": list.total_pages,
+            "pending_count": list.pending_count,
+        }),
+        jar,
+    ))
 }
 
 pub async fn save(
@@ -70,9 +63,7 @@ pub async fn save(
     admin: AdminContext,
     Form(f): Form<PolicyForm>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     util::management_response(
         svc::save_policy(
             &state,
@@ -111,9 +102,7 @@ pub async fn invite(
     admin: AdminContext,
     Form(f): Form<Invite>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     let target = match (f.app, f.group) {
         (None, None) => svc::InvitationTarget::Platform,
         (Some(id), None) => svc::InvitationTarget::App(id),
@@ -147,9 +136,7 @@ pub async fn manage(
     Path(id): Path<Uuid>,
     Form(f): Form<Decision>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     activation_response(svc::manage(&state, &admin.actor(&state), id, &f.action, &f.reason).await)
 }
 

@@ -1,3 +1,16 @@
+use crate::{
+    db::entity::{
+        apps, identity_providers, login_events, oauth_clients, sso_sessions, user_consents, users,
+    },
+    service::{accounts::account_security, authentication::social, oauth2::app_session},
+    state::{app::AppState, session::SsoSession},
+    web::{
+        dashboard::guard::AdminContext,
+        navigation::UserLayout,
+        session::BrowserAccount,
+        util::{self, CsrfOnly},
+    },
+};
 use axum::{
     extract::{FromRequestParts, Path, Query, State},
     http::request::Parts,
@@ -5,27 +18,10 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QueryTrait,
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-use super::dto::AccountLayout;
-use crate::{
-    db::{
-        entity::{
-            apps, identities, identity_providers, login_events, oauth_clients, sso_sessions,
-            user_consents, users,
-        },
-        enums::IdentityKind,
-    },
-    state::{app::AppState, session::SsoSession},
-    web::{
-        dashboard::guard::AdminContext,
-        session::BrowserAccount,
-        util::{self, CsrfOnly},
-    },
-};
 
 pub struct AccountContext {
     pub session: SsoSession,
@@ -81,7 +77,7 @@ pub struct ListQuery {
 
 #[derive(Serialize)]
 pub struct AccountListView<T: Serialize> {
-    pub layout: AccountLayout,
+    pub layout: UserLayout,
     pub csrf_token: String,
     pub rows: Vec<T>,
     pub page: u64,
@@ -95,14 +91,11 @@ async fn render<T: Serialize>(
     view: &'static str,
     rows: Vec<T>,
     pagination: (u64, u64),
-) -> Response {
+) -> util::PageResult {
     let (page, total_pages) = pagination;
-    let layout = match AccountLayout::from_user(&state.db, user).await {
-        Ok(layout) => layout,
-        Err(error) => return crate::web::util::dependency_error(error),
-    };
+    let layout = UserLayout::from_user(&state.db, user).await?;
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
-    util::view_response(
+    Ok(util::view_response(
         view,
         AccountListView {
             layout,
@@ -112,17 +105,18 @@ async fn render<T: Serialize>(
             total_pages,
         },
         jar,
-    )
+    ))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub struct SessionRow {
     pub id: Uuid,
     pub ip: Option<String>,
     pub user_agent: Option<String>,
     pub current: bool,
     pub authentication_pending: bool,
-    pub app_sessions: Vec<crate::service::app_session::DeviceRow>,
+    #[sea_orm(skip)]
+    pub app_sessions: Vec<app_session::DeviceRow>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -131,31 +125,35 @@ pub struct SessionRow {
     pub expires_at: time::OffsetDateTime,
 }
 
-impl SessionRow {
-    pub fn new(s: sso_sessions::Model, current: Uuid) -> Self {
-        Self {
-            id: s.id,
-            ip: s.ip.map(|ip| ip.to_string()),
-            user_agent: s.user_agent,
-            current: s.id == current,
-            app_sessions: Vec::new(),
-            authentication_pending: s.recovery_pending
-                || s.mfa_required && s.mfa_verified_at.is_none(),
-            created_at: s.created_at,
-            last_seen_at: s.last_seen_at,
-            expires_at: s.expires_at,
-        }
-    }
-}
-
 pub(crate) async fn session_rows(
     state: &AppState,
     user: Uuid,
-    sessions: Vec<sso_sessions::Model>,
     current: Uuid,
-) -> Result<Vec<SessionRow>, sea_orm::DbErr> {
-    let ids = sessions.iter().map(|s| s.id).collect();
-    let devices = crate::service::app_session::devices(&state.db, user, ids).await?;
+    page: u64,
+) -> Result<(Vec<SessionRow>, u64), sea_orm::DbErr> {
+    use sso_sessions::Column as C;
+    let query = crate::db::helper::session::listed_for_user(
+        user,
+        state.config.sso.session_idle_ttl_seconds,
+    )
+    .select_only()
+    .columns([
+        C::Id,
+        C::UserAgent,
+        C::CreatedAt,
+        C::LastSeenAt,
+        C::ExpiresAt,
+    ])
+    .expr_as(Expr::cust("sso_sessions.ip::text"), "ip")
+    .expr_as(C::Id.eq(current), "current")
+    .expr_as(
+        Expr::cust("recovery_pending OR (mfa_required AND mfa_verified_at IS NULL)"),
+        "authentication_pending",
+    )
+    .into_model::<SessionRow>();
+    let (mut rows, total) = crate::db::page(&state.db, query, page).await?;
+    let ids = rows.iter().map(|s| s.id).collect();
+    let devices = app_session::devices(&state.db, user, ids).await?;
     let mut grouped = std::collections::HashMap::<Uuid, Vec<_>>::new();
     for device in devices {
         grouped
@@ -163,14 +161,10 @@ pub(crate) async fn session_rows(
             .or_default()
             .push(device);
     }
-    Ok(sessions
-        .into_iter()
-        .map(|s| {
-            let mut row = SessionRow::new(s, current);
-            row.app_sessions = grouped.remove(&row.id).unwrap_or_default();
-            row
-        })
-        .collect())
+    for row in &mut rows {
+        row.app_sessions = grouped.remove(&row.id).unwrap_or_default();
+    }
+    Ok((rows, total))
 }
 
 pub async fn sessions(
@@ -178,28 +172,10 @@ pub async fn sessions(
     jar: CookieJar,
     account: AccountContext,
     Query(query): Query<ListQuery>,
-) -> Response {
+) -> util::PageResult {
     let page = crate::config::page_number(query.page);
-    let paginator = crate::db::helper::session::listed_for_user(
-        account.user.id,
-        state.config.sso.session_idle_ttl_seconds,
-    )
-    .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
-    let result = async {
-        Ok::<_, sea_orm::DbErr>((
-            paginator.fetch_page(page - 1).await?,
-            paginator.num_pages().await?,
-        ))
-    }
-    .await;
-    let (rows, total_pages) = match result {
-        Ok(value) => value,
-        Err(error) => return util::dependency_error(error),
-    };
-    let rows = match session_rows(&state, account.user.id, rows, account.session.id).await {
-        Ok(rows) => rows,
-        Err(error) => return util::dependency_error(error),
-    };
+    let (rows, total_pages) =
+        session_rows(&state, account.user.id, account.session.id, page).await?;
     render(
         &state,
         jar,
@@ -225,9 +201,7 @@ pub async fn revoke_sessions(
     account: AccountContext,
     axum::Form(form): axum::Form<RevokeSessionsForm>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     if matches!(form.scope.as_str(), "app" | "app_others") {
         let (device, app) = if form.scope == "app" {
             (form.session_id, None)
@@ -235,7 +209,7 @@ pub async fn revoke_sessions(
             (None, form.app_id)
         };
         return util::management_response(
-            crate::service::account_security::revoke_account_app_sessions(
+            account_security::revoke_account_app_sessions(
                 &state.db,
                 &account.session,
                 &state.config.sso,
@@ -260,7 +234,7 @@ pub async fn revoke_sessions(
         "all" => (Condition::all(), true),
         _ => return pero_api_axum::json_error("invalid_request"),
     };
-    let result = crate::service::account_security::revoke_account_sessions(
+    let result = account_security::revoke_account_sessions(
         &state.db,
         &account.session,
         &state.config.sso,
@@ -284,7 +258,7 @@ pub async fn revoke_sessions(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub struct ActivityRow {
     pub id: Uuid,
     pub user_id: Option<Uuid>,
@@ -302,7 +276,7 @@ pub async fn activity(
     jar: CookieJar,
     account: AccountContext,
     Query(query): Query<ListQuery>,
-) -> Response {
+) -> util::PageResult {
     activity_page(&state, jar, &account.user, Some(account.user.id), query).await
 }
 pub async fn admin_activity(
@@ -310,7 +284,7 @@ pub async fn admin_activity(
     jar: CookieJar,
     admin: AdminContext,
     Query(query): Query<ListQuery>,
-) -> Response {
+) -> util::PageResult {
     activity_page(&state, jar, &admin.user, query.user_id, query).await
 }
 async fn activity_page(
@@ -319,12 +293,14 @@ async fn activity_page(
     viewer: &users::Model,
     user_id: Option<Uuid>,
     query: ListQuery,
-) -> Response {
+) -> util::PageResult {
     let page = crate::config::page_number(query.page);
     if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
-        return pero_api_axum::json_error("invalid_request");
+        return Err(crate::service::ManagementError::Invalid("invalid_request"));
     }
-    let mut select = login_events::Entity::find();
+    let mut select = login_events::Entity::find()
+        .left_join(users::Entity)
+        .left_join(identity_providers::Entity);
     if let Some(ip) = query.ip {
         select = select.filter(login_events::Column::Ip.eq(ip));
     }
@@ -338,16 +314,7 @@ async fn activity_page(
         select = select.filter(login_events::Column::CreatedAt.lte(to));
     }
     if !query.q.is_empty() {
-        use sea_orm::QuerySelect;
-        select = select.filter(
-            login_events::Column::UserId.in_subquery(
-                users::Entity::find()
-                    .select_only()
-                    .column(users::Column::Id)
-                    .filter(users::Column::Username.contains(&query.q))
-                    .into_query(),
-            ),
-        );
+        select = select.filter(users::Column::Username.contains(&query.q));
     }
     if let Some(id) = user_id {
         select = select.filter(login_events::Column::UserId.eq(id));
@@ -355,64 +322,32 @@ async fn activity_page(
     if !query.event_type.is_empty() {
         let event = match crate::db::enums::LoginEventType::try_from_str(&query.event_type) {
             Ok(event) => event,
-            Err(_) => return pero_api_axum::json_error("invalid_request"),
+            Err(_) => return Err(crate::service::ManagementError::Invalid("invalid_request")),
         };
         select = select.filter(login_events::Column::EventType.eq(event));
     }
-    let paginator = select
+    let provider_name = "coalesce(identity_providers.name, CASE
+        WHEN login_events.detail->>'method'='passkey' THEN 'Passkey' ELSE '' END)";
+    let query = select
+        .select_only()
+        .columns([
+            login_events::Column::Id,
+            login_events::Column::UserId,
+            login_events::Column::UserAgent,
+            login_events::Column::CreatedAt,
+        ])
+        .expr_as(Expr::cust("coalesce(users.username::text,'')"), "username")
+        .expr_as(Expr::cust(provider_name), "provider_name")
+        .expr_as(Expr::cust("login_events.event_type::text"), "event_type")
+        .expr_as(Expr::cust("login_events.ip::text"), "ip")
         .order_by_desc(login_events::Column::CreatedAt)
         .order_by_desc(login_events::Column::Id)
-        .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
-    let result = async {
-        let total_pages = paginator.num_pages().await?;
-        let events = paginator.fetch_page(page - 1).await?;
-        let user_ids: Vec<_> = events.iter().filter_map(|event| event.user_id).collect();
-        let provider_ids: Vec<_> = events
-            .iter()
-            .filter_map(|event| event.provider_id)
-            .collect();
-        let users = users::Entity::find()
-            .filter(users::Column::Id.is_in(user_ids))
-            .all(&state.db)
-            .await?;
-        let providers = identity_providers::Entity::find()
-            .filter(identity_providers::Column::Id.is_in(provider_ids))
-            .all(&state.db)
-            .await?;
-        let rows = events
-            .into_iter()
-            .map(|event| ActivityRow {
-                id: event.id,
-                user_id: event.user_id,
-                username: users
-                    .iter()
-                    .find(|user| Some(user.id) == event.user_id)
-                    .map(|user| user.username.clone())
-                    .unwrap_or_default(),
-                provider_name: providers
-                    .iter()
-                    .find(|provider| Some(provider.id) == event.provider_id)
-                    .map(|provider| provider.name.clone())
-                    .or_else(|| (event.detail["method"] == "passkey").then(|| "Passkey".to_owned()))
-                    .unwrap_or_default(),
-                event_type: event.event_type.to_string(),
-                ip: event.ip.map(|ip| ip.to_string()),
-                user_agent: event.user_agent,
-                created_at: event.created_at,
-            })
-            .collect();
-        Ok::<_, sea_orm::DbErr>((rows, total_pages))
-    }
-    .await;
-    match result {
-        Ok((rows, total)) => {
-            render(state, jar, viewer, "ActivityListView", rows, (page, total)).await
-        }
-        Err(error) => util::dependency_error(error),
-    }
+        .into_model::<ActivityRow>();
+    let (rows, total) = crate::db::page(&state.db, query, page).await?;
+    render(state, jar, viewer, "ActivityListView", rows, (page, total)).await
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub struct AuthorizationRow {
     pub client_id: Uuid,
     pub client_name: String,
@@ -427,61 +362,40 @@ pub async fn authorizations(
     jar: CookieJar,
     account: AccountContext,
     Query(query): Query<ListQuery>,
-) -> Response {
+) -> util::PageResult {
+    use sea_orm::{JoinType, RelationTrait};
     let page = crate::config::page_number(query.page);
-    let paginator = user_consents::Entity::find()
+    let query = user_consents::Entity::find()
         .filter(user_consents::Column::UserId.eq(account.user.id))
+        .inner_join(oauth_clients::Entity)
+        .join(JoinType::InnerJoin, oauth_clients::Relation::Apps.def())
+        .select_only()
+        .columns([
+            user_consents::Column::ClientId,
+            user_consents::Column::Scopes,
+            user_consents::Column::GrantedAt,
+        ])
+        .expr_as(
+            Expr::cust("coalesce(oauth_clients.name,oauth_clients.identifier)"),
+            "client_name",
+        )
+        .column(oauth_clients::Column::AppId)
+        .column_as(apps::Column::Name, "app_name")
         .order_by_desc(user_consents::Column::GrantedAt)
         .order_by_asc(user_consents::Column::ClientId)
-        .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
-    let result = async {
-        let total = paginator.num_pages().await?;
-        let consents = paginator.fetch_page(page - 1).await?;
-        let clients = oauth_clients::Entity::find()
-            .filter(oauth_clients::Column::Id.is_in(consents.iter().map(|c| c.client_id)))
-            .find_also_related(apps::Entity)
-            .all(&state.db)
-            .await?;
-        let rows = consents
-            .into_iter()
-            .filter_map(|consent| {
-                let (client, Some(app)) = clients
-                    .iter()
-                    .find(|(client, _)| client.id == consent.client_id)?
-                else {
-                    return None;
-                };
-                Some(AuthorizationRow {
-                    client_id: client.id,
-                    client_name: client
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| client.identifier.clone()),
-                    app_id: app.id,
-                    app_name: app.name.clone(),
-                    scopes: consent.scopes,
-                    granted_at: consent.granted_at,
-                })
-            })
-            .collect();
-        Ok::<_, sea_orm::DbErr>((rows, total))
-    }
-    .await;
-    match result {
-        Ok((rows, total)) => {
-            render(
-                &state,
-                jar,
-                &account.user,
-                "AuthorizationListView",
-                rows,
-                (page, total),
-            )
-            .await
-        }
-        Err(error) => util::dependency_error(error),
-    }
+        .into_model::<AuthorizationRow>();
+    let (rows, total) = crate::db::page(&state.db, query, page).await?;
+    render(
+        &state,
+        jar,
+        &account.user,
+        "AuthorizationListView",
+        rows,
+        (page, total),
+    )
+    .await
 }
+
 pub async fn revoke_authorization(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -489,17 +403,10 @@ pub async fn revoke_authorization(
     Path(id): Path<Uuid>,
     axum::Form(form): axum::Form<CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(
-        crate::service::account_security::revoke_authorization(
-            &state.db,
-            &account.session,
-            &state.config.sso,
-            id,
-        )
-        .await,
+        account_security::revoke_authorization(&state.db, &account.session, &state.config.sso, id)
+            .await,
     )
 }
 
@@ -514,7 +421,7 @@ pub struct IdentityRow {
 }
 #[derive(Serialize)]
 struct IdentityListView {
-    layout: AccountLayout,
+    layout: UserLayout,
     csrf_token: String,
     rows: Vec<IdentityRow>,
     providers: Vec<super::super::sso::dto::SocialProvider>,
@@ -526,53 +433,28 @@ pub async fn identities(
     jar: CookieJar,
     account: AccountContext,
     Query(query): Query<ListQuery>,
-) -> Response {
-    let identities = match identities::Entity::find()
-        .filter(identities::Column::UserId.eq(account.user.id))
-        .filter(identities::Column::UnboundAt.is_null())
-        .order_by_asc(identities::Column::CreatedAt)
-        .find_also_related(identity_providers::Entity)
-        .all(&state.db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => return util::dependency_error(error),
-    };
-    let has_password = identities
-        .iter()
-        .any(|(id, _)| id.kind == IdentityKind::Password && id.password_hash.is_some());
-    let mut providers = match crate::web::sso::utility::find_enabled_social_providers(&state).await
-    {
-        Ok(providers) => providers,
-        Err(error) => return crate::web::util::dependency_error(error),
-    };
-    providers.retain(|provider| {
-        !identities.iter().any(|(id, p)| {
-            id.kind == IdentityKind::Oauth && p.as_ref().is_some_and(|p| p.code == provider.key)
-        })
-    });
-    let rows = identities
-        .into_iter()
-        .filter_map(|(identity, provider)| {
-            if identity.kind != IdentityKind::Oauth {
-                return None;
-            }
-            let provider = provider?;
-            Some(IdentityRow {
-                id: identity.id,
-                provider_name: provider.name,
-                provider_icon: crate::service::provider::icon_from_settings(&provider.settings),
-                enabled: provider.enabled,
-                last_login_at: identity.last_login_at,
-            })
-        })
-        .collect();
-    let layout = match AccountLayout::from_user(&state.db, &account.user).await {
-        Ok(layout) => layout,
-        Err(error) => return crate::web::util::dependency_error(error),
-    };
+) -> util::PageResult {
+    use crate::service::authentication::provider;
+    let options = provider::login_options(&state.db, Some(account.user.id)).await?;
+    let has_password = options.iter().any(|p| p.has_password);
+    let mut rows = Vec::new();
+    let mut providers = Vec::new();
+    for p in options {
+        if let Some(id) = p.identity_id {
+            rows.push(IdentityRow {
+                id,
+                provider_name: p.name,
+                provider_icon: provider::normalize_icon(&p.icon),
+                enabled: p.enabled,
+                last_login_at: p.last_login_at,
+            });
+        } else if p.enabled && p.kind != crate::db::enums::IdentityProviderKind::Local {
+            providers.push(p.into());
+        }
+    }
+    let layout = UserLayout::from_user(&state.db, &account.user).await?;
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
-    util::view_response(
+    Ok(util::view_response(
         "IdentityListView",
         IdentityListView {
             layout,
@@ -583,7 +465,7 @@ pub async fn identities(
             error: query.error,
         },
         jar,
-    )
+    ))
 }
 pub async fn unlink(
     State(state): State<AppState>,
@@ -592,16 +474,9 @@ pub async fn unlink(
     Path(id): Path<Uuid>,
     axum::Form(form): axum::Form<CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
-    match crate::service::account_security::unlink_identity(
-        &state.db,
-        &account.session,
-        &state.config.sso,
-        id,
-    )
-    .await
+    util::require_csrf!(state, jar, form);
+    match account_security::unlink_identity(&state.db, &account.session, &state.config.sso, id)
+        .await
     {
         Ok(()) if account.session.identity_id == Some(id) => {
             let cookies = state.cookie_factory();
@@ -621,13 +496,11 @@ pub async fn link(
     Path(provider): Path<String>,
     axum::Form(form): axum::Form<CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     let svc = state.social_service();
     let provider = match svc.find_provider_by_code(&provider).await {
         Ok(p) => p,
-        Err(crate::service::social::SocialLoginError::ProviderNotFound) => {
+        Err(social::SocialLoginError::ProviderNotFound) => {
             return pero_api_axum::json_error("unknown_provider");
         }
         Err(_) => return util::dependency_error("Identity provider lookup failed"),
@@ -636,7 +509,7 @@ pub async fn link(
         .prepare_login_state(
             &provider,
             "/account/identities",
-            crate::service::social::LoginFlow::AccountLink {
+            social::LoginFlow::AccountLink {
                 user_id: account.user.id,
                 session_id: account.session.id,
             },
@@ -644,7 +517,7 @@ pub async fn link(
         .await
     {
         Ok(p) => p,
-        Err(crate::service::social::SocialLoginError::ProviderMisconfigured) => {
+        Err(social::SocialLoginError::ProviderMisconfigured) => {
             return pero_api_axum::json_error("provider_misconfigured");
         }
         Err(_) => return util::dependency_error("Account linking state unavailable"),

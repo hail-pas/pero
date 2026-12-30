@@ -1,3 +1,5 @@
+import { appFields } from "./view-fixtures";
+import { setVisibility, waitForPost } from "./requests";
 import { expect, test, type Page } from "@playwright/test";
 
 const path = "/account/applications";
@@ -16,6 +18,7 @@ const base = {
   layout: {
     user_name: "成员",
     user_username: "member",
+    inbox_scope: "member",
     can_access_dashboard: true,
     admin_access: {
       super_admin: true,
@@ -36,6 +39,7 @@ const app = {
   require_mfa: false,
   favorite: true,
   entry_host: "studio.example.org",
+  spaces: [],
   has_space: true,
   notice,
   access: {
@@ -65,6 +69,7 @@ async function views(page: Page, resolve: (url: URL) => unknown) {
           data: {
             approvals: { registrations: 0, apps: {}, tenants: 0 },
             approval_apps: [],
+            approval_scope: "member:true:1",
           },
         },
       });
@@ -76,9 +81,11 @@ function catalogue(rows: unknown[], extra: Record<string, unknown> = {}) {
     view: "AdmissionView",
     data: {
       ...base,
-      username: "member",
       mfa_enabled: true,
-      portal_version: 1,
+      observed_at: new Date().toISOString(),
+      selected_app: null,
+      reminder_id: null,
+      has_next: false,
       categories: [category],
       page: 1,
       rows,
@@ -238,7 +245,7 @@ for (const skew of [3600, -3600]) {
     await page.clock.fastForward(60_000);
     await expect(table).not.toContainText(notice);
     await expect(table).toContainText(app.code);
-    const query = { portal_version: "1" };
+    const query = {};
     expect(reads).toEqual([
       { query, passive: undefined },
       { query, passive: "1" },
@@ -267,30 +274,18 @@ test("hidden portal defers a deadline until visible, then search and detail are 
   await page.goto(path);
   const table = page.getByRole("table");
   await expect(table).toContainText(app.code);
-  const visibility = (state: DocumentVisibilityState) =>
-    page.evaluate((value) => {
-      Object.defineProperty(document, "visibilityState", {
-        configurable: true,
-        value,
-      });
-      Object.defineProperty(document, "hidden", {
-        configurable: true,
-        value: value === "hidden",
-      });
-      document.dispatchEvent(new Event("visibilitychange"));
-    }, state);
-  await visibility("hidden");
+  await setVisibility(page, "hidden");
   seconds = 75;
   await page.clock.fastForward(75_000);
   await expect(table).not.toContainText(notice);
   expect(reads).toHaveLength(1);
-  await visibility("visible");
+  await setVisibility(page, "visible");
   await expect(table).toContainText(notice);
   await page.getByLabel("搜索应用").fill(other.code);
   await expect(table).toContainText(other.code);
   await table.getByRole("button", { name: "应用详情" }).click();
   await expect(page.getByRole("dialog")).toContainText(other.code);
-  const query = { portal_version: "1" };
+  const query = {};
   expect(reads).toEqual([
     { query, passive: undefined },
     { query, passive: "1" },
@@ -349,7 +344,7 @@ test("a slow passive notice refresh cannot replace a newer search", async ({
   await expect(table).toContainText(other.code);
   await expect(table).not.toContainText(notice);
   expect(reads.at(-1)).toEqual({
-    query: { portal_version: "1", q: other.code },
+    query: { q: other.code },
     passive: undefined,
   });
   expect(leaks).toEqual([]);
@@ -409,7 +404,7 @@ for (const status of [503, 200]) {
         table.getByRole("button", { name: "收藏应用" }),
       ).toBeEnabled();
     }
-    const query = { portal_version: "1" };
+    const query = {};
     expect(reads).toEqual([
       { query, passive: undefined },
       { query, passive: "1" },
@@ -531,9 +526,7 @@ test("off-page expiry deep link requires a deliberate space switch and binds the
   await views(page, (url) => {
     const params = url.searchParams;
     const selected =
-      params.get("portal_version") === "1" &&
-      params.get("app") === appId &&
-      params.get("reminder") === reminder;
+      params.get("app") === appId && params.get("reminder") === reminder;
     return catalogue([other], {
       reminder_id: reminder,
       selected_app: selected
@@ -565,16 +558,13 @@ test("off-page expiry deep link requires a deliberate space switch and binds the
   const editor = page.getByRole("dialog", { name: /申请续期/ });
   await editor.locator("input[type=datetime-local]").fill("2099-01-01T12:00");
   await editor.getByLabel("申请说明").fill("Keep access");
-  const submitted = page.waitForRequest(
-    (r) =>
-      r.method() === "POST" && new URL(r.url()).pathname === `${path}/${appId}`,
-  );
+  const submitted = waitForPost(page, `${path}/${appId}`);
   await editor.locator("button[type=submit]").click();
   const renewal = await submitted;
   expect(renewal.headers()["x-pero-portal-refresh"]).toBeUndefined();
   const values = new URLSearchParams(renewal.postData()!);
   expect(Object.fromEntries(values)).toMatchObject({
-    action: "reminder_renew",
+    action: "renew",
     reminder_id: reminder,
     csrf_token: "csrf-test",
     request_note: "Keep access",
@@ -584,27 +574,17 @@ test("off-page expiry deep link requires a deliberate space switch and binds the
   );
 });
 
-test("an obsolete reminder and an old server cannot open the current grant for renewal", async ({
+test("an obsolete reminder cannot open the current grant for renewal", async ({
   page,
 }) => {
-  await views(page, (url) =>
-    catalogue(
-      [app],
-      url.searchParams.has("legacy")
-        ? { portal_version: undefined }
-        : { selected_app: app, reminder_id: null },
-    ),
+  await views(page, () =>
+    catalogue([app], { selected_app: app, reminder_id: null }),
   );
   const deep = `${path}?app=${appId}&reminder=${reminder}`;
   await page.goto(deep);
   await expect(page.getByRole("dialog")).toContainText(
     "当前应用或提醒已不可用",
   );
-  await expect(page.getByRole("button", { name: "申请续期" })).toHaveCount(0);
-  await page.goto(`${deep}&legacy=1`);
-  await expect(
-    page.getByText("此服务暂不支持应用详情，请升级后刷新。"),
-  ).toBeVisible();
   await expect(page.getByRole("button", { name: "申请续期" })).toHaveCount(0);
 });
 
@@ -653,13 +633,9 @@ test("category forms distinguish duplicate names from revision conflicts and kee
   await page.getByRole("button", { name: "编辑", exact: true }).click();
   await form.getByLabel("分类名称").fill("Revised");
   await form.getByRole("checkbox").uncheck();
-  const submitted = page.waitForRequest(
-    (r) => r.method() === "POST" && new URL(r.url()).pathname === categories,
-  );
+  const submitted = waitForPost(page, categories);
   await form.getByRole("button", { name: "保存更改" }).click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-  ).toMatchObject({
+  expect((await submitted).postDataJSON()).toMatchObject({
     action: "save",
     revision: "3",
     id: category.id,
@@ -686,12 +662,13 @@ for (const mode of ["create", "edit"]) {
         categories: choices,
         form: editing
           ? {
+              ...appFields,
               code: app.code,
               name: app.name,
               category_id: category.id,
               portal_revision: 3,
             }
-          : {},
+          : appFields,
       },
     }));
     await page.goto(endpoint);
@@ -718,9 +695,7 @@ for (const mode of ["create", "edit"]) {
     await page
       .getByRole("option", { name: editing ? "未分类" : "Tools" })
       .click();
-    const submitted = page.waitForRequest(
-      (r) => r.method() === "POST" && new URL(r.url()).pathname === endpoint,
-    );
+    const submitted = waitForPost(page, endpoint);
     await page.getByRole("button", { name: "保存更改" }).click();
     const fields = new URLSearchParams((await submitted).postData()!);
     expect(fields.get("category_id")).toBe(editing ? "" : category.id);
@@ -746,6 +721,7 @@ test("an app manager can keep a disabled category but cannot create categories",
       mode: "edit",
       categories: [],
       form: {
+        ...appFields,
         code: app.code,
         name: app.name,
         category_id: category.id,
@@ -758,9 +734,7 @@ test("an app manager can keep a disabled category but cannot create categories",
     "原分类已停用",
   );
   await expect(page.getByRole("button", { name: "新建分类" })).toHaveCount(0);
-  const submitted = page.waitForRequest(
-    (r) => r.method() === "POST" && new URL(r.url()).pathname === endpoint,
-  );
+  const submitted = waitForPost(page, endpoint);
   await page.getByRole("button", { name: "保存更改" }).click();
   expect(
     new URLSearchParams((await submitted).postData()!).has("category_id"),
@@ -790,7 +764,6 @@ test("notice-only edits preserve the disabled category and exact instants throug
         name: app.name,
         revision: 1,
         categories: [],
-        category_id: category.id,
         notice: "original",
         notice_from: from,
         notice_until: until,
@@ -824,13 +797,9 @@ test("notice-only edits preserve the disabled category and exact instants throug
     await pending.promise;
     await route.fulfill({ json: view(true) });
   });
-  const bindingPost = page.waitForRequest(
-    (r) => r.method() === "POST" && new URL(r.url()).pathname === settings,
-  );
+  const bindingPost = waitForPost(page, settings);
   await page.getByRole("button", { name: "保存更改" }).click();
-  expect(
-    Object.fromEntries(new URLSearchParams((await bindingPost).postData()!)),
-  ).toMatchObject({
+  expect((await bindingPost).postDataJSON()).toMatchObject({
     launch_client_id: "client",
     expected_login_uri: "https://example.test/",
   });
@@ -842,9 +811,7 @@ test("notice-only edits preserve the disabled category and exact instants throug
   await expect(binding).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "应用分类" })).toHaveCount(0);
   await page.getByLabel("维护公告").fill("updated");
-  const submitted = page.waitForRequest(
-    (r) => r.method() === "POST" && new URL(r.url()).pathname === settings,
-  );
+  const submitted = waitForPost(page, settings);
   await page.getByRole("button", { name: "保存更改" }).click();
   const fields = new URLSearchParams((await submitted).postData()!);
   expect(Object.fromEntries(fields)).toMatchObject({
@@ -878,7 +845,6 @@ test("app manager saves a timed notice without changing the category or protecte
         id: appId,
         name: app.name,
         revision: 4,
-        categories: [category],
       },
     },
   }));
@@ -892,9 +858,7 @@ test("app manager saves a timed notice without changing the category or protecte
   await page.getByRole("button", { name: "切换语言" }).click();
   await page.getByRole("menuitem", { name: /English/ }).click();
   await expect(page.getByLabel("Maintenance notice")).toHaveValue(notice);
-  const submitted = page.waitForRequest(
-    (r) => r.method() === "POST" && new URL(r.url()).pathname === settings,
-  );
+  const submitted = waitForPost(page, settings);
   await page.getByRole("button", { name: "Save Changes" }).click();
   const values = new URLSearchParams((await submitted).postData()!);
   expect(Object.fromEntries(values)).toMatchObject({

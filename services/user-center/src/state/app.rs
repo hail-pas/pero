@@ -1,10 +1,15 @@
+use crate::{
+    config::AppConfig,
+    service::{
+        authentication::{session, social},
+        oauth2::oauth,
+    },
+};
 use std::sync::Arc;
 
 use pero_cache_redis::RedisCacheStore;
 use pero_http_client_core::{HttpClient, HttpClientHandle};
 use sea_orm::DatabaseConnection;
-
-use crate::config::AppConfig;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -14,7 +19,7 @@ pub struct AppState {
     pub cache: Arc<RedisCacheStore>,
     pub http_client: HttpClientHandle,
     pub signing_keys: Arc<super::signing_key::SigningKeyCache>,
-    pub upstream_jwks: Arc<crate::service::social::JwksCache>,
+    pub upstream_jwks: Arc<social::JwksCache>,
     pub monitor: Arc<crate::service::monitor::Monitor>,
 }
 
@@ -26,7 +31,8 @@ impl AppState {
         http_client: impl HttpClient + 'static,
     ) -> Self {
         Self {
-            webauthn: crate::service::passkey::relying_party(&config.sso).map(Arc::new),
+            webauthn: crate::service::authentication::passkey::relying_party(&config.sso)
+                .map(Arc::new),
             monitor: Arc::new(crate::service::monitor::Monitor::new(
                 &config.oidc.issuer,
                 &config.redis,
@@ -40,21 +46,16 @@ impl AppState {
         }
     }
 
-    pub fn session_service(&self) -> crate::service::session::SessionService<'_> {
-        crate::service::session::SessionService::new(&self.db, &self.config.sso)
+    pub fn session_service(&self) -> session::SessionService<'_> {
+        session::SessionService::new(&self.db, &self.config.sso)
     }
 
-    pub fn oauth_service(&self) -> crate::service::oauth::OAuthService<'_> {
-        crate::service::oauth::OAuthService::new(
-            &self.db,
-            &self.cache,
-            &self.config.oauth2,
-            &self.config.sso,
-        )
+    pub fn oauth_service(&self) -> oauth::OAuthService<'_> {
+        oauth::OAuthService::new(&self.db, &self.cache, &self.config.oauth2, &self.config.sso)
     }
 
-    pub fn social_service(&self) -> crate::service::social::SocialLoginService<'_> {
-        crate::service::social::SocialLoginService::new(
+    pub fn social_service(&self) -> social::SocialLoginService<'_> {
+        social::SocialLoginService::new(
             &self.db,
             &self.cache,
             &self.http_client,

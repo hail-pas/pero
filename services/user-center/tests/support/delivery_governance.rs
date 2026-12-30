@@ -1,11 +1,11 @@
 use super::*;
-use user_center::service::resync;
+use user_center::service::messaging::resync;
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn resync_limits_backlog_and_rolls_back_a_failed_checkpoint() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (cookies, csrf) = f.admin_login().await;
     prepare(&f).await;
     f.sql("WITH accounts AS (INSERT INTO users(username) SELECT 'batch-'||i FROM generate_series(1,44) i RETURNING id) INSERT INTO user_app_access(user_id,app_id) SELECT id,$1 FROM accounts",vec![f.app.into()]).await;
@@ -24,7 +24,7 @@ async fn resync_limits_backlog_and_rolls_back_a_failed_checkpoint() {
     let (a, b) = tokio::join!(send(), send());
     assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
     let db = &f.state.db;
-    let audit = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,"SELECT count(*) AS n FROM audit_events WHERE actor_id=$1 AND outcome='success' AND target=$2 AND details='{}'::jsonb",[f.admin.into(),format!("{path}/{request}").into()])).await.unwrap().unwrap();
+    let audit = database::row(db, "SELECT count(*) AS n FROM audit_events WHERE actor_id=$1 AND outcome='success' AND target=$2 AND details='{}'::jsonb",[f.admin.into(),format!("{path}/{request}").into()]).await;
     assert_eq!(audit.try_get::<i64>("", "n").unwrap(), 2);
     f.sql(
         "ALTER TABLE account_resync_jobs ADD CHECK(accounts=0)",
@@ -147,18 +147,12 @@ async fn prepare(f: &Fixture) {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn delivery_history_and_atomic_retry() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (cookies, csrf) = f.admin_login().await;
     prepare(&f).await;
-    let (_, view, _) = call(
-        &router,
-        &cookies,
-        "/dashboard/notifications?include_history=false",
-        None,
-    )
-    .await;
-    assert_eq!(view["data"]["delivery_governance"], true);
-    assert_eq!(view["data"]["sync_rows"], json!([]));
+    let view = get_json(&router, &cookies, "/dashboard/notifications").await;
+    assert!(view["data"].get("delivery_governance").is_none());
+    assert!(view["data"].get("sync_rows").is_none());
     for (queue, table, column, value, endpoint) in [
         (
             "account-sync",
@@ -199,7 +193,7 @@ async fn delivery_history_and_atomic_retry() {
             "{path}?client={}&status=retrying&from=2020-01-01T00:00:00Z",
             f.client
         );
-        let (_, page, _) = call(&router, &cookies, &query, None).await;
+        let page = get_json(&router, &cookies, &query).await;
         assert_eq!(page["summary"]["failing"], 1);
         assert_eq!(page["rows"][0]["id"], id.to_string());
         assert_eq!(page["rows"][0]["can_retry"], true);
@@ -209,7 +203,7 @@ async fn delivery_history_and_atomic_retry() {
         let (a, b) = tokio::join!(send(), send());
         assert!([a.0, b.0].contains(&StatusCode::OK));
         assert!([a.0, b.0].contains(&StatusCode::BAD_REQUEST));
-        let (_, page, _) = call(&router, &cookies, &query, None).await;
+        let page = get_json(&router, &cookies, &query).await;
         assert_eq!(page["rows"][0]["attempts"], 3);
         assert_eq!(page["rows"][0]["can_retry"], false);
         for (change, status) in [
@@ -231,7 +225,7 @@ async fn delivery_history_and_atomic_retry() {
             assert_eq!(send().await.0, StatusCode::BAD_REQUEST);
             if matches!(status, "expired" | "cancelled") {
                 let filtered = format!("{path}?client={}&status={status}", f.client);
-                let (_, page, _) = call(&router, &cookies, &filtered, None).await;
+                let page = get_json(&router, &cookies, &filtered).await;
                 assert_eq!(page["rows"][0]["id"], id.to_string());
                 assert_eq!(page["rows"][0]["status"], status);
                 assert_eq!(page["rows"][0]["can_retry"], false);
@@ -264,9 +258,7 @@ async fn delivery_history_and_atomic_retry() {
             continue;
         }
         assert_eq!(send().await.0, StatusCode::BAD_REQUEST);
-        let cancelled = call(&router, &cookies, &format!("{path}?status=cancelled"), None)
-            .await
-            .1;
+        let cancelled = get_json(&router, &cookies, &format!("{path}?status=cancelled")).await;
         assert!(
             cancelled["rows"]
                 .as_array()
@@ -291,9 +283,9 @@ async fn delivery_history_and_atomic_retry() {
     .await;
     let (code, view, _) = call(&router, &ordinary, "/dashboard/notifications", None).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(view["data"]["sync_rows"], json!([]));
-    assert_eq!(view["data"]["logout_rows"], json!([]));
-    assert_ne!(view["data"]["delivery_governance"], true);
+    assert!(view["data"].get("sync_rows").is_none());
+    assert!(view["data"].get("logout_rows").is_none());
+    assert!(view["data"].get("delivery_governance").is_none());
     for path in [
         "/dashboard/account-sync-deliveries",
         "/dashboard/logout-deliveries",
@@ -321,9 +313,74 @@ async fn delivery_history_and_atomic_retry() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn application_history_merges_client_pages_after_filtering() {
+    let f = Fixture::new().await;
+    let router = f.router();
+    let (admin, _) = f.admin_login().await;
+    f.sql(
+        "WITH other AS (INSERT INTO apps(code,name) VALUES('other','Other') RETURNING id)
+         INSERT INTO oauth_clients(app_id,identifier,secret_hash,redirect_uris)
+         SELECT id,'foreign','test',ARRAY['https://other.test/callback'] FROM other
+         UNION ALL SELECT $1,'sibling','test',ARRAY['https://client.test/callback']",
+        vec![f.app.into()],
+    )
+    .await;
+    // Every timestamp ties. An application page can span clients, and must
+    // skip unrelated clients and later events that fail the status filter.
+    for (queue, table, column, value) in [
+        (
+            "account-sync",
+            "account_sync_deliveries",
+            "kind",
+            "'sync.requested'",
+        ),
+        (
+            "logout",
+            "backchannel_logout_deliveries",
+            "session_id",
+            "gen_random_uuid()",
+        ),
+    ] {
+        f.sql(
+            &format!(
+                "INSERT INTO {table}(client_id,user_id,{column},endpoint,delivered_at)
+             SELECT c.id,$1,{value},'https://client.test/event',CASE WHEN i<=25 THEN now() END
+             FROM oauth_clients c CROSS JOIN generate_series(1,50) i"
+            ),
+            vec![f.user.into()],
+        )
+        .await;
+        let url = format!(
+            "/dashboard/apps/{}/deliveries/{queue}?status=delivered",
+            f.app
+        );
+        let mut next = url.clone();
+        let mut ids = Vec::new();
+        loop {
+            let page = get_json(&router, &admin, &next).await;
+            for event in page["rows"].as_array().unwrap() {
+                assert_ne!(event["identifier"], "foreign");
+                assert_eq!(event["status"], "delivered");
+                ids.push(event["id"].as_str().unwrap().to_owned());
+            }
+            let Some(cursor) = page["next"].as_str() else {
+                break;
+            };
+            next = format!("{url}&before={cursor}");
+        }
+        assert_eq!(ids.len(), 50);
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
+        let foreign = get_json(&router, &admin, &format!("{url}&client=foreign")).await;
+        assert_eq!(foreign["rows"], json!([]));
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn resync_resumes_with_history_and_stops_on_configuration_change() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (cookies, csrf) = f.admin_login().await;
     prepare(&f).await;
     f.sql("WITH accounts AS (INSERT INTO users(username) SELECT 'resync-'||i FROM generate_series(1,12) i RETURNING id) INSERT INTO user_app_access(user_id,app_id) SELECT id,$1 FROM accounts",vec![f.app.into()]).await;
@@ -375,7 +432,7 @@ async fn resync_resumes_with_history_and_stops_on_configuration_change() {
     let result = read().await.1;
     assert_eq!(result["latest"]["status"], "completed");
     assert_eq!(result["latest"]["memberships"], 13);
-    let counts = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,"SELECT count(*) AS total,count(DISTINCT (user_id,tenant_id)) AS distinct_events,count(*) FILTER (WHERE user_id=$1) AS revoked FROM account_sync_deliveries WHERE expires_at>now()",[f.user.into()])).await.unwrap().unwrap();
+    let counts = database::row(db, "SELECT count(*) AS total,count(DISTINCT (user_id,tenant_id)) AS distinct_events,count(*) FILTER (WHERE user_id=$1) AS revoked FROM account_sync_deliveries WHERE expires_at>now()",[f.user.into()]).await;
     assert_eq!(counts.try_get::<i64>("", "total").unwrap(), 26);
     assert_eq!(counts.try_get::<i64>("", "distinct_events").unwrap(), 26);
     assert_eq!(counts.try_get::<i64>("", "revoked").unwrap(), 2);

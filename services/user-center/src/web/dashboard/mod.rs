@@ -31,196 +31,98 @@ use guard::require_admin_middleware;
 const RESYNC_PREVIEW_PATH: &str = "/dashboard/account-sync-resync";
 
 pub fn routes(state: AppState) -> Router<AppState> {
-    Router::new()
-        .route("/dashboard/groups", get(groups::list).post(groups::save))
-        .route(
-            "/dashboard/groups/{id}",
-            get(groups::detail).post(groups::save),
-        )
-        .route("/dashboard/groups/{id}/candidates", get(groups::candidates))
-        .route(
-            "/dashboard/logout-deliveries/{id}/retry",
-            post(notifications::retry_logout),
-        )
-        .route(
-            "/dashboard/clients/{id}/backchannel-logout",
-            post(clients::logout_settings),
-        )
-        .route(
-            "/dashboard/registration",
-            get(enrollment::get).post(enrollment::save),
-        )
-        .route("/dashboard/invitations", post(enrollment::invite))
-        .route("/dashboard/enrollments/{id}", post(enrollment::manage))
-        .route(
-            "/dashboard/access-diagnostics",
-            get(access_diagnostics::get),
-        )
-        .route("/dashboard/admins/users", get(admins::search_users))
-        .route("/dashboard/admins/permission-catalog", get(admins::catalog))
-        .route(
-            "/dashboard/admins/{id}/permissions",
-            post(admins::permissions),
-        )
-        .route("/dashboard/admins", get(admins::list).post(admins::update))
-        .route("/dashboard/tenants", get(tenants::list))
-        .route("/dashboard/tenants/{id}", get(tenants::detail))
-        .route(
-            "/dashboard/tenants/{id}/member-limit",
-            post(tenants::member_limit),
-        )
-        .route(
-            "/dashboard/tenants/{id}/apps/{app}",
-            post(tenants::app_grant),
-        )
-        .route(
-            "/dashboard/tenants/{id}/owner/{user}",
-            post(tenants::promote_owner),
-        )
-        .route("/dashboard/tenants/{id}/status", post(tenants::set_status))
-        .route(
-            "/dashboard/tenants/{id}/applications/{app}",
-            post(tenants::review_application),
-        )
-        .route("/dashboard/audit", get(audit::list))
-        .route("/dashboard/audit/{id}", get(audit::detail))
-        .route("/dashboard/notifications", get(notifications::list))
-        .route("/dashboard/logout-deliveries", get(notifications::logouts))
-        .route(
-            "/dashboard/account-sync-deliveries",
-            get(notifications::syncs),
-        )
-        .route(
-            "/dashboard/account-sync-resync",
-            get(notifications::preview),
-        )
-        .route(
-            "/dashboard/clients/{id}/resync",
-            post(notifications::resync),
-        )
-        .route(
-            "/dashboard/notifications/{id}/retry",
-            post(notifications::retry),
-        )
-        .route(
-            "/dashboard/events",
-            get(crate::web::account::security::admin_activity),
-        )
-        .route("/dashboard", get(overview::get))
-        .route("/dashboard/monitor", get(monitor::get))
-        .route("/dashboard/approvals", get(approvals::list))
-        .route("/dashboard/pending-approvals", get(approvals::summary))
-        .route("/dashboard/apps", get(apps::list))
-        .route(
-            "/dashboard/apps/new",
-            get(apps::new_form).post(apps::create),
-        )
-        .route("/dashboard/apps/{id}", get(apps::detail))
-        .route(
-            "/dashboard/apps/{id}/portal",
-            get(portal::settings).post(portal::save),
-        )
-        .route(
-            "/dashboard/portal/categories",
-            get(portal::categories).post(portal::category),
-        )
-        .route(
-            "/dashboard/apps/{id}/integration",
-            get(integration::get).post(integration::post),
-        )
-        .route(
-            "/dashboard/apps/{id}/members",
-            get(members::list).post(members::change),
-        )
-        .route(
-            "/dashboard/apps/{id}/edit",
-            get(apps::edit_form).post(apps::update),
-        )
-        .route("/dashboard/apps/{id}/set-enabled", post(apps::set_enabled))
-        .route(
-            "/dashboard/clients/{id}/account-sync",
-            post(clients::account_sync_settings),
-        )
-        .route(
-            "/dashboard/account-sync-deliveries/{id}/retry",
-            post(notifications::retry_account_sync),
-        )
-        .route("/dashboard/clients/new", post(clients::create))
-        .route("/dashboard/clients/{id}/edit", post(clients::update))
-        .route(
-            "/dashboard/clients/{id}/rotate-secret",
-            post(clients::rotate_secret),
-        )
-        .route(
-            "/dashboard/clients/{id}/retire-secret",
-            post(clients::retire_secret),
-        )
-        .route(
-            "/dashboard/clients/{id}/reset-secret",
-            post(clients::reset_secret),
-        )
-        .route(
-            "/dashboard/clients/{id}/set-enabled",
-            post(clients::set_enabled),
-        )
-        .route("/dashboard/users", get(users::list))
-        .route(
-            "/dashboard/users/new",
-            get(users::new_form).post(users::create),
-        )
-        .route("/dashboard/users/{id}", get(users::detail))
-        .route(
-            "/dashboard/users/{id}/tenant-policy",
-            post(users::tenant_policy),
-        )
-        .route(
-            "/dashboard/users/{id}/security",
-            get(sessions::get).post(sessions::post),
-        )
-        .route(
-            "/dashboard/users/{id}/edit",
-            get(users::edit_form).post(users::update),
-        )
-        .route("/dashboard/users/{id}/set-status", post(users::set_status))
-        .route(
-            "/dashboard/users/{id}/reset-password",
-            post(users::reset_password),
-        )
-        .route("/dashboard/users/{id}/grant-app", post(users::grant_app))
-        .route("/dashboard/users/{id}/revoke-app", post(users::revoke_app))
-        .route("/dashboard/providers", get(providers::list))
-        .route(
-            "/dashboard/providers/new",
-            get(providers::new_form).post(providers::create),
-        )
-        .route("/dashboard/providers/{id}", get(providers::detail))
-        .route(
-            "/dashboard/providers/{id}/edit",
-            get(providers::edit_form).post(providers::update),
-        )
-        .route(
-            "/dashboard/providers/{id}/set-enabled",
-            post(providers::set_enabled),
-        )
-        .route("/dashboard/providers/{id}/keys/new", post(keys::create))
-        .route(
-            "/dashboard/providers/{id}/keys/{kid}/activate",
-            post(keys::activate),
-        )
-        .route(
-            "/dashboard/providers/{id}/keys/{kid}/schedule",
-            post(keys::schedule),
-        )
-        .route(
-            "/dashboard/providers/{id}/keys/{kid}/revoke",
-            post(keys::revoke),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
+    use crate::service::administration::permissions::Permission as P;
+    use guard::Policy::*;
+
+    // Each method carries its policy. The permission check runs inside the audit middleware.
+    let mut router = Router::new();
+    #[rustfmt::skip]
+    let routes = [
+        ("/dashboard", Dashboard, get(overview::get)),
+        ("/dashboard/access-diagnostics", MemberDiagnostics, get(access_diagnostics::get)),
+        ("/dashboard/account-sync-deliveries", Super, get(notifications::syncs)),
+        ("/dashboard/account-sync-deliveries/{id}/retry", Super, post(notifications::retry_account_sync)),
+        (RESYNC_PREVIEW_PATH, Super, get(notifications::preview)),
+        ("/dashboard/admins", Super, get(admins::list).post(admins::update)),
+        ("/dashboard/admins/permission-catalog", Super, get(admins::catalog)),
+        ("/dashboard/admins/users", Super, get(admins::search_users)),
+        ("/dashboard/admins/{id}/permissions", Super, post(admins::permissions)),
+        ("/dashboard/approvals", Dashboard, get(approvals::list)),
+        ("/dashboard/apps", Dashboard, get(apps::list)),
+        ("/dashboard/apps/new", Super, get(apps::new_form).post(apps::create)),
+        ("/dashboard/apps/{id}", App(P::AppsRead), get(apps::detail)),
+        ("/dashboard/apps/{id}/deliveries/{queue}", App(P::DeliveriesRead), get(notifications::by_app)),
+        ("/dashboard/apps/{id}/deliveries/{queue}/{event}/retry", App(P::DeliveriesRetry), post(notifications::retry_for_app)),
+        ("/dashboard/apps/{id}/edit", App(P::AppsManage), get(apps::edit_form).post(apps::update)),
+        ("/dashboard/apps/{id}/integration", App(P::ClientsDiagnose), get(integration::get).post(integration::post)),
+        ("/dashboard/apps/{id}/members", App(P::AppsMembersRead), get(members::list)),
+        ("/dashboard/apps/{id}/members", App(P::AppsMembersManage), post(members::change)),
+        ("/dashboard/apps/{id}/mfa", Super, post(apps::mfa)),
+        ("/dashboard/apps/{id}/portal", App(P::AppsManage), get(portal::settings).post(portal::save)),
+        ("/dashboard/apps/{id}/set-enabled", App(P::AppsManage), post(apps::set_enabled)),
+        ("/dashboard/audit", Global(P::AuditRead), get(audit::list)),
+        ("/dashboard/audit/{id}", Global(P::AuditRead), get(audit::detail)),
+        ("/dashboard/clients/new", SubmittedApp, post(clients::create)),
+        ("/dashboard/clients/{id}/account-sync", Super, post(clients::account_sync_settings)),
+        ("/dashboard/clients/{id}/backchannel-logout", Client(P::ClientsManage), post(clients::logout_settings)),
+        ("/dashboard/clients/{id}/credentials", Client(P::ClientsSecretRotate), post(clients::credential_policy)),
+        ("/dashboard/clients/{id}/edit", Client(P::ClientsManage), post(clients::update)),
+        ("/dashboard/clients/{id}/reset-secret", Client(P::ClientsSecretRotate), post(clients::reset_secret)),
+        ("/dashboard/clients/{id}/resync", Super, post(notifications::resync)),
+        ("/dashboard/clients/{id}/retire-secret", Client(P::ClientsSecretRotate), post(clients::retire_secret)),
+        ("/dashboard/clients/{id}/rotate-secret", Client(P::ClientsSecretRotate), post(clients::rotate_secret)),
+        ("/dashboard/clients/{id}/set-enabled", Client(P::ClientsManage), post(clients::set_enabled)),
+        ("/dashboard/enrollments/{id}", Super, post(enrollment::manage)),
+        ("/dashboard/events", Global(P::EventsRead), get(crate::web::account::security::admin_activity)),
+        ("/dashboard/groups", Super, get(groups::list).post(groups::save)),
+        ("/dashboard/groups/{id}", Super, get(groups::detail).post(groups::save)),
+        ("/dashboard/groups/{id}/candidates", Super, get(groups::candidates)),
+        ("/dashboard/invitations", Super, post(enrollment::invite)),
+        ("/dashboard/logout-deliveries", Super, get(notifications::logouts)),
+        ("/dashboard/logout-deliveries/{id}/retry", Super, post(notifications::retry_logout)),
+        ("/dashboard/monitor", Monitor, get(monitor::get)),
+        ("/dashboard/notifications", Global(P::NotificationsRead), get(notifications::list)),
+        ("/dashboard/notifications/{id}/retry", Global(P::NotificationsRetry), post(notifications::retry)),
+        (approvals::SUMMARY_PATH, Dashboard, get(approvals::summary)),
+        ("/dashboard/portal/categories", Super, get(portal::categories).post(portal::category)),
+        ("/dashboard/providers", Global(P::ProvidersRead), get(providers::list)),
+        ("/dashboard/providers/new", Super, get(providers::new_form).post(providers::create)),
+        ("/dashboard/providers/{id}", Global(P::ProvidersRead), get(providers::detail)),
+        ("/dashboard/providers/{id}/edit", Super, get(providers::edit_form).post(providers::update)),
+        ("/dashboard/providers/{id}/keys/new", Super, post(keys::create)),
+        ("/dashboard/providers/{id}/keys/{kid}/activate", Super, post(keys::activate)),
+        ("/dashboard/providers/{id}/keys/{kid}/revoke", Super, post(keys::revoke)),
+        ("/dashboard/providers/{id}/keys/{kid}/schedule", Super, post(keys::schedule)),
+        ("/dashboard/providers/{id}/set-enabled", Super, post(providers::set_enabled)),
+        ("/dashboard/registration", Super, get(enrollment::get).post(enrollment::save)),
+        ("/dashboard/tenants", Super, get(tenants::list)),
+        ("/dashboard/tenants/{id}", Super, get(tenants::detail)),
+        ("/dashboard/tenants/{id}/applications/{app}", Super, post(tenants::review_application)),
+        ("/dashboard/tenants/{id}/apps/{app}", Super, post(tenants::app_grant)),
+        ("/dashboard/tenants/{id}/member-limit", Super, post(tenants::member_limit)),
+        ("/dashboard/tenants/{id}/owner/{user}", Super, post(tenants::promote_owner)),
+        ("/dashboard/tenants/{id}/status", Super, post(tenants::set_status)),
+        ("/dashboard/users", Global(P::UsersRead), get(users::list)),
+        ("/dashboard/users/new", Global(P::UsersCreate), get(users::new_form).post(users::create)),
+        ("/dashboard/users/{id}", Global(P::UsersRead), get(users::detail)),
+        ("/dashboard/users/{id}/edit", UserEdit, get(users::edit_form).post(users::update)),
+        ("/dashboard/users/{id}/grant-app", SubmittedApp, post(users::grant_app)),
+        ("/dashboard/users/{id}/lifecycle", Super, get(users::lifecycle).post(users::change_access)),
+        ("/dashboard/users/{id}/reset-password", Global(P::UsersPasswordReset), post(users::reset_password)),
+        ("/dashboard/users/{id}/revoke-app", SubmittedApp, post(users::revoke_app)),
+        ("/dashboard/users/{id}/security", Super, get(sessions::get).post(sessions::post)),
+        ("/dashboard/users/{id}/set-status", Global(P::UsersStatusUpdate), post(users::set_status)),
+        ("/dashboard/users/{id}/tenant-policy", Super, post(users::tenant_policy)),
+    ];
+    for (path, policy, methods) in routes {
+        let check = middleware::from_fn_with_state(
+            (state.clone(), policy, path),
             guard::require_permission,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state,
-            require_admin_middleware,
-        ))
+        );
+        router = router.route(path, methods.route_layer(check));
+    }
+    router.layer(middleware::from_fn_with_state(
+        state,
+        require_admin_middleware,
+    ))
 }

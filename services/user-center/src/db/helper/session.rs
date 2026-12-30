@@ -19,28 +19,48 @@ pub struct CreateParams {
     pub reauthenticated_at: Option<OffsetDateTime>,
 }
 
-pub async fn create<C>(db: &C, params: CreateParams) -> Result<sso_sessions::Model, sea_orm::DbErr>
-where
-    C: ConnectionTrait,
-{
+/// The caller holds the account lock. Save the MFA requirement at creation
+/// and project the same session metadata into the login event without a reread.
+pub async fn create<C: ConnectionTrait>(
+    db: &C,
+    params: CreateParams,
+    passkey: bool,
+) -> Result<Uuid, sea_orm::DbErr> {
+    let id = Uuid::now_v7();
     let now = OffsetDateTime::now_utc();
-    let model = sso_sessions::ActiveModel {
-        id: Set(Uuid::now_v7()),
-        token_hash: Set(params.token_hash),
-        user_id: Set(params.user_id),
-        identity_id: Set(params.identity_id),
-        provider_id: Set(params.provider_id),
-        ip: Set(params.ip),
-        user_agent: Set(params.user_agent),
-        created_at: Set(now),
-        reauthenticated_at: Set(params.reauthenticated_at),
-        last_seen_at: Set(now),
-        expires_at: Set(params.expires_at),
-        revoked_at: Set(None),
-        revoke_reason: Set(None),
-        ..Default::default()
-    };
-    model.insert(db).await
+    db.execute_raw(crate::db::pg(
+        "WITH created AS (
+            INSERT INTO sso_sessions(
+                id,user_id,identity_id,provider_id,ip,user_agent,created_at,last_seen_at,
+                expires_at,reauthenticated_at,token_hash,mfa_required
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,
+                    EXISTS (SELECT FROM user_mfa WHERE user_id=$2 AND enabled)
+                    OR EXISTS (SELECT FROM admin_roles WHERE user_id=$2))
+            RETURNING user_id,identity_id,provider_id,ip,user_agent,created_at
+         )
+         INSERT INTO login_events(
+             user_id,identity_id,provider_id,ip,user_agent,created_at,event_type,detail
+         )
+         SELECT user_id,identity_id,provider_id,ip,user_agent,created_at,'login_success',
+                CASE WHEN $11 THEN jsonb_build_object('method','passkey') ELSE '{}'::jsonb END
+         FROM created",
+        [
+            id.into(),
+            params.user_id.into(),
+            params.identity_id.into(),
+            params.provider_id.into(),
+            params.ip.into(),
+            params.user_agent.into(),
+            now.into(),
+            params.expires_at.into(),
+            params.reauthenticated_at.into(),
+            params.token_hash.into(),
+            passkey.into(),
+        ],
+    ))
+    .await?;
+    Ok(id)
 }
 
 pub async fn revoke<C>(db: &C, id: Uuid, reason: Option<String>) -> Result<bool, sea_orm::DbErr>
@@ -81,21 +101,28 @@ where
     Ok(())
 }
 
-pub async fn touch_last_seen_after<C: ConnectionTrait>(
+/// Skip the write on recent reads. The SQL conditions also cover concurrent
+/// activity, revocation and a session that timed out since the lookup.
+pub(crate) async fn touch_if_due<C: ConnectionTrait>(
     db: &C,
     id: Uuid,
-    interval_seconds: u64,
+    last_seen: OffsetDateTime,
+    config: &crate::config::SsoConfig,
 ) -> Result<(), sea_orm::DbErr> {
     let now = OffsetDateTime::now_utc();
-    // Never extend revoked sessions or move activity time backwards.
+    let due = now - time::Duration::seconds(config.session_touch_interval_seconds as i64);
+    if last_seen >= due {
+        return Ok(());
+    }
     sso_sessions::Entity::update_many()
         .col_expr(sso_sessions::Column::LastSeenAt, Expr::value(now))
         .filter(sso_sessions::Column::Id.eq(id))
         .filter(sso_sessions::Column::ExpiresAt.gt(now))
         .filter(sso_sessions::Column::RevokedAt.is_null())
+        .filter(sso_sessions::Column::LastSeenAt.lt(due))
         .filter(
             sso_sessions::Column::LastSeenAt
-                .lt(now - time::Duration::seconds(interval_seconds as i64)),
+                .gt(now - time::Duration::seconds(config.session_idle_ttl_seconds as i64)),
         )
         .exec(db)
         .await?;
@@ -134,7 +161,7 @@ pub fn app_query(
             .add(sso_sessions::Column::MfaVerifiedAt.is_not_null())
             .add(Expr::cust_with_values(
                 "EXISTS (SELECT 1 FROM apps a JOIN effective_user_app_access u ON u.app_id=a.id
-                         WHERE a.id=$1 AND u.user_id=sso_sessions.user_id AND NOT a.system
+                         WHERE a.id=$1 AND u.user_id=sso_sessions.user_id AND NOT a.system AND NOT a.enforce_mfa
                            AND u.status='active' AND NOT u.require_mfa)",
                 [app_id],
             )),

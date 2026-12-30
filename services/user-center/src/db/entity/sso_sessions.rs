@@ -11,6 +11,7 @@ pub struct Model {
     pub id: Uuid,
     pub session_kind: String,
     #[sea_orm(column_type = "Text", unique)]
+    #[serde(skip_serializing)]
     pub token_hash: String,
     pub user_id: Uuid,
     #[serde(default)]

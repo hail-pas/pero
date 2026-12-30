@@ -1,4 +1,4 @@
-use crate::{CacheKey, CacheResult, CacheValue, CommandArg, RedisCacheStore};
+use crate::{CacheKey, CacheResult, CacheValue, RedisCacheStore};
 use pero_error::AppError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +49,8 @@ pub async fn enforce_rate_limit<T: CacheValue>(
 
 const INCR_SCRIPT: &str = r#"
 local count = redis.call("INCR", KEYS[1])
-if count == 1 then
-    redis.call("EXPIRE", KEYS[1], ARGV[1])
+if redis.call("PTTL", KEYS[1]) == -1 then
+    redis.call("PEXPIRE", KEYS[1], ARGV[1])
 end
 return count
 "#;
@@ -60,39 +60,23 @@ pub async fn rate_limit_check<T: CacheValue>(
     key: &CacheKey<T>,
     max: u64,
 ) -> CacheResult<RateLimitOutcome> {
-    let ttl_secs = key.ttl().map(|d| d.as_secs()).unwrap_or(60);
-    let count = eval_incr(store, key.as_str(), ttl_secs).await?;
-    if count <= max {
-        Ok(RateLimitOutcome::Allowed { current: count })
-    } else {
-        Ok(RateLimitOutcome::Denied {
-            current: count,
-            max,
-        })
+    let ttl = key.ttl().unwrap_or(std::time::Duration::from_secs(60));
+    let mut cmd = deadpool_redis::redis::cmd("EVAL");
+    cmd.arg(INCR_SCRIPT)
+        .arg(1)
+        .arg(key.as_str())
+        .arg(crate::cache::ttl_millis(ttl)?);
+    let count: i64 = store.query(cmd, "EVAL").await?;
+    if count <= 0 {
+        return Err(AppError::dependency_failure(
+            "rate_limit_invalid_response",
+            "Invalid rate limit counter response",
+        ));
     }
-}
-
-async fn eval_incr(store: &RedisCacheStore, key: &str, ttl_secs: u64) -> CacheResult<u64> {
-    let result = store
-        .command(
-            "EVAL",
-            &[
-                CommandArg::str(INCR_SCRIPT),
-                CommandArg::from(1i64),
-                CommandArg::str(key),
-                CommandArg::from(ttl_secs as i64),
-            ],
-        )
-        .await?;
-
-    result
-        .as_i64()
-        .filter(|count| *count > 0)
-        .map(|count| count as u64)
-        .ok_or_else(|| {
-            AppError::dependency_failure(
-                "rate_limit_invalid_response",
-                "Invalid rate limit counter response",
-            )
-        })
+    let current = count as u64;
+    Ok(if current <= max {
+        RateLimitOutcome::Allowed { current }
+    } else {
+        RateLimitOutcome::Denied { current, max }
+    })
 }

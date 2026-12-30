@@ -1,16 +1,14 @@
 use crate::{
     db::{entity::oauth_clients, enums::OauthClientType},
-    service::{account_sync, scope, token::TokenEndpointError},
+    service::{messaging::account_sync, oauth2::scope},
     state::app::AppState,
-    web::util,
 };
 use axum::{
     Form,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
 };
-use sea_orm::{DatabaseTransaction, EntityTrait};
+use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
 
 #[derive(serde::Deserialize)]
 pub struct Input {
@@ -21,44 +19,35 @@ pub struct Input {
     client_secret: Option<String>,
 }
 
-pub(super) enum AuthError {
-    Client(TokenEndpointError),
-    Forbidden,
-    Database(sea_orm::DbErr),
-}
-
-impl IntoResponse for AuthError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Client(error) => error.into_response(),
-            Self::Forbidden => StatusCode::FORBIDDEN.into_response(),
-            Self::Database(error) => util::dependency_error(error),
-        }
-    }
-}
-
 pub(super) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     client_id: String,
     client_secret: Option<String>,
-    source: &str,
-) -> Result<(DatabaseTransaction, oauth_clients::Model), AuthError> {
+    source: pero_api_axum::extractor::ClientIp,
+    bucket: &str,
+) -> super::ApiResult<(DatabaseTransaction, oauth_clients::Model)> {
     use crate::db::entity::apps;
 
-    let (db, client) =
-        super::client_auth::authenticate(state, headers, client_id, client_secret, source)
-            .await
-            .map_err(AuthError::Client)?;
+    let (db, client) = super::client_auth::authenticate(
+        state,
+        headers,
+        client_id,
+        client_secret,
+        &format!("{bucket}:{}", source.for_rate_limit()),
+    )
+    .await?;
     if client.r#type != OauthClientType::Confidential || !client.account_sync_enabled {
-        return Err(AuthError::Forbidden);
+        return Err(StatusCode::FORBIDDEN.into());
     }
-    let app = apps::Entity::find_by_id(client.app_id)
+    let system = apps::Entity::find_by_id(client.app_id)
+        .select_only()
+        .column(apps::Column::System)
+        .into_tuple::<bool>()
         .one(&db)
-        .await
-        .map_err(AuthError::Database)?;
-    if app.is_none_or(|app| app.system) {
-        return Err(AuthError::Forbidden);
+        .await?;
+    if system != Some(false) {
+        return Err(StatusCode::FORBIDDEN.into());
     }
     Ok((db, client))
 }
@@ -68,33 +57,25 @@ pub async fn snapshot(
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
     Form(input): Form<Input>,
-) -> Response {
-    let result = async {
-        let (db, client) = authenticate(
-            &state,
-            &headers,
-            input.client_id,
-            input.client_secret,
-            &format!("account-sync:{}", source.for_rate_limit()),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        let lookup = match (input.sub, input.username.as_deref().map(str::trim)) {
-            (Some(sub), None) => account_sync::snapshot(&db, client.id, sub).await,
-            (None, Some(username)) if !username.is_empty() && !username.contains('\0') => {
-                if !scope::contains(&client.scopes, "profile") {
-                    return Err(StatusCode::FORBIDDEN.into_response());
-                }
-                account_sync::snapshot_by_username(&db, client.id, username).await
+) -> super::ApiResult<axum::Json<serde_json::Value>> {
+    let (db, client) = authenticate(
+        &state,
+        &headers,
+        input.client_id,
+        input.client_secret,
+        source,
+        "account-sync",
+    )
+    .await?;
+    let lookup = match (input.sub, input.username.as_deref().map(str::trim)) {
+        (Some(sub), None) => account_sync::snapshot(&db, client.id, sub).await,
+        (None, Some(username)) if !username.is_empty() && !username.contains('\0') => {
+            if !scope::contains(&client.scopes, "profile") {
+                return Err(StatusCode::FORBIDDEN.into());
             }
-            _ => return Err(StatusCode::BAD_REQUEST.into_response()),
-        };
-        match lookup {
-            Ok(Some(snapshot)) => Ok(axum::Json(snapshot).into_response()),
-            Ok(None) => Err(StatusCode::NOT_FOUND.into_response()),
-            Err(error) => Err(util::dependency_error(error)),
+            account_sync::snapshot_by_username(&db, client.id, username).await
         }
-    }
-    .await;
-    result.unwrap_or_else(|response| response)
+        _ => return Err(StatusCode::BAD_REQUEST.into()),
+    };
+    Ok(axum::Json(lookup?.ok_or(StatusCode::NOT_FOUND)?))
 }

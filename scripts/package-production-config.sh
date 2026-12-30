@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package private configuration only. Application source is pulled from GitHub on the server.
+# Package current defaults and private overrides separately.
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,10 +29,34 @@ STAGE="$(mktemp -d "$ROOT/deploy/.pero-config.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/config/keys"
 cp "$ROOT/services/user-center/config/default.toml" "$STAGE/config/"
-"$PYTHON" "$ROOT/scripts/sync-deploy-config.py" \
-    --defaults "$ROOT/services/user-center/config/default.toml" \
-    --previous "$CONFIG_DIR/production.toml" --output "$STAGE/config/production.toml"
-cp "$CONFIG_DIR/bootstrap.toml" "$STAGE/config/"
+cp "$CONFIG_DIR/production.toml" "$CONFIG_DIR/bootstrap.toml" "$STAGE/config/"
+# Validate the staged files without printing private values or re-encoding TOML.
+# Runtime configuration merges the two files and validates the complete schema.
+"$PYTHON" -I - "$STAGE/config" <<'PYCONFIG'
+from pathlib import Path
+import sys
+import tomllib
+
+root = Path(sys.argv[1])
+def read(name):
+    try:
+        with (root / name).open("rb") as source:
+            return tomllib.load(source)
+    except (ValueError, OSError):
+        sys.exit(f"Invalid TOML in {name}")
+
+defaults = read("default.toml")
+overrides = read("production.toml")
+read("bootstrap.toml")
+if not overrides or overrides.keys() - defaults.keys():
+    sys.exit("Empty or unknown production configuration section")
+for section, fields in overrides.items():
+    if not isinstance(fields, dict) or any(
+        type(value) is not type(defaults[section][key])
+        for key, value in fields.items() if key in defaults[section]
+    ):
+        sys.exit("Invalid production configuration type")
+PYCONFIG
 cp "$CONFIG_DIR/keys/private.pem" "$CONFIG_DIR/keys/public.pem" "$STAGE/config/keys/"
 find "$STAGE/config" -type d -exec chmod 700 {} +
 find "$STAGE/config" -type f -exec chmod 600 {} +
@@ -43,4 +67,4 @@ chmod 600 "$ROOT/deploy/$ARCHIVE"
 (cd "$ROOT/deploy" && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
 echo "Private config: $ROOT/deploy/$ARCHIVE"
 cat "$ROOT/deploy/$ARCHIVE.sha256"
-echo 'Transfer over SSH; never commit this archive. Source is built by Docker on the server.'
+echo 'Transfer over SSH; never commit this archive.'

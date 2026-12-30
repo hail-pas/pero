@@ -66,6 +66,53 @@ let stage = 'setup';
     stage = 'revocation';
     await post('revoke', { token: next.refresh_token });
     for (const token of [next.access_token, next.refresh_token]) assert.equal((await inspect(token)).active, false);
+    if (process.env.PERO_RP_PYTHON) {
+      stage = 'tenant-template';
+      const child = require('node:child_process').spawn(process.env.PERO_RP_PYTHON,
+        [require('node:path').resolve(__dirname, '../../examples/tenant-app/accept_local.py')], {
+          env: { PERO_CLIENT_ID: client_id, PERO_CLIENT_SECRET: process.env.RP_SECRET,
+            PERO_ISSUER: base, PERO_REDIRECT_URI: redirect_uri, PERO_SCOPES: 'openid',
+            REDIS_URL: process.env.PERO_TEST_REDIS_URL },
+          stdio: ['pipe', 'pipe', 'ignore'], timeout: 60000,
+        });
+      const exited = require('node:events').once(child, 'exit');
+      try {
+        const lines = require('node:readline').createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+        stage = 'template-start';
+        const {value: url} = await lines.next();
+        assert.ok(url.startsWith(base + '/oauth2/authorize?'));
+        stage = 'template-authorize';
+        await page.goto(url);
+        const screen = new URL(page.url()).pathname;
+        stage = ["login","consent","callback","error","access"].find(name=>screen.endsWith("/"+name)) || "template-navigation";
+        if (new URL(page.url()).pathname === '/sso/consent') {
+          await page.getByRole('button', { name: /^(允许访问|确认并继续登录)$/ }).click();
+        }
+        await page.getByText('RP callback').waitFor();
+        stage = 'template-callback';
+        child.stdin.write(page.url() + '\n');
+        const {value: stepUp} = await lines.next();
+        assert.ok(stepUp.startsWith(base + '/oauth2/authorize?'));
+        assert.equal(new URL(stepUp).searchParams.get('prompt'), 'mfa');
+        stage = 'template-step-up';
+        await page.goto(stepUp);
+        const otp = page.locator('input[name=code][autocomplete=one-time-code]');
+        await otp.waitFor();
+        process.stdout.write('otp');
+        const [value] = await require('node:events').once(process.stdin, 'data');
+        process.stdin.pause();
+        await otp.fill(value.toString());
+        await page.getByRole('button', {name: '验证并继续'}).click();
+        stage = 'template-step-up-callback';
+        await page.getByText('RP callback').waitFor();
+        child.stdin.end(page.url() + '\n');
+        const [code] = await exited;
+        stage = `template-finish-${code}`;
+        assert.equal(code, 0);
+      } finally {
+        child.kill();
+      }
+    }
     stage = 'logout';
     assert.ok((await context.cookies()).some((c) => c.name === 'pero_sso'));
     const end = new URLSearchParams({ id_token_hint: first.id_token, post_logout_redirect_uri: `${rp}/out`, state });

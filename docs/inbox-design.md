@@ -1,16 +1,18 @@
 # 站内消息中心
 
-**当前实现**　页面可见时，顶栏铃铛每 30 秒刷新本人未读数。收件箱支持查看、未读筛选、全部已读、归档及恢复。安全变更由服务事务写入，组织邀请和审批决定由数据库触发器写入，限期授权由到期任务生成提醒。数据以 `inbox_messages` 和 `account_messages` 视图为准，采用 UUIDv7 游标和 90 天保留期。列表与操作共用 `/account/messages`，POST 提交 `id` 和 `action=read|read_all|read_snapshot|archive|restore`。摘要只返回计数和账户范围标记。站内到期提醒通过 `user_app_access.inbox_reminded_until` 跟踪已通知的截止时间，和外部通知分开去重。改期后重新判断，恢复到曾通知过的截止时间时复用原消息。无需独立配置。
+**当前实现**　页面可见时，顶栏铃铛每 30 秒刷新本人未读数。收件箱支持查看、未读筛选、全部已读、归档及恢复。安全变更由服务事务写入，组织邀请和审批决定由数据库触发器写入，限期授权由到期任务生成提醒。数据以 `inbox_messages` 和 `account_messages` 视图为准，采用 UUIDv7 游标和 90 天保留期。列表与操作共用 `/account/messages`，POST 提交 `id` 和 `action=read|read_snapshot|archive|restore`。摘要只返回计数和账户范围标记。站内到期提醒通过 `user_app_access.inbox_reminded_until` 跟踪已通知的截止时间，和外部通知分开去重。改期后重新判断，恢复到曾通知过的截止时间时复用原消息。无需独立配置。
 
-### 直达与兼容升级
+`tenant_app_suggested` 提醒，仅对该组织的当前所有者可见。`target=tenant` 使用固定的组织详情页，同一组织与应用一天内只生成一轮提醒。普通成员不能代替所有者申请。
 
-[迁移 004](../services/user-center/migrations/004_application_portal_and_inbox.sql) 记录应用或组织恢复启用、限期资格重新生效的事务。恢复可见的旧提醒或邀请不会被恢复前的“全部已读”误标。升级前打开的签名确认需要刷新，原 `read_all` 表单仍按原语义处理。
+### 直达与已读确认
+
+[初始化结构](../services/user-center/migrations/001_init.sql) 记录消息发布、成员激活、应用或组织恢复启用、限期资格生效的事务号。恢复前的“全部标为已读”不会误标重新可见的提醒和邀请。
 
 - 列表保留 `current`（业务是否仍有效）和 `unread`，增加 `target` 和 `target_id`。仅当前消息提供固定入口：`invitation` → `/account/requests?invitation=<邀请 ID>`，`request` → `/account/requests?request=<原申请 ID>`，`application` → `/account/applications?app=<应用 ID>&reminder=<消息 ID>`。安全事件指向会话、身份、个人资料、改密或账户安全设置。未知类型无入口；已失效事件保留历史，不再返回业务标识、名称和期限。退组后组织申请结果和对应未读数不可见。
-- 定位查询只返回当前收件人的原记录，不按名称匹配，不加载其他申请或邀请；不带参数仍为原列表。原页确认接受邀请或申请续期。从提醒申请使用 `reminder_renew`、`reminder_direct` 或 `reminder_join` 并携带 `reminder_id`，旧服务无法误当普通申请；服务端在资格锁内重新核对截止，已改期返回 `409 reminder_changed`。查看列表、定位、已读和归档不会触发办理。已读写入失败时可选“继续查看”，返回时保留原消息筛选与游标。
-- 有内容的非归档首页增加 `snapshot`。新页面提交 `action=read_snapshot`、第一条消息 `id`、`snapshot` 及 CSRF。签名绑定会话和游标，有效一小时；失效后刷新再操作。写入同时检查当前可见性、游标和发布事务在列表快照中的可见性，即使更早分配 UUID 的消息较晚提交也保持未读。旧版 `read_all` 不带快照，仍按当前可见性与 UUID 上界处理；新页面遇到旧服务保留旧操作，不根据消息种类猜测记录。
+- 定位查询只返回当前收件人的原记录，不按名称匹配，不加载其他申请或邀请；不带参数仍为原列表。原页确认接受邀请或申请续期。从提醒申请使用 `renew`、`direct` 或 `join` 并携带 `reminder_id`。服务端在资格锁内重新核对截止，已改期返回 `409 reminder_changed`。查看列表、定位、已读和归档不会触发办理。已读写入失败时可选“继续查看”，返回时保留原消息筛选与游标。
+- 有内容的非归档首页增加 `snapshot`。页面提交 `action=read_snapshot`、第一条消息 `id`、`snapshot` 及 CSRF。签名绑定会话和游标，有效一小时；失效后刷新再操作。写入同时检查当前可见性、游标和发布事务在列表快照中的可见性，即使更早分配 UUID 的消息较晚提交也保持未读。
 - 铃铛摘要包含未读数及用于核对当前账户的 `inbox_scope`，不含消息内容，不刷新空闲时限。可见页面每 30 秒、重新聚焦和操作后更新；跨标签只发送刷新信号。问号表示未知，临时故障保留同一会话的上次数字并给出警示，恢复后自动更新。
-- 迁移 004 在同一事务中对 `inbox_messages`、`tenant_members`、`apps`、`tenants` 和 `user_app_access` 短暂加排他锁，分步增加可空发布事务号和新行默认值，另由触发器记录加入或重新加入组织的事务。旧确认不会误读重新入组后才可见的消息。存量行不改写；保留原消息、已读、归档和去重状态。先完成迁移再切换服务和静态资源；旧二进制拒绝新历史，不混跑。按[迁移恢复步骤](database-migrations.md)优先向前修复，不删除迁移或重置消息。
+- 每个可见性事务号均非空。批量确认时校验发布与可见性边界，缺失、过期或跨会话的确认直接失败。
 
 ---
 
@@ -43,9 +45,9 @@
 
 | 事件 | 收件人与落点 | 生产位置与去重依据 |
 | --- | --- | --- |
-| `tenant_invitation` | `invitee_id` → 我的申请与邀请 | [tenant::invite](../services/user-center/src/service/tenant.rs) 插入时返回邀请 ID。来自管理页面和租户 API 的操作共用该路径，按邀请 ID 唯一 |
-| `app_request_approved`、`app_request_rejected` | 申请人 → 我的申请与邀请 | [application_request::review](../services/user-center/src/service/application_request.rs) 在实际决定及授予成功后，按 `application_access_requests.id` 唯一。区分加入和续期 |
-| `tenant_app_approved`、`tenant_app_rejected` | 发起申请的 `requested_by` → 我的申请与邀请 | [tenant_admin](../services/user-center/src/service/tenant_admin.rs) 正常审批及直接开通结清待审的路径，按 `tenant_app_requests.request_id` 唯一。发起人已退出时不发送组织详情 |
+| `tenant_invitation` | `invitee_id` → 我的申请与邀请 | [tenant::invite](../services/user-center/src/service/organizations/tenant/invitation.rs) 插入时返回邀请 ID。来自管理页面和租户 API 的操作共用该路径，按邀请 ID 唯一 |
+| `app_request_approved`、`app_request_rejected` | 申请人 → 我的申请与邀请 | [application_request::review](../services/user-center/src/service/admission/application_request.rs) 在实际决定及授予成功后，按 `application_access_requests.id` 唯一。区分加入和续期 |
+| `tenant_app_approved`、`tenant_app_rejected` | 发起申请的 `requested_by` → 我的申请与邀请 | [tenant_admin](../services/user-center/src/service/organizations/tenant_admin.rs) 正常审批及直接开通结清待审的路径，按 `tenant_app_requests.request_id` 唯一。发起人已退出时不发送组织详情 |
 | `app_access_expiring` | 资格持有人 → 我的应用 | 复用[到期任务](../services/user-center/src/task/access_expiry.rs)的 24 小时窗口，按应用 ID 和显式合并截止时间唯一 |
 | `password_changed`、`password_reset_completed`、`admin_password_reset`、`contact_changed` | 账户本人 → 账户安全 | 本人改密、找回、管理员变更和联系方式确认的成功事务。一次操作一个事件 ID，联系方式变更向旧、新渠道投递时复用同一个 ID |
 | `identity_linked`、`identity_unlinked`、`mfa_enabled`、`mfa_changed`、`mfa_recovery`、`sessions_revoked` | 账户本人 → 登录方式、账户安全或设备列表 | 绑定、解绑、验证器变更、恢复和管理员处置的成功事务，使用操作 ID |
@@ -76,9 +78,9 @@
 
 1. 先按原服务的锁顺序完成业务状态变更和审计，再写消息。对业务事件用“邀请 ID”“申请 ID”“应用 ID 加 UTC 微秒截止”构造键。安全操作在操作边界分配 UUID，所有接收渠道共享该值。重试同一业务操作须沿用同一事件标识，只有真实的新变更才生成新标识。
 2. 使用 `INSERT ... ON CONFLICT ... DO UPDATE ... RETURNING last_seq` 在事务中递增收件人序号。取得该行锁后用新语句确认用户未软注销，再插入消息，重复事件用唯一约束忽略。序号允许空洞。多收件人时按用户 UUID 升序锁定，取得序号锁后不再反向锁定业务对象。到期任务先选定并锁定整批资格，随后按收件人顺序写入。
-3. 账户注销在 [close_account](../services/user-center/src/service/account_security.rs) 的同一事务内按相同规则确保并锁住序号行，清理本人消息及序号。并发发布须在收件人锁和用户状态复核下完成，若用户已软注销则跳过该收件人，删除本次新建的空序号行，禁止注销后重新留下个人数据。停用账户保留未过保留期的消息，禁止读取。
+3. 账户注销在 [close_account](../services/user-center/src/service/accounts/account_security.rs) 的同一事务内按相同规则确保并锁住序号行，清理本人消息及序号。并发发布须在收件人锁和用户状态复核下完成，若用户已软注销则跳过该收件人，删除本次新建的空序号行，禁止注销后重新留下个人数据。停用账户保留未过保留期的消息，禁止读取。
 4. 业务、审计、需要的外部通知入队和站内写入一并提交。首版启用的事件出现数据库写入故障时整笔回滚并返回 503，尤其不能在消息尚未提交时显示审批成功。外部网关发送仍在事务外进行，其超时、重试、过期或取消均不撤销站内消息。消息中心查询失败只影响消息区域。审批、密码重置等业务写入出现连续的站内发布错误时，运维可统一关闭站内消息开关恢复原流程，记录故障时间段和遗漏事件范围。
-5. [security::notify](../services/user-center/src/service/security.rs) 会遍历已验证渠道，联系方式变更还会对旧、新接收方分别调用它。站内发布放在上层业务操作完成处，外部发信继续走 [notify::enqueue](../services/user-center/src/service/notify.rs)。禁止从加密 outbox、网关响应或 `notification_deliveries` 反推用户消息。未验证联系方式也能收到安全提醒。
+5. [security::notify](../services/user-center/src/service/authentication/security.rs) 会遍历已验证渠道，联系方式变更还会对旧、新接收方分别调用它。站内发布放在上层业务操作完成处，外部发信继续走 [notify::enqueue](../services/user-center/src/service/messaging/notify/mod.rs)。禁止从加密 outbox、网关响应或 `notification_deliveries` 反推用户消息。未验证联系方式也能收到安全提醒。
 
 ### 到期提醒
 
@@ -96,8 +98,8 @@
 | 场景 | 列表和摘要规则 |
 | --- | --- |
 | 安全事件 | 始终对本人显示。点击进入对应的固定站内页 |
-| 组织邀请 | 复用 [received_invitations](../services/user-center/src/service/tenant.rs) 的收件人和状态规则。接受、撤销、替换或过期后保留历史，取消办理按钮并从未读数排除。原记录已清理时用通用文案 |
-| 个人或组织审批结果 | 以 `id` 或 `request_id` 精确关联，复用 [for_applicant](../services/user-center/src/service/application_request.rs) 的归属和成员过滤。原申请被下一次申请覆盖时只保留历史结果，不能误指新申请。失去组织成员资格或组织解散时隐藏相关消息和数量 |
+| 组织邀请 | 复用 [received_invitations](../services/user-center/src/service/organizations/tenant/invitation.rs) 的收件人和状态规则。接受、撤销、替换或过期后保留历史，取消办理按钮并从未读数排除。原记录已清理时用通用文案 |
+| 个人或组织审批结果 | 以 `id` 或 `request_id` 精确关联，复用 [for_applicant](../services/user-center/src/service/admission/application_request.rs) 的归属和成员过滤。原申请被下一次申请覆盖时只保留历史结果，不能误指新申请。失去组织成员资格或组织解散时隐藏相关消息和数量 |
 | 显式资格提醒 | 只在当前有效截止仍等于消息截止且未到期时可办理。改期、禁止访问、停用或到期后仅显示历史。申请续期资格由目标页单独判断 |
 
 采用同一个按收件人过滤的 SQL 查询片段，为列表、筛选、详情、未读计数与批量已读提供 `visible`、`attention` 和 `target`。未读计数为当前可见、未归档、未读且仍需关注的行数。过时消息显示“已失效”而非未读红点。列表只对当前页批量读取展示信息，禁止每行单独访问数据库。展示名称使用纯文本，生成时间按当前语言和时区格式化。
@@ -115,19 +117,19 @@
 
 列表按 `seq DESC` 每页 20 条，`before` 为上一页最后一条序号，下一页严格小于该值。首次响应在同一数据库快照中读取 `inbox_heads.last_seq` 作为 `through`，空箱为 0。批量操作拒绝非法、溢出和大于当前序号的值。按 `seq <= through` 更新，重复提交不影响之后到达的消息。单条和批量成功沿用 `json_ok_with_data`。GET 永远不改变已读状态。
 
-行 DTO 仅含 `id,category,kind,created_at,read_at,archived_at,state,params,target`，其中 `params` 按类型提供安全名称、意图和期限。目标使用枚举及允许的业务 ID，前端固定映射到 `/account/requests`、`/account/applications?app={id}`、`/account/security`、`/account/passkeys`、`/account/identities` 或 `/account/sessions`。门户尚未升级时可忽略定位参数。服务端不下发任意 URL。旧客户端遇到未知类型仅显示通用提示，不提供跳转。
+行 DTO 提供消息 ID、种类、时间、可见性、未读状态和受控的目标。目标由枚举及业务 ID 指定，前端映射到固定站内路径。服务端不下发任意 URL。无法识别的目标不提供跳转。
 
 ## 前端和交互
 
-- 在 `layout.tsx` 的个人和管理工作区共用一个铃铛，未读超过 99 显示“99+”，辅助文本提供准确数值。弹层按时间展示最近未读、分类、相对时间和“全部消息”。管理员审批徽标继续使用独立的 `pending-approvals.ts`。
-- 新增 `inbox.tsx`、`use-inbox-summary.ts`，在 `contracts.ts`、`page-content.tsx` 注册页面。使用已有 MUI、`Panel`、`DataList`、`useAction` 和确认弹窗。移动端使用单列，筛选写入地址栏。支持键盘焦点、Esc 关闭和语言即时切换。中英文模板按 `kind` 渲染，未知业务名称回退为通用文案。
+- 在 `app/layout.tsx` 的个人和管理工作区共用一个铃铛，未读超过 99 显示“99+”，辅助文本提供准确数值。弹层按时间展示最近未读、分类、相对时间和“全部消息”。管理员审批徽标继续使用独立的 `pending-approvals.ts`。
+- 在[消息模块](../frontend/src/features/messaging)维护收件箱、铃铛和摘要刷新，在 `api/contracts.ts`、`app/page-content.tsx` 注册页面。使用已有 MUI、`Panel`、`DataList`、`useAction` 和确认弹窗。移动端使用单列，筛选写入地址栏。支持键盘焦点、Esc 关闭和语言即时切换。中英文模板按 `kind` 渲染，未知业务名称回退为通用文案。
 - 用户点击消息后展示详情并显式 POST 标记已读。请求失败时提示重试，不假装已读，仍可从固定入口办理。查看列表、预取和浏览器返回均不触发业务写入。归档和恢复后刷新当前页，最后一条移走时回到上一页。
-- 参考[待办刷新](../frontend/src/pending-approvals.ts)，可见时每 30 秒轮询，重新获得焦点、完成变更时立即刷新。隐藏时暂停，同一工作区只保留一个请求。多标签只广播“重新拉取”信号，不广播内容。会话切换、退出、401/403 或 `redirect` 立即清空缓存并中止旧请求。短暂 503 保留同一会话的最近结果并标为暂不可用，初次失败不显示虚假零值。
+- 参考[待办刷新](../frontend/src/features/access/pending-approvals.ts)，可见时每 30 秒轮询，重新获得焦点、完成变更时立即刷新。隐藏时暂停，同一工作区只保留一个请求。多标签只广播“重新拉取”信号，不广播内容。会话切换、退出、401/403 或 `redirect` 立即清空缓存并中止旧请求。短暂 503 保留同一会话的最近结果并标为暂不可用，初次失败不显示虚假零值。
 - 认证、恢复、授权同意页和匿名首页不查询消息。所有返回使用 `no-store`，浏览器不持久化正文。门户可复用同一摘要，消息接口失败不妨碍打开应用。
 
 ## 发布与验收
 
-拟增加 `[inbox].enabled` 和 `retention.inbox_message_days`，首发默认关闭，保留期默认 90 天，设置 0 停止定期清理。按[迁移规则](database-migrations.md)创建表、索引并更新 `verify.sql`。先升级所有写入实例，再同时打开生产和读取。仅处理生效后的事件及仍处于提醒窗口的资格，不解密历史通知做回填。关闭开关停止发布、轮询和提醒，保留原业务入口、已存记录及注销清理。
+收件箱默认启用。定时任务分批清理超过 90 天的消息，未读状态不延长保留期。
 
 [清理任务](../services/user-center/src/task/cleanup.rs)按 `created_at,id` 分批清除超过保留期且已结束办理的消息，保留未到期邀请和有效提醒到其截止。序号不回收。观察按类型统计的写入量、重复量、失败、提醒延迟、摘要耗时和清理积压。日志只保留请求编号、类型、错误类别和耗时，禁止记录消息内容及收件人资料。
 

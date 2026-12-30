@@ -1,6 +1,6 @@
 //! Expiry is enforced on reads. This worker settles sessions, sync events and reminders.
 use crate::{
-    service::{admin, application_request, notify},
+    service::{administration::admin, messaging::notify},
     state::app::AppState,
 };
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
@@ -21,24 +21,62 @@ pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
+const DUE_REQUESTS: &str = "SELECT id,expires_at FROM current_app_requests
+    WHERE stored_status='pending' AND requested_until IS NOT NULL
+      AND expires_at<=statement_timestamp()";
+
 pub async fn run(state: &AppState) -> Result<bool, DbErr> {
+    // Idle replicas only probe the two deadline indexes. Re-select actual work
+    // under the policy lock, since another replica may have settled it meanwhile.
+    let work = state
+        .db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "SELECT EXISTS({DUE_REQUESTS}) OR EXISTS(
+                     SELECT FROM user_app_access WHERE explicit_until<=statement_timestamp()
+                 ) AS expired, EXISTS(
+                     SELECT FROM user_app_access WHERE explicit_until>statement_timestamp()
+                       AND explicit_until<=statement_timestamp()+interval '24 hours'
+                 ) AS reminders"
+            ),
+        ))
+        .await?
+        .expect("EXISTS returns a row");
+    if !work.try_get::<bool>("", "expired")? {
+        return if work.try_get("", "reminders")? {
+            send_reminders(state).await
+        } else {
+            Ok(false)
+        };
+    }
+
     let txn = state.db.begin().await?;
     admin::lock_policy(&txn).await?;
-    let more_requests = application_request::close_expired(&txn).await?;
+    let closed = txn
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "UPDATE application_access_requests r SET status='closed',updated_at=due.expires_at
+             FROM ({DUE_REQUESTS} ORDER BY expires_at LIMIT 100) due WHERE r.id=due.id"
+            ),
+        ))
+        .await?
+        .rows_affected();
     let due = txn
         .query_all_raw(Statement::from_string(
             DbBackend::Postgres,
             "WITH due AS MATERIALIZED (
-                SELECT user_id,app_id FROM user_app_access
-                WHERE explicit_until<=statement_timestamp()
-                ORDER BY explicit_until,app_id,user_id LIMIT 100
-             )
-             SELECT pero_reconcile_access(user_id,app_id) FROM due ORDER BY app_id,user_id",
+            SELECT user_id,app_id FROM user_app_access
+            WHERE explicit_until<=statement_timestamp()
+            ORDER BY explicit_until,app_id,user_id LIMIT 100
+         )
+         SELECT pero_reconcile_access(user_id,app_id) FROM due ORDER BY app_id,user_id",
         ))
         .await?;
     txn.commit().await?;
     let more_reminders = send_reminders(state).await?;
-    Ok(more_requests || due.len() == 100 || more_reminders)
+    Ok(closed == 100 || due.len() == 100 || more_reminders)
 }
 
 async fn send_reminders(state: &AppState) -> Result<bool, DbErr> {
@@ -76,9 +114,7 @@ async fn send_reminders(state: &AppState) -> Result<bool, DbErr> {
     // Claim and enqueue atomically. A cancelled message can be replaced after a
     // contact change or reactivation. Queued, retrying and delivered jobs stay unique.
     let reminders = txn
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "WITH due AS (
+        .query_all_raw(crate::db::pg("WITH due AS (
                 SELECT a.user_id,a.app_id,
                        CASE WHEN $1 AND u.email_verified_at IS NOT NULL THEN u.email::text END AS email,
                        u.phone::text

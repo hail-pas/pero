@@ -13,7 +13,7 @@ import type { ThemeOptions } from "./types";
 
 // ----------------------------------------------------------------------
 
-export const baseTheme: ThemeOptions = {
+const baseTheme: ThemeOptions = {
   colorSchemes: {
     light: {
       palette: palette.light,
@@ -32,16 +32,6 @@ export const baseTheme: ThemeOptions = {
   cssVariables: themeConfig.cssVariables,
 };
 
-// ----------------------------------------------------------------------
-
-type CreateThemeProps = {
-  themeOverrides?: ThemeOptions;
-};
-
-export function createTheme({
-  themeOverrides = {},
-}: CreateThemeProps = {}): Theme {
-  const theme = createMuiTheme(baseTheme, themeOverrides);
-
-  return theme;
+export function createTheme(themeOverrides: ThemeOptions): Theme {
+  return createMuiTheme(baseTheme, themeOverrides);
 }

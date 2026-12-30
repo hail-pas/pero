@@ -1,6 +1,6 @@
 use crate::{
     cache,
-    service::{ManagementError as Error, passkey},
+    service::{ManagementError as Error, authentication::passkey},
     state::app::AppState,
     web::{account::security::AccountContext, login_flow, util},
 };
@@ -69,9 +69,7 @@ pub async fn start(
     ip: ClientIp,
     Form(f): Form<Start>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     if let Err(status) = login_flow::check_login_start_rate_limit(&state, ip).await {
         return status.into_response();
     }
@@ -139,9 +137,7 @@ pub async fn finish(
     headers: HeaderMap,
     Form(f): Form<Finish>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     let result = async {
         let hash = ChallengeId(f.ceremony_id).hash(&f.csrf_token);
         let login = state
@@ -218,9 +214,7 @@ pub async fn manage(
     account: AccountContext,
     Form(f): Form<Manage>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &f.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, f);
     let result = async {
         let invalid = Error::Invalid("invalid_request");
         match f.action.as_str() {

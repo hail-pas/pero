@@ -1,15 +1,24 @@
-use crate::service::permissions::Permission as P;
-use crate::service::portal::management;
+use crate::{
+    service::{
+        administration::permissions::Permission as P,
+        applications::{
+            app::{self, AppUpdate},
+            portal::management,
+        },
+    },
+    state::app::AppState,
+    web::{
+        dashboard::{
+            dto::{AppDetailView, AppFormData, AppFormView, AppListView},
+            guard::AdminContext,
+        },
+        util::{self, ManagementForm, view_response},
+    },
+};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
-
-use crate::service::app::{self, AppUpdate};
-use crate::state::app::AppState;
-use crate::web::dashboard::dto::{AppDetailView, AppFormData, AppFormView, AppListView};
-use crate::web::dashboard::guard::{AdminContext, AdminPage};
-use crate::web::util::{self, view_response};
 
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
@@ -25,33 +34,24 @@ pub async fn list(
     jar: CookieJar,
     Query(query): Query<ListQuery>,
     admin: AdminContext,
-) -> Response {
+) -> util::PageResult {
     let pending_for = query.pending.then_some(admin.user.id);
-    let access = admin.access.clone();
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
+    let access = &admin.access;
 
     let page_num = crate::config::page_number(query.page);
     let q = query.q.unwrap_or_default();
     let status_filter = query.status.unwrap_or_default();
-    let (apps_list, total_pages) = match crate::db::helper::admin::list_apps(
+    let (apps_list, total_pages) = crate::db::helper::admin::list_apps(
         &state.db,
         page_num,
         &q,
         &status_filter,
-        &access,
+        access,
         pending_for,
     )
-    .await
-    {
-        Ok(data) => data,
-        Err(error) => return util::dependency_error(error),
-    };
+    .await?;
 
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     let tpl = AppListView {
         layout,
         csrf_token,
@@ -61,29 +61,21 @@ pub async fn list(
         q,
         status_filter,
     };
-    view_response("AppListView", tpl, jar)
+    Ok(view_response("AppListView", tpl, jar))
 }
 
 pub async fn new_form(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: AdminContext,
-) -> Response {
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
+) -> util::PageResult {
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
 
     let tpl = AppFormView {
         layout,
         csrf_token,
         mode: "create".to_owned(),
-        categories: match management::categories(&state.db, false).await {
-            Ok(items) => items,
-            Err(error) => return util::management_response(Err(error)),
-        },
+        categories: management::categories(&state.db, false).await?,
         app_id: String::new(),
         form: AppFormData {
             max_sessions: 1,
@@ -93,18 +85,16 @@ pub async fn new_form(
         },
         error: String::new(),
     };
-    view_response("AppFormView", tpl, jar)
+    Ok(view_response("AppFormView", tpl, jar))
 }
 
-pub async fn create(
+pub(super) async fn create(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: super::guard::AdminContext,
-    axum::Form(form): axum::Form<AppFormData>,
+    ManagementForm(form): ManagementForm<AppFormData>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
 
     let input = app_input(&form);
     util::management_response(
@@ -117,42 +107,32 @@ pub async fn detail(
     jar: CookieJar,
     Path(id): Path<uuid::Uuid>,
     admin: AdminContext,
-) -> Response {
-    let access = admin.access.clone();
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
-    let app = match crate::db::helper::admin::find_app_by_id(&state.db, id).await {
-        Ok(Some(a)) => a,
-        Err(error) => return util::dependency_error(error),
-        _ => return Redirect::to("/dashboard/apps").into_response(),
+) -> util::PageResult {
+    let access = &admin.access;
+    let Some(app) = crate::db::helper::admin::find_app_by_id(&state.db, id).await? else {
+        return Ok(Redirect::to("/dashboard/apps").into_response());
     };
 
     let clients = if !access.can_app(id, P::ClientsRead) {
         Vec::new()
     } else {
-        match crate::db::helper::admin::list_clients_by_app(&state.db, id).await {
-            Ok(data) => data,
-            Err(error) => return util::dependency_error(error),
-        }
+        crate::db::helper::admin::list_clients_by_app(&state.db, id).await?
     };
     let invitation_domains = if access.super_admin
         && !app.system
         && app.status == crate::db::enums::CommonStatus::Active
         && app.tenant_mode != "organization"
     {
-        match crate::service::enrollment::policy(&state.db, Some(id)).await {
+        match crate::service::admission::enrollment::policy(&state.db, Some(id)).await {
             Ok(policy) => policy.invitations_open().then_some(policy.domains),
             Err(crate::service::ManagementError::Invalid("enrollment_unavailable")) => None,
-            Err(error) => return util::management_response(Err(error)),
+            Err(error) => return Err(error),
         }
     } else {
         None
     };
 
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     let tpl = AppDetailView {
         layout,
         csrf_token,
@@ -161,7 +141,7 @@ pub async fn detail(
         invitation_domains,
         error: String::new(),
     };
-    view_response("AppDetailView", tpl, jar)
+    Ok(view_response("AppDetailView", tpl, jar))
 }
 
 pub async fn edit_form(
@@ -169,36 +149,29 @@ pub async fn edit_form(
     jar: CookieJar,
     Path(id): Path<uuid::Uuid>,
     admin: AdminContext,
-) -> Response {
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-        ..
-    } = AdminPage::new(&state, jar, admin);
-    let app = match crate::db::helper::admin::find_app_by_id(&state.db, id).await {
-        Ok(Some(a)) => a,
-        Err(error) => return util::dependency_error(error),
-        _ => return Redirect::to("/dashboard/apps").into_response(),
+) -> util::PageResult {
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    let Some(app) = crate::db::helper::admin::find_app_by_id(&state.db, id).await? else {
+        return Ok(Redirect::to("/dashboard/apps").into_response());
     };
     if app.system {
-        return Redirect::to(&format!("/dashboard/apps/{}", app.id)).into_response();
+        return Ok(Redirect::to(&format!("/dashboard/apps/{}", app.id)).into_response());
     }
 
-    let settings = match management::settings(&state.db, id, false).await {
-        Ok(settings) => settings,
-        Err(error) => return util::management_response(Err(error)),
-    };
+    let (settings, categories) = tokio::try_join!(
+        management::settings(&state.db, id, false),
+        management::categories(&state.db, false),
+    )?;
     let tpl = AppFormView {
         layout,
         csrf_token,
         mode: "edit".to_owned(),
-        categories: settings.categories,
+        categories,
         app_id: app.id.to_string(),
         form: AppFormData {
             csrf_token: String::new(),
-            code: app.code.clone(),
-            name: app.name.clone(),
+            code: app.code,
+            name: app.name,
             category_id: settings.category_id.map(|id| id.to_string()),
             portal_revision: settings.revision,
             description: app.description.unwrap_or_default(),
@@ -211,19 +184,17 @@ pub async fn edit_form(
         },
         error: String::new(),
     };
-    view_response("AppFormView", tpl, jar)
+    Ok(view_response("AppFormView", tpl, jar))
 }
 
-pub async fn update(
+pub(super) async fn update(
     State(state): State<AppState>,
     jar: CookieJar,
     admin: super::guard::AdminContext,
     Path(id): Path<uuid::Uuid>,
-    axum::Form(form): axum::Form<AppFormData>,
+    ManagementForm(form): ManagementForm<AppFormData>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(
         app::update(
             &state.db,
@@ -251,6 +222,17 @@ fn app_input(form: &AppFormData) -> AppUpdate {
     }
 }
 
+pub async fn mfa(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    admin: AdminContext,
+    Path(id): Path<uuid::Uuid>,
+    axum::Form(form): axum::Form<super::dto::SetEnabled>,
+) -> Response {
+    util::require_csrf!(state, jar, form);
+    util::management_response(app::set_mfa(&state.db, &admin.actor(&state), id, form.enabled).await)
+}
+
 pub async fn set_enabled(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -258,9 +240,7 @@ pub async fn set_enabled(
     Path(id): Path<uuid::Uuid>,
     axum::Form(form): axum::Form<super::dto::SetEnabled>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(
         app::set_enabled(&state.db, &admin.actor(&state), id, form.enabled).await,
     )

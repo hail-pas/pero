@@ -4,9 +4,9 @@ mod client_examples;
 mod database;
 #[path = "support/passkey_reauth.rs"]
 mod passkey_reauth;
-use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use user_center::db::helper::cleanup;
-use user_center::{service::password::PasswordIdentityService, state::app::AppState};
+use user_center::service::accounts::password::PasswordIdentityService;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -22,11 +22,7 @@ async fn account_features() {
         "sso":{"cookie_signing_secret":"test-only-cookie-secret-long-enough","base_url":base},
         "oidc":{"issuer":base},"password_reset":{"signing_key":"test-only-reset-secret-long-enough"}
     })).unwrap();
-    let (db, _guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&cfg.redis).unwrap();
-    let http = pero_http_client_reqwest::ReqwestHttpClient::from_config(&cfg.http_config).unwrap();
-    let state = AppState::new(cfg, db.clone(), cache, http);
+    let (db, _guard, state) = database::start(cfg).await;
     let user = Uuid::now_v7();
     let provider = Uuid::now_v7();
     let app = Uuid::now_v7();
@@ -56,17 +52,10 @@ async fn account_features() {
             vec![user.into(), app.into()],
         ),
     ] {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            args,
-        ))
-        .await
-        .unwrap();
+        database::sql(&db, sql, args).await;
     }
-    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "INSERT INTO oauth_clients(app_id,identifier,type,redirect_uris,scopes,require_pkce)
-         VALUES($1,'portal-client','public',ARRAY['https://notes.example.org/callback'],ARRAY['openid'],true)",[app.into()])).await.unwrap();
+    database::sql(&db, "INSERT INTO oauth_clients(app_id,identifier,type,redirect_uris,scopes,require_pkce)
+         VALUES($1,'portal-client','public',ARRAY['https://notes.example.org/callback'],ARRAY['openid'],true)",[app.into()]).await;
     PasswordIdentityService::create(
         &db,
         user,
@@ -80,9 +69,40 @@ async fn account_features() {
     for _ in 0..2 {
         user_center::task::access_expiry::run(&state).await.unwrap();
     }
-    let count = db.query_one_raw(Statement::from_string(DbBackend::Postgres,"SELECT count(*) AS n FROM account_messages WHERE current AND kind='app_access_expiring'")).await.unwrap().unwrap().try_get::<i64>("","n").unwrap();
+    let count = database::row(
+        &db,
+        "SELECT count(*) AS n FROM account_messages WHERE current AND kind='app_access_expiring'",
+        [],
+    )
+    .await
+    .try_get::<i64>("", "n")
+    .unwrap();
     assert_eq!(count, 1);
     if std::env::var("PERO_BROWSER_TEST").as_deref() == Ok("1") {
+        // Use the actual queued links. No delivery worker runs in this fixture.
+        let mut recovery = state.clone();
+        let gateway = &mut std::sync::Arc::make_mut(&mut recovery.config).notification;
+        gateway.endpoint = "https://gateway.example.test".into();
+        gateway.bearer_token = "test-only".into();
+        let mut links = Vec::new();
+        for account in ["first_reset", "second_reset"] {
+            let address = format!("{account}@example.test");
+            database::sql(
+                &db,
+                "INSERT INTO users(username,email,email_verified_at) VALUES($1,$2,now())",
+                [account.into(), address.clone().into()],
+            )
+            .await;
+            user_center::service::accounts::recovery::request(&recovery, &address)
+                .await
+                .unwrap();
+            let link = database::row(&db,
+                "SELECT pgp_sym_decrypt(o.payload_enc,current_setting('app.encrypt_key'))::jsonb->>'link' AS link
+                 FROM notification_outbox o JOIN users u ON u.id=o.user_id
+                 WHERE u.username=$1::citext AND o.kind='reset_password'",
+                [account.into()]).await;
+            links.push(link.try_get::<String>("", "link").unwrap());
+        }
         let router = user_center::router::build(state.clone());
         let task = tokio::spawn(async move {
             axum::serve(
@@ -98,6 +118,7 @@ async fn account_features() {
                 "/../../frontend/tests/backend-account.cjs"
             ))
             .env("PERO_BROWSER_URL", base)
+            .env("PERO_RESET_LINKS", serde_json::to_string(&links).unwrap())
             .kill_on_drop(true)
             .output()
             .await
@@ -107,6 +128,17 @@ async fn account_features() {
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
+        );
+        let changed = database::row(
+            &db,
+            "SELECT array_agg(username::text) AS changed FROM users u JOIN identities i ON i.user_id=u.id
+             WHERE username IN ('first_reset','second_reset') AND i.kind='password'",
+            [],
+        )
+        .await;
+        assert_eq!(
+            changed.try_get::<Vec<String>>("", "changed").unwrap(),
+            ["second_reset"]
         );
     }
     // A new deadline should notify once. Restoring the old one must not notify again.
@@ -121,15 +153,13 @@ async fn account_features() {
         .unwrap();
         user_center::task::access_expiry::run(&state).await.unwrap();
     }
-    let reminders = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
-        "SELECT count(*) AS total, count(*) FILTER (WHERE current) AS active FROM account_messages WHERE kind='app_access_expiring'"))
-        .await.unwrap().unwrap();
+    let reminders = database::row(&db, "SELECT count(*) AS total, count(*) FILTER (WHERE current) AS active FROM account_messages WHERE kind='app_access_expiring'", []).await;
     assert_eq!(reminders.try_get::<i64>("", "total").unwrap(), 2);
     assert_eq!(reminders.try_get::<i64>("", "active").unwrap(), 1);
     // A backup identity can disappear after enrollment. Removing the last key
     // must then roll back without signing the user out.
     let session = database::account_session(&state, user).await;
-    use user_center::service::{ManagementError, passkey};
+    use user_center::service::{ManagementError, authentication::passkey};
     let (first, _) = passkey::start_registration(&state, &session, "only key")
         .await
         .unwrap();
@@ -139,21 +169,19 @@ async fn account_features() {
     assert!(first["user"]["id"].is_string());
     assert_eq!(first["user"]["id"], retry["user"]["id"]);
     let key = Uuid::now_v7();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    database::sql(
+        &db,
         "INSERT INTO user_passkeys(id,user_id,credential_id,credential,name)
          VALUES($1,$2,'test','{}','only key')",
         [key.into(), user.into()],
-    ))
-    .await
-    .unwrap();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    )
+    .await;
+    database::sql(
+        &db,
         "DELETE FROM identities WHERE user_id=$1",
         [user.into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
     assert!(matches!(
         passkey::manage(&state, &session, key, None).await,
         Err(ManagementError::Invalid("passkey_backup_required"))
@@ -219,16 +247,14 @@ async fn account_retention_and_device_invalidation() {
     assert_eq!(cleanup::clean_inbox(&db).await.unwrap(), 1);
     assert_eq!(cleanup::clean_device_authorizations(&db).await.unwrap(), 1);
     assert_eq!(cleanup::clean_revoked_service_tokens(&db).await.unwrap(), 1);
-    let row = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
-        "SELECT (SELECT count(*) FROM user_portal_apps) AS prefs,
+    let row = database::row(&db, "SELECT (SELECT count(*) FROM user_portal_apps) AS prefs,
                 (SELECT count(*) FROM user_portal_apps WHERE last_opened_at IS NULL AND favorited_at IS NOT NULL) AS favorites,
                 (SELECT count(*) FROM inbox_messages) AS messages,
                 (SELECT count(*) FROM revoked_service_tokens WHERE expires_at>now()) AS revocations,
                 count(*) FILTER (WHERE status='denied' AND expires_at>now() AND user_id IS NULL) AS denied,
                 count(*) FILTER (WHERE status='denied' AND user_id IS NOT NULL AND decided_at=created_at+interval '1 minute') AS approved,
                 count(*) FILTER (WHERE status='pending' AND expires_at<now()) AS expired
-         FROM device_authorizations"
-    )).await.unwrap().unwrap();
+         FROM device_authorizations", []).await;
     assert_eq!(row.try_get::<i64>("", "prefs").unwrap(), 2);
     for column in [
         "favorites",
@@ -261,15 +287,13 @@ async fn account_retention_and_device_invalidation() {
          FROM apps a WHERE g.app_id=a.id AND a.code IN ('a','c');
          SELECT pero_reconcile_access(user_id,app_id) FROM user_app_access WHERE explicit_until IS NOT NULL;",
     ).await.unwrap();
-    let row = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
-        "SELECT (SELECT count(*) FROM user_portal_apps) AS prefs,
+    let row = database::row(&db, "SELECT (SELECT count(*) FROM user_portal_apps) AS prefs,
                 (SELECT count(inbox_reminded_until) FROM user_app_access) AS reminders,
                 (SELECT count(*)=2 AND bool_and(d.status=CASE t.kind WHEN 'personal' THEN 'denied' ELSE 'approved' END)
                  FROM device_authorizations d JOIN tenants t ON t.id=d.tenant_id
                  JOIN apps a ON a.id=d.app_id WHERE a.code='c') AS scoped_revocation,
                 EXISTS (SELECT 1 FROM user_portal_apps p JOIN effective_user_app_access u USING(user_id,app_id)
-                        WHERE u.status='active' AND u.admission_origin='organization' AND p.last_opened_at IS NOT NULL) AS kept"
-    )).await.unwrap().unwrap();
+                        WHERE u.status='active' AND u.admission_origin='organization' AND p.last_opened_at IS NOT NULL) AS kept", []).await;
     assert_eq!(row.try_get::<i64>("", "prefs").unwrap(), 1);
     assert_eq!(row.try_get::<i64>("", "reminders").unwrap(), 0);
     assert!(row.try_get::<bool>("", "scoped_revocation").unwrap());

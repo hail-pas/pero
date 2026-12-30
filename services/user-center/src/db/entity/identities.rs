@@ -16,10 +16,12 @@ pub struct Model {
     pub kind: IdentityKind,
     #[sea_orm(
         column_type = "Text",
+        nullable,
         unique_key = "ux_identities_provider_subject_bound"
     )]
-    pub subject: String,
+    pub subject: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    #[serde(skip_serializing)]
     pub password_hash: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub password_algorithm: Option<String>,

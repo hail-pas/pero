@@ -1,4 +1,5 @@
 //! Audit metadata for authenticated dashboard writes; request/response bodies are never stored.
+use crate::web::navigation::UserLayout;
 use axum::{
     body::Body,
     extract::{MatchedPath, Path, Query, State},
@@ -7,12 +8,13 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, Iterable, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
-use super::guard::{AdminContext, AdminPage};
+use super::guard::AdminContext;
 use crate::{db::entity::audit_events, state::app::AppState, web::util};
 
 #[derive(Clone, Copy)]
@@ -23,9 +25,13 @@ pub(super) struct ResolvedTarget(pub String);
 
 fn pending_event(
     req: &Request<Body>,
-    actor: &crate::db::entity::users::Model,
     ip: Option<ipnetwork::IpNetwork>,
 ) -> audit_events::ActiveModel {
+    let actor = &req
+        .extensions()
+        .get::<AdminContext>()
+        .expect("admin middleware")
+        .user;
     let header = |name| {
         req.headers()
             .get(name)
@@ -57,7 +63,6 @@ fn pending_event(
 pub async fn run(
     state: &AppState,
     mut req: Request<Body>,
-    actor: &crate::db::entity::users::Model,
     next: axum::middleware::Next,
 ) -> Response {
     if req.method() != axum::http::Method::POST {
@@ -72,7 +77,7 @@ pub async fn run(
         Ok(v) => v,
         Err(e) => return util::dependency_error(e),
     };
-    let event = match pending_event(&req, actor, ip).insert(&state.db).await {
+    let event = match pending_event(&req, ip).insert(&state.db).await {
         Ok(event) => event,
         Err(error) => return util::dependency_error(error),
     };
@@ -137,25 +142,67 @@ pub struct ListQuery {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub to: Option<time::OffsetDateTime>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 struct AuditRow {
     id: Uuid,
     actor_id: Uuid,
     actor_username: String,
     action: String,
     target: String,
-    ip: Option<String>,
+    ip: Option<ipnetwork::IpNetwork>,
     outcome: String,
     http_status: Option<i32>,
     request_id: Option<String>,
     user_agent: Option<String>,
-    details: serde_json::Value,
     #[serde(with = "time::serde::rfc3339")]
     created_at: time::OffsetDateTime,
 }
+// Only redact the URL fields in the audit diff. Keep registered callbacks
+// unchanged, including static query parameters that OAuth must match exactly.
+fn redact_urls(mut details: Value) -> Value {
+    fn redact(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(redact),
+            Value::String(raw) => {
+                if url::Url::parse(raw)
+                    .is_ok_and(|url| url.username().is_empty() && url.password().is_none())
+                {
+                    if let Some(end) = raw.find(['?', '#']) {
+                        raw.truncate(end);
+                    }
+                } else {
+                    *raw = "***".into();
+                }
+            }
+            _ => {}
+        }
+    }
+    for field in [
+        "homepage_url",
+        "redirect_uris",
+        "post_logout_redirect_uris",
+        "account_sync_uri",
+        "backchannel_logout_uri",
+        "login_uri",
+    ] {
+        if let Some(Value::Object(change)) = details.get_mut(field) {
+            change.values_mut().for_each(redact);
+        }
+    }
+    details
+}
+
+#[derive(Serialize, sea_orm::FromQueryResult)]
+struct AuditDetail {
+    #[serde(flatten)]
+    #[sea_orm(nested)]
+    row: AuditRow,
+    details: Value,
+}
+
 #[derive(Serialize)]
 struct AuditListView {
-    layout: super::dto::DashboardLayout,
+    layout: UserLayout,
     csrf_token: String,
     rows: Vec<AuditRow>,
     page: u64,
@@ -170,6 +217,9 @@ fn visible_events(super_admin: bool) -> sea_orm::Select<audit_events::Entity> {
             "action NOT LIKE 'group.%' AND action NOT LIKE '/dashboard/groups%'
              AND action NOT LIKE '/dashboard/account-sync-deliveries/%'
              AND action NOT LIKE '/dashboard/logout-deliveries/%'
+             AND action NOT LIKE '/dashboard/apps/%/deliveries/%'
+             AND action NOT LIKE 'tenant.email_invitation.%'
+             AND action NOT IN ('user.offboard','user.transfer','/dashboard/users/{id}/lifecycle','/dashboard/clients/{id}/credentials')
              AND action <> '/dashboard/clients/{id}/resync'",
         ))
     }
@@ -180,16 +230,12 @@ pub async fn list(
     jar: CookieJar,
     admin: AdminContext,
     Query(query): Query<ListQuery>,
-) -> Response {
+) -> util::PageResult {
     let mut select = visible_events(admin.access.super_admin);
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-    } = AdminPage::new(&state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     let page = crate::config::page_number(query.page);
     if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
-        return pero_api_axum::json_error("invalid_request");
+        return Err(crate::service::ManagementError::Invalid("invalid_request"));
     }
 
     if !query.q.is_empty() {
@@ -215,55 +261,33 @@ pub async fn list(
     }
     if !query.outcome.is_empty() {
         if !matches!(query.outcome.as_str(), "pending" | "success" | "failure") {
-            return pero_api_axum::json_error("invalid_request");
+            return Err(crate::service::ManagementError::Invalid("invalid_request"));
         }
         select = select.filter(audit_events::Column::Outcome.eq(&query.outcome));
     }
     if let Some(actor) = query.actor_id {
         select = select.filter(audit_events::Column::ActorId.eq(actor));
     }
-    let paginator = select
-        .order_by_desc(audit_events::Column::CreatedAt)
-        .order_by_desc(audit_events::Column::Id)
-        .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
-    let result = async {
-        let total = paginator.num_pages().await?;
-        let rows = paginator
-            .fetch_page(page - 1)
-            .await?
-            .into_iter()
-            .map(|event| AuditRow {
-                id: event.id,
-                actor_id: event.actor_id,
-                actor_username: event.actor_username,
-                action: event.action,
-                target: event.target,
-                ip: event.ip.map(|ip| ip.to_string()),
-                outcome: event.outcome,
-                http_status: event.http_status,
-                request_id: event.request_id,
-                user_agent: event.user_agent,
-                details: event.details,
-                created_at: event.created_at,
-            })
-            .collect();
-        Ok::<_, sea_orm::DbErr>((rows, total))
-    }
-    .await;
-    match result {
-        Ok((rows, total_pages)) => util::view_response(
-            "AuditListView",
-            AuditListView {
-                layout,
-                csrf_token,
-                rows,
-                page,
-                total_pages,
-            },
-            jar,
-        ),
-        Err(error) => util::dependency_error(error),
-    }
+    // Keep potentially large and sensitive JSON out of every list query.
+    use audit_events::Column as C;
+    let select = select
+        .select_only()
+        .columns(C::iter().filter(|column| !matches!(column, C::Details)))
+        .order_by_desc(C::CreatedAt)
+        .order_by_desc(C::Id)
+        .into_model::<AuditRow>();
+    let (rows, total_pages) = crate::db::page(&state.db, select, page).await?;
+    Ok(util::view_response(
+        "AuditListView",
+        AuditListView {
+            layout,
+            csrf_token,
+            rows,
+            page,
+            total_pages,
+        },
+        jar,
+    ))
 }
 
 /// Explicitly select safe configuration fields; never serialize persistence models.
@@ -271,44 +295,44 @@ async fn snapshot(
     db: &sea_orm::DatabaseConnection,
     target: &str,
 ) -> Result<serde_json::Value, sea_orm::DbErr> {
-    use sea_orm::{DbBackend, FromQueryResult, Statement};
+    use sea_orm::FromQueryResult;
     let parts = target.split('/').collect::<Vec<_>>();
     let Some(id) = parts.get(3).and_then(|v| Uuid::parse_str(v).ok()) else {
         return Ok(serde_json::json!({}));
     };
-    let sql = match parts.get(2).copied() {
-        Some("apps") if parts.get(4) == Some(&"portal") => return Ok(serde_json::json!({})),
-        Some("apps") if parts.get(4) != Some(&"members") => {
-            // A legacy homepage can carry credentials even when the new edit removes them.
-            "SELECT jsonb_build_object('name',name,'code',code,'status',status,
-                'homepage_url',substring(homepage_url FROM '^[^?#]*'),
-                'category_id',s.category_id) AS value FROM apps a LEFT JOIN app_portal_settings s ON s.app_id=a.id WHERE a.id=$1"
+    let projection = match parts.get(2).copied() {
+        Some("apps") if !matches!(parts.get(4), Some(&"members" | &"portal")) => {
+            "SELECT name,code,status,homepage_url,enforce_mfa,s.category_id
+             FROM apps a LEFT JOIN app_portal_settings s ON s.app_id=a.id WHERE a.id=$1"
         }
         Some("users") => {
-            "SELECT jsonb_build_object('username',username,'nickname',nickname,'status',status,'email_verified',email_verified_at IS NOT NULL,'phone_verified',phone_verified_at IS NOT NULL) AS value FROM users WHERE id=$1"
+            "SELECT username,nickname,status,email_verified_at IS NOT NULL AS email_verified,
+                    phone_verified_at IS NOT NULL AS phone_verified FROM users WHERE id=$1"
         }
-        Some("clients") if parts.get(4) == Some(&"resync") => return Ok(serde_json::json!({})),
-        Some("clients") => {
-            "SELECT jsonb_build_object('identifier',identifier,'status',status,'type',type,'purpose',purpose,'service_introspection_enabled',service_introspection_enabled,'redirect_uris',redirect_uris,'post_logout_redirect_uris',post_logout_redirect_uris,'backchannel_logout_uri',backchannel_logout_uri,'account_sync_enabled',account_sync_enabled,'account_sync_uri',account_sync_uri,'scopes',scopes,'grant_types',grant_types,'require_pkce',require_pkce,'access_token_ttl_seconds',access_token_ttl_seconds,'refresh_token_ttl_seconds',refresh_token_ttl_seconds,'id_token_ttl_seconds',id_token_ttl_seconds,'previous_secret_expires_at',previous_secret_expires_at) AS value FROM oauth_clients WHERE id=$1"
+        Some("clients") if parts.get(4) != Some(&"resync") => {
+            "SELECT identifier,status,type,purpose,service_introspection_enabled,
+                    redirect_uris,post_logout_redirect_uris,backchannel_logout_uri,
+                    account_sync_enabled,account_sync_uri,scopes,grant_types,require_pkce,
+                    access_token_ttl_seconds,refresh_token_ttl_seconds,id_token_ttl_seconds,
+                    previous_secret_expires_at,secret_expires_at,secret_ttl_days,credential_owner
+             FROM oauth_clients WHERE id=$1"
         }
         Some("enrollments") => {
-            "SELECT jsonb_build_object('status',status,'reason',reason,'approved_by',approved_by,'approved_at',approved_at,'last_sent_at',last_sent_at,'manual_delivery',manual_delivery) AS value FROM enrollments WHERE id=$1"
+            "SELECT status,reason,approved_by,approved_at,last_sent_at,manual_delivery
+             FROM enrollments WHERE id=$1"
         }
         _ => return Ok(serde_json::json!({})),
     };
+    let sql = format!("SELECT to_jsonb(fields) AS value FROM ({projection}) fields");
     #[derive(FromQueryResult)]
     struct Snapshot {
         value: serde_json::Value,
     }
-    Ok(Snapshot::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [id.into()],
-    ))
-    .one(db)
-    .await?
-    .map(|v| v.value)
-    .unwrap_or(serde_json::json!({})))
+    Ok(Snapshot::find_by_statement(crate::db::pg(sql, [id.into()]))
+        .one(db)
+        .await?
+        .map(|v| v.value)
+        .unwrap_or(serde_json::json!({})))
 }
 fn changes(before: serde_json::Value, after: serde_json::Value) -> serde_json::Value {
     let mut result = serde_json::Map::new();
@@ -322,7 +346,7 @@ fn changes(before: serde_json::Value, after: serde_json::Value) -> serde_json::V
             }
         }
     }
-    serde_json::Value::Object(result)
+    redact_urls(Value::Object(result))
 }
 pub async fn detail(
     State(state): State<AppState>,
@@ -330,8 +354,9 @@ pub async fn detail(
     admin: AdminContext,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let event = match visible_events(admin.access.super_admin)
+    let mut event = match visible_events(admin.access.super_admin)
         .filter(audit_events::Column::Id.eq(id))
+        .into_model::<AuditDetail>()
         .one(&state.db)
         .await
     {
@@ -339,10 +364,11 @@ pub async fn detail(
         Ok(None) => return axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(e) => return util::dependency_error(e),
     };
-    let p = AdminPage::new(&state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    event.details = redact_urls(event.details);
     util::view_response(
         "AuditDetailView",
-        serde_json::json!({"layout":p.layout,"csrf_token":p.csrf_token,"event":{"id":event.id,"actor_id":event.actor_id,"actor_username":event.actor_username,"action":event.action,"target":event.target,"ip":event.ip.map(|v|v.to_string()),"user_agent":event.user_agent,"request_id":event.request_id,"outcome":event.outcome,"http_status":event.http_status,"created_at":event.created_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),"details":event.details}}),
-        p.jar,
+        serde_json::json!({"layout":layout,"csrf_token":csrf_token,"event":event}),
+        jar,
     )
 }

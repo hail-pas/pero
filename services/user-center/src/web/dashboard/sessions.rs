@@ -1,8 +1,10 @@
-use super::guard::{AdminContext, AdminPage};
+use super::guard::AdminContext;
 use crate::{
+    service::authentication::login,
     state::app::AppState,
     web::{
         account::security::{SessionRow, session_rows},
+        navigation::UserLayout,
         util,
     },
 };
@@ -12,7 +14,6 @@ use axum::{
     response::Response,
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::PaginatorTrait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,10 +23,10 @@ pub struct ListQuery {
 }
 #[derive(Serialize)]
 struct UserSecurityView {
-    layout: super::dto::DashboardLayout,
+    layout: UserLayout,
     csrf_token: String,
     user: super::dto::UserSummary,
-    login_lock: crate::service::login::LoginLockStatus,
+    login_lock: login::LoginLockStatus,
     rows: Vec<SessionRow>,
     mfa_enabled: bool,
     can_recover: bool,
@@ -39,58 +40,35 @@ pub async fn get(
     admin: AdminContext,
     Path(id): Path<Uuid>,
     Query(query): Query<ListQuery>,
-) -> Response {
-    let result = async {
-        let user = crate::db::helper::admin::find_user_by_id(&state.db, id)
-            .await?
-            .filter(|u| u.deleted_at.is_none())
-            .ok_or(crate::service::ManagementError::Invalid("not_found"))?;
-        let login_lock = crate::service::login::LoginService::new(&state.db, &state.cache)
-            .lock_status(id)
-            .await?;
-        let mfa_enabled = crate::service::security::mfa_enabled(&state.db, id).await?;
-        let can_recover = mfa_enabled
-            && id != admin.user.id
-            && user.status == crate::db::enums::UserStatus::Active;
-        let page = crate::config::page_number(query.page);
-        let pages = crate::db::helper::session::listed_for_user(
-            id,
-            state.config.sso.session_idle_ttl_seconds,
-        )
-        .paginate(&state.db, crate::config::DASHBOARD_PAGE_SIZE);
-        let total_pages = pages.num_pages().await?;
-        let rows = session_rows(
-            &state,
-            id,
-            pages.fetch_page(page - 1).await?,
-            admin.session.id,
-        )
+) -> util::PageResult {
+    let user = crate::db::helper::admin::find_user_by_id(&state.db, id)
+        .await?
+        .filter(|u| u.deleted_at.is_none())
+        .ok_or(crate::service::ManagementError::Invalid("not_found"))?;
+    let login_lock = login::LoginService::new(&state.db, &state.cache)
+        .lock_status(id)
         .await?;
-        let AdminPage {
+    let mfa_enabled = crate::service::authentication::security::mfa_enabled(&state.db, id).await?;
+    let can_recover =
+        mfa_enabled && id != admin.user.id && user.status == crate::db::enums::UserStatus::Active;
+    let page = crate::config::page_number(query.page);
+    let (rows, total_pages) = session_rows(&state, id, admin.session.id, page).await?;
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    Ok(util::view_response(
+        "UserSecurityView",
+        UserSecurityView {
             layout,
             csrf_token,
-            jar,
-        } = AdminPage::new(&state, jar, admin);
-        Ok::<_, crate::service::ManagementError>((
-            UserSecurityView {
-                layout,
-                csrf_token,
-                user: user.into(),
-                login_lock,
-                mfa_enabled,
-                can_recover,
-                rows,
-                page,
-                total_pages,
-            },
-            jar,
-        ))
-    }
-    .await;
-    match result {
-        Ok((view, jar)) => util::view_response("UserSecurityView", view, jar),
-        Err(e) => util::management_response(Err(e)),
-    }
+            user: user.into(),
+            login_lock,
+            mfa_enabled,
+            can_recover,
+            rows,
+            page,
+            total_pages,
+        },
+        jar,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -108,11 +86,9 @@ pub async fn post(
     Path(id): Path<Uuid>,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, input);
     if input.action == "recover_mfa" {
-        return match crate::service::recovery::issue_assisted_recovery(
+        return match crate::service::accounts::recovery::issue_assisted_recovery(
             &state,
             &admin.session,
             id,
@@ -127,7 +103,7 @@ pub async fn post(
         };
     }
     util::management_response(
-        crate::service::admin_sessions::change(
+        crate::service::administration::admin_sessions::change(
             &state,
             &admin.session,
             id,

@@ -13,7 +13,7 @@ use axum::{
 };
 use axum_extra::extract::cookie::CookieJar;
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 pub struct EndSessionQuery {
     pub id_token_hint: Option<String>,
     pub post_logout_redirect_uri: Option<String>,
@@ -100,7 +100,7 @@ async fn handle(
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    let plan = match crate::service::logout::prepare(
+    let plan = match crate::service::authentication::logout::prepare(
         state,
         query.id_token_hint.as_deref(),
         query.post_logout_redirect_uri.as_deref(),

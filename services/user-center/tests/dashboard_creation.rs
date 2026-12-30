@@ -7,9 +7,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use axum_extra::extract::{CookieJar, cookie::Cookie};
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::ConnectionTrait;
 use tower::ServiceExt;
-use user_center::{config::AppConfig, state::app::AppState};
 
 async fn post(
     app: &Router,
@@ -50,33 +49,16 @@ async fn post(
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL and PERO_TEST_REDIS_URL"]
 async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
     let fixture = database::DatabaseFixture::new().await;
-    let config: AppConfig = serde_json::from_value(serde_json::json!({
-        "database":{"url":fixture.url,"encrypt_key":"test-only-key","min_connections":1},
-        "redis":{"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},
-        "sso":{"cookie_signing_secret":"test-only-signing-secret-long-enough"},
-        "password_reset":{"signing_key":"test-only-reset-secret-long-enough"}
-    }))
-    .unwrap();
-    let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
-    fixture.migrate(&db).await;
-    let cache = pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap();
-    let http =
-        pero_http_client_reqwest::ReqwestHttpClient::from_config(&config.http_config).unwrap();
-    let state = AppState::new(config, db.clone(), cache, http);
+    let (db, guard, state) = fixture.start().await;
     let user_id = uuid::Uuid::now_v7();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    database::sql(
+        &db,
         "INSERT INTO users(id,username) VALUES($1,'dashboard_admin')",
         [user_id.into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
     db.execute_unprepared("INSERT INTO identity_providers(code,name,kind,issuer) VALUES('local','Local','local','https://issuer.example.test')").await.unwrap();
-    let (token, _) = state
-        .session_service()
-        .create(user_id, None, None, None, None)
-        .await
-        .unwrap();
+    let (token, _) = database::create_session(&state, user_id).await;
     db.execute_unprepared("INSERT INTO admin_roles(user_id,role) SELECT id,'super_admin' FROM users; INSERT INTO user_mfa(user_id,secret_enc,enabled) SELECT id,pgp_sym_encrypt('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',current_setting('app.encrypt_key')),true FROM users; UPDATE sso_sessions SET mfa_required=true,mfa_verified_at=now()").await.unwrap();
     let (jar, csrf) = state
         .web_security()
@@ -95,10 +77,23 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
         ("description", ""),
         ("homepage_url", ""),
         ("logo_url", ""),
+        ("tenant_mode", "personal"),
+        ("organization_access", "open"),
+        ("organization_auto_access", "false"),
+        ("max_sessions", "1"),
+        ("portal_revision", "0"),
     ];
     assert_eq!(
         post(&app, &cookies, "/dashboard/apps/new", &app_fields).await["code"],
         0
+    );
+    let long_name = "测".repeat(513);
+    let mut invalid_name = app_fields.clone();
+    invalid_name[1].1 = "long-name";
+    invalid_name[2].1 = &long_name;
+    assert_eq!(
+        post(&app, &cookies, "/dashboard/apps/new", &invalid_name).await["error"],
+        "app_name_too_long"
     );
     // Client updates accept settings without a mutable Client ID.
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -114,7 +109,7 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
         ("app_id", app_id.as_str()),
         ("identifier", "fixed-client"),
         ("client_type", "public"),
-        ("secret", ""),
+        ("login_uri", ""),
         ("name", "Client"),
         (
             "redirect_uris",
@@ -150,30 +145,94 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
         .unwrap()
         .unwrap();
     assert_eq!(client.access_token_ttl_seconds, 30);
-    let settings = client_fields
+    let mut settings = client_fields
         .iter()
         .copied()
         .filter(|(key, _)| !["identifier", "app_id"].contains(key))
         .collect::<Vec<_>>();
+    let app_edit = format!("/dashboard/apps/{app_id}/edit");
+    for field in [
+        "tenant_mode",
+        "organization_access",
+        "organization_auto_access",
+        "max_sessions",
+        "portal_revision",
+    ] {
+        let mut incomplete = app_fields.clone();
+        incomplete.retain(|(key, _)| *key != field);
+        incomplete[2].1 = "Unwanted name";
+        assert_eq!(
+            post(&app, &cookies, &app_edit, &incomplete).await["error"],
+            "invalid_request",
+            "{field}"
+        );
+    }
+    let saved = user_center::db::entity::apps::Entity::find_by_id(created_app.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, created_app);
+    let edit = format!("/dashboard/clients/{}/edit", client.id);
+    for field in [
+        "login_uri",
+        "require_pkce",
+        "access_token_ttl",
+        "refresh_token_ttl",
+        "id_token_ttl",
+    ] {
+        let mut incomplete = settings.clone();
+        incomplete.retain(|(key, _)| *key != field);
+        assert_eq!(
+            post(&app, &cookies, &edit, &incomplete).await["error"],
+            "invalid_request",
+            "{field}"
+        );
+    }
+    for (key, value) in [
+        ("secret", "test-private-field"),
+        ("identifier", "another-id"),
+        ("app_id", app_id.as_str()),
+    ] {
+        let mut invalid = settings.clone();
+        invalid.push((key, value));
+        let rejected = post(&app, &cookies, &edit, &invalid).await;
+        assert_eq!(rejected["error"], "invalid_request");
+        assert!(!rejected.to_string().contains(value));
+    }
+    let saved = user_center::db::entity::oauth_clients::Entity::find_by_id(client.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, client);
+    let callback = "https://client.example.test/callback?route=private-value";
+    settings
+        .iter_mut()
+        .find(|(key, _)| *key == "redirect_uris")
+        .unwrap()
+        .1 = "https://client.example.test/callback?route=private-value\ncom.example.app:/callback";
+    assert_eq!(post(&app, &cookies, &edit, &settings).await["code"], 0);
+    let stored = user_center::db::entity::oauth_clients::Entity::find_by_id(client.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.identifier, "fixed-client");
+    assert_eq!(stored.redirect_uris[0], callback);
+    let audit: serde_json::Value = database::row(
+        &db,
+        "SELECT details FROM audit_events WHERE target=$1 AND outcome='success'",
+        [edit.into()],
+    )
+    .await
+    .try_get("", "details")
+    .unwrap();
     assert_eq!(
-        post(
-            &app,
-            &cookies,
-            &format!("/dashboard/clients/{}/edit", client.id),
-            &settings
-        )
-        .await["code"],
-        0
+        audit["redirect_uris"]["after"][0],
+        "https://client.example.test/callback"
     );
-    assert_eq!(
-        user_center::db::entity::oauth_clients::Entity::find_by_id(client.id)
-            .one(&db)
-            .await
-            .unwrap()
-            .unwrap()
-            .identifier,
-        "fixed-client"
-    );
+    assert!(!audit.to_string().contains("private-value"));
     let authorize = "/oauth2/authorize?client_id=fixed-client&response_type=code&scope=openid";
     let request = |callback| {
         Request::get(format!("{authorize}&redirect_uri={callback}"))
@@ -238,10 +297,11 @@ async fn dashboard_creation_returns_json_for_success_and_validation_errors() {
         assert_eq!(invitation["data"]["purpose"], "invitation_activation");
         let link = url::Url::parse(invitation["data"]["secret"].as_str().unwrap()).unwrap();
         assert_eq!(link.path(), "/sso/register");
-        let (_, token) = link.query_pairs().find(|(key, _)| key == "token").unwrap();
-        let row = user_center::service::enrollment::lookup(&db, &token)
-            .await
-            .unwrap();
+        assert_eq!(link.query(), Some("entry=enrollment"));
+        let row =
+            user_center::service::admission::enrollment::lookup(&db, database::link_token(&link))
+                .await
+                .unwrap();
         assert_eq!(row.status, status);
     }
     for delivery in ["email", "manual"] {

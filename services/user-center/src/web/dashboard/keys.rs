@@ -1,15 +1,17 @@
+use crate::{
+    db::enums::{KeyAlgorithm, KeyUse},
+    service::{
+        ManagementError,
+        oauth2::keys::{self, KeyInput},
+    },
+    state::app::AppState,
+    web::util::{self, CsrfOnly},
+};
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
 
 use super::dto::KeyForm;
-use crate::db::enums::{KeyAlgorithm, KeyUse};
-use crate::service::{
-    ManagementError,
-    keys::{self, KeyInput},
-};
-use crate::state::app::AppState;
-use crate::web::util::{self, CsrfOnly};
 
 fn parse_datetime(value: &str) -> Result<Option<time::OffsetDateTime>, ManagementError> {
     if value.trim().is_empty() {
@@ -43,9 +45,7 @@ pub async fn create(
     Path(id): Path<uuid::Uuid>,
     axum::Form(form): axum::Form<KeyForm>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     let input = match key_input(form) {
         Ok(input) => input,
         Err(error) => return util::management_response(Err(error)),
@@ -60,9 +60,7 @@ pub async fn activate(
     Path((id, kid)): Path<(uuid::Uuid, String)>,
     axum::Form(form): axum::Form<CsrfOnly>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(keys::activate(&state.db, &admin.actor(&state), id, &kid).await)
 }
 
@@ -73,9 +71,7 @@ pub async fn revoke(
     Path((id, kid)): Path<(uuid::Uuid, String)>,
     axum::Form(form): axum::Form<RevokeForm>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     util::management_response(if form.emergency {
         keys::emergency_revoke(&state.db, &admin.actor(&state), id, &kid).await
     } else {
@@ -95,9 +91,7 @@ pub async fn schedule(
     Path((id, kid)): Path<(uuid::Uuid, String)>,
     axum::Form(form): axum::Form<ScheduleForm>,
 ) -> Response {
-    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
-        return response;
-    }
+    util::require_csrf!(state, jar, form);
     if form.activate_at.trim().is_empty() {
         return util::management_response(
             keys::cancel_schedule(&state.db, &admin.actor(&state), id, &kid).await,

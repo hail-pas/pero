@@ -1,8 +1,8 @@
 use crate::{
     db::entity::{authorization_requests, users},
     service::{
-        oauth::{OAuthService, has_prompt},
-        session::SessionService,
+        authentication::session::SessionService,
+        oauth2::oauth::{OAuthService, has_prompt},
     },
     state::app::AppState,
     web::{session::extract_browser_session, util},
@@ -13,9 +13,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::CookieJar;
-use sea_orm::{
-    ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, Statement, TransactionTrait,
-};
+use sea_orm::{ConnectionTrait, EntityTrait, FromQueryResult, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -119,9 +117,7 @@ pub async fn post(
     jar: CookieJar,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, input);
     if !matches!(input.action.as_str(), "current" | "other") {
         return pero_api_axum::json_error("invalid_request");
     }
@@ -175,7 +171,7 @@ pub async fn post(
             .map_err(super::authorize::pending_form_error)?;
         let updated = consume_choice(&txn, request, prompt).await?;
         // Account selection precedes primary authentication when both are requested.
-        if crate::service::oauth::requires_reauthentication(
+        if crate::service::oauth2::oauth::requires_reauthentication(
             updated.prompt.as_deref(),
             updated.max_age,
             session.reauthenticated_at,
@@ -212,8 +208,7 @@ async fn consume_choice<C: ConnectionTrait>(
     prompt: Option<String>,
 ) -> Result<authorization_requests::Model, Box<Response>> {
     // Consume the choice once, even when two tabs submit different actions.
-    authorization_requests::Model::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    authorization_requests::Model::find_by_statement(crate::db::pg(
         "UPDATE authorization_requests SET prompt=$2 WHERE id=$1 AND prompt=$3
          AND completed_at IS NULL AND expires_at>clock_timestamp() RETURNING *",
         [request.id.into(), prompt.into(), request.prompt.into()],

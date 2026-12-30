@@ -1,86 +1,81 @@
-use axum::extract::State;
+use crate::{
+    service::{
+        ManagementError,
+        accounts::contact::{ContactChannel, ContactError, ContactVerificationService},
+        authentication::security::RecentAuthPolicy,
+    },
+    state::app::AppState,
+    web::{navigation::UserLayout, session::extract_session, util},
+};
 use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Extension, Form, extract::State};
 use axum_extra::extract::cookie::CookieJar;
 
-use crate::service::ManagementError;
-use crate::service::contact::{ContactChannel, ContactError, ContactVerificationService};
-use crate::service::security::RecentAuthPolicy;
-use crate::state::app::AppState;
-use crate::web::session::extract_session;
-use crate::web::util;
 use pero_api_axum::{json_error, json_ok, json_ok_with_data};
 
 use super::mfa::{pending_session_target, pending_target, redirect_to};
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct SendVerifyForm {
     pub csrf_token: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct CancelContactForm {
     pub csrf_token: String,
     pub nonce: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct VerifyContactNonceForm {
     pub csrf_token: String,
     pub nonce: String,
     pub code: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct VerifyContactQuery {
     pub nonce: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub struct ChangeContactForm {
     pub csrf_token: String,
     pub value: String,
 }
 
-pub async fn send_verify_email(
+pub async fn send_verify(
     State(state): State<AppState>,
+    Extension(channel): Extension<ContactChannel>,
     jar: CookieJar,
-    axum::Form(form): axum::Form<SendVerifyForm>,
+    Form(form): Form<SendVerifyForm>,
 ) -> Response {
-    send_current_contact_verification(&state, jar, form, ContactChannel::Email).await
+    util::require_csrf!(state, jar, form);
+    create_and_send_contact_request(&state, &jar, channel, None).await
 }
 
-pub async fn send_verify_phone(
+pub async fn change(
     State(state): State<AppState>,
+    Extension(channel): Extension<ContactChannel>,
     jar: CookieJar,
-    axum::Form(form): axum::Form<SendVerifyForm>,
+    Form(form): Form<ChangeContactForm>,
 ) -> Response {
-    send_current_contact_verification(&state, jar, form, ContactChannel::Phone).await
-}
-
-pub async fn change_email(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    axum::Form(form): axum::Form<ChangeContactForm>,
-) -> Response {
-    change_contact(&state, jar, form, ContactChannel::Email).await
-}
-
-pub async fn change_phone(
-    State(state): State<AppState>,
-    jar: CookieJar,
-    axum::Form(form): axum::Form<ChangeContactForm>,
-) -> Response {
-    change_contact(&state, jar, form, ContactChannel::Phone).await
+    util::require_csrf!(state, jar, form);
+    if form.value.trim().is_empty() {
+        return json_error(required_error(channel));
+    }
+    let Some(value) = channel.normalize(&form.value) else {
+        return json_error(channel.format_error());
+    };
+    create_and_send_contact_request(&state, &jar, channel, Some(value.into_owned())).await
 }
 
 pub async fn verify_contact(
     State(state): State<AppState>,
     jar: CookieJar,
-    axum::Form(form): axum::Form<VerifyContactNonceForm>,
+    Form(form): Form<VerifyContactNonceForm>,
 ) -> Response {
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_error("invalid_csrf");
-    }
+    util::require_csrf!(state, jar, form);
 
     let session = match extract_session(&state, &jar).await {
         Ok(Some(s)) => s,
@@ -160,7 +155,7 @@ pub async fn verify_contact_get(
             .into_response();
     }
 
-    let layout = match super::dto::AccountLayout::from_user(&state.db, &user).await {
+    let layout = match UserLayout::from_user(&state.db, &user).await {
         Ok(layout) => layout,
         Err(error) => return crate::web::util::dependency_error(error),
     };
@@ -180,11 +175,9 @@ pub async fn verify_contact_get(
 pub async fn cancel_contact(
     State(state): State<AppState>,
     jar: CookieJar,
-    axum::Form(form): axum::Form<CancelContactForm>,
+    Form(form): Form<CancelContactForm>,
 ) -> Response {
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_error("invalid_csrf");
-    }
+    util::require_csrf!(state, jar, form);
 
     let session = match extract_session(&state, &jar).await {
         Ok(Some(s)) => s,
@@ -199,62 +192,19 @@ pub async fn cancel_contact(
     }
 }
 
-async fn send_current_contact_verification(
-    state: &AppState,
-    jar: CookieJar,
-    form: SendVerifyForm,
-    channel: ContactChannel,
-) -> Response {
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_error("invalid_csrf");
-    }
-
-    let session = match extract_session(state, &jar).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return contact_error_response(&ContactError::Unauthorized),
-        Err(status) => return status.into_response(),
-    };
-
-    create_and_send_contact_request(state, &session, channel, None).await
-}
-
-async fn change_contact(
-    state: &AppState,
-    jar: CookieJar,
-    form: ChangeContactForm,
-    channel: ContactChannel,
-) -> Response {
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return json_error("invalid_csrf");
-    }
-
-    if form.value.trim().is_empty() {
-        return json_error(required_error(channel));
-    }
-
-    let Some(new_value) = channel.normalize(&form.value) else {
-        return json_error(channel.format_error());
-    };
-
-    let session = match extract_session(state, &jar).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return contact_error_response(&ContactError::Unauthorized),
-        Err(status) => return status.into_response(),
-    };
-
-    create_and_send_contact_request(state, &session, channel, Some(new_value.into_owned())).await
-}
-
 async fn create_and_send_contact_request(
     state: &AppState,
-    session: &crate::state::session::SsoSession,
+    jar: &CookieJar,
     channel: ContactChannel,
     new_value: Option<String>,
 ) -> Response {
+    let session = match extract_session(state, jar).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return contact_error_response(&ContactError::Unauthorized),
+        Err(status) => return status.into_response(),
+    };
     if !state.config.notification.available(channel.key()) {
-        return crate::web::util::management_response(Err(
-            crate::service::ManagementError::Invalid("notification_disabled"),
-        ));
+        return ManagementError::Invalid("notification_disabled").into_response();
     }
     let svc = ContactVerificationService::new(state);
     if let Err(e) = svc.check_rate_limit(session.user_id, channel.key()).await {
@@ -263,7 +213,7 @@ async fn create_and_send_contact_request(
 
     let (_, nonce) = match svc
         .create_contact_request(
-            session,
+            &session,
             channel,
             new_value,
             Some(&state.config.sso.base_url),

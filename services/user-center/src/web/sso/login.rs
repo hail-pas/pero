@@ -1,20 +1,24 @@
+use crate::{
+    cache::PendingReqStep,
+    db::entity::authorization_requests,
+    service::{ManagementError, oauth2::oauth::request_requires_login},
+    state::app::AppState,
+    web::{
+        login_flow::{
+            ContinuationSession, LoginFormError, authenticate_password_form,
+            authorization_resume_target,
+        },
+        session::extract_session,
+        sso::{
+            dto::{LoginForm, LoginView},
+            utility::authorization_providers,
+        },
+    },
+};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use pero_api_axum::extractor::ClientIp;
-
-use crate::web::login_flow::{
-    ContinuationSession, LoginFormError, authenticate_password_form, authorization_resume_target,
-};
-use crate::web::session::extract_session;
-use crate::web::sso::dto::{LoginForm, LoginView};
-use crate::web::sso::utility::authorization_providers;
-use crate::{
-    cache::PendingReqStep,
-    db::entity::authorization_requests,
-    service::{ManagementError, oauth::request_requires_login},
-    state::app::AppState,
-};
 
 /// GET /sso/login 查询参数
 #[derive(Debug, serde::Deserialize)]

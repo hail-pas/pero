@@ -1,7 +1,1 @@
-export * from "./core";
-
-export * from "./types";
-
-export * from "./theme-config";
-
-export * from "./theme-provider";
+export { ThemeProvider } from "./theme-provider";

@@ -21,6 +21,24 @@ pub struct DatabaseExtras {
 
 pub type UserCenterDatabaseConfig = DatabaseConfig<DatabaseExtras>;
 
+fn validate_key(key: &SecretString, field: &str) -> ValidationResult {
+    let value = key.expose_secret().trim();
+    pero_validate_core::min_length(value, 32, field)?;
+    pero_validate_core::ensure(
+        !matches!(
+            value,
+            "REPLACE_DATABASE_ENCRYPTION_KEY"
+                | "change-me-cookie-signing-key-32bytes!!"
+                | "change-me-reset-key-32bytes!!"
+                | "REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS"
+                | "REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_CHARS"
+        ),
+        field,
+        "weak_default",
+        "replace the example key with an independent random key",
+    )
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SsoConfig {
@@ -99,27 +117,7 @@ impl Validatable for SsoConfig {
             "sso.cookie_secure must be true when sso.cookie_same_site is None",
         )?;
         pero_validate_core::not_blank(&self.cookie_path, "sso.cookie_path")?;
-        pero_validate_core::ensure(
-            !self.cookie_signing_secret.is_empty(),
-            "sso.cookie_signing_secret",
-            "required",
-            "sso.cookie_signing_secret must not be empty",
-        )?;
-        pero_validate_core::min_length(
-            self.cookie_signing_secret.expose_secret(),
-            32,
-            "sso.cookie_signing_secret",
-        )?;
-        pero_validate_core::ensure(
-            !matches!(
-                self.cookie_signing_secret.expose_secret(),
-                "change-me-cookie-signing-key-32bytes!!"
-                    | "REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS"
-            ),
-            "sso.cookie_signing_secret",
-            "weak_default",
-            "sso.cookie_signing_secret must be changed from the default placeholder",
-        )?;
+        validate_key(&self.cookie_signing_secret, "sso.cookie_signing_secret")?;
         pero_validate_core::ensure(
             pero_utils::redirect::is_valid_service_base_url(&self.base_url),
             "sso.base_url",
@@ -275,27 +273,7 @@ impl Default for PasswordResetConfig {
 
 impl Validatable for PasswordResetConfig {
     fn validate(&self) -> ValidationResult {
-        pero_validate_core::ensure(
-            !self.signing_key.is_empty(),
-            "password_reset.signing_key",
-            "required",
-            "password_reset.signing_key must not be empty",
-        )?;
-        pero_validate_core::min_length(
-            self.signing_key.expose_secret(),
-            32,
-            "password_reset.signing_key",
-        )?;
-        pero_validate_core::ensure(
-            !matches!(
-                self.signing_key.expose_secret(),
-                "change-me-reset-key-32bytes!!"
-                    | "REPLACE_WITH_A_DIFFERENT_RANDOM_SECRET_AT_LEAST_32_CHARS"
-            ),
-            "password_reset.signing_key",
-            "weak_default",
-            "password_reset.signing_key must be changed from the default placeholder",
-        )?;
+        validate_key(&self.signing_key, "password_reset.signing_key")?;
         pero_validate_core::min(self.ttl_seconds, 1, "password_reset.ttl_seconds")?;
         Ok(())
     }
@@ -313,14 +291,31 @@ pub struct NotificationConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SmtpConfig {
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: SecretString,
-    pub from: String,
+    host: String,
+    port: u16,
+    username: String,
+    password: SecretString,
+    from: String,
     /// "tls" (implicit TLS) or "starttls". Plaintext is intentionally unsupported.
-    pub security: String,
+    security: String,
+    #[serde(skip)]
+    sender: std::sync::OnceLock<Result<SmtpSender, &'static str>>,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct SmtpSender {
+    pub from: lettre::message::Mailbox,
+    builder: lettre::transport::smtp::AsyncSmtpTransportBuilder,
+    pool: std::sync::OnceLock<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+}
+
+impl SmtpSender {
+    // Only the delivery worker needs a Tokio runtime and a connection pool.
+    pub fn transport(&self) -> &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> {
+        self.pool.get_or_init(|| self.builder.clone().build())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SmsConfig {
@@ -332,7 +327,7 @@ impl NotificationConfig {
     pub fn available(&self, channel: &str) -> bool {
         match channel {
             "email" if self.smtp.is_some() => {
-                self.smtp.as_ref().is_some_and(|c| c.transport().is_ok())
+                self.smtp.as_ref().is_some_and(|c| c.sender().is_ok())
             }
             "phone" if self.sms.is_some() => self.sms.as_ref().is_some_and(|c| {
                 c.account_sid.starts_with("AC")
@@ -350,18 +345,21 @@ impl NotificationConfig {
     }
 }
 impl SmtpConfig {
-    pub fn transport(
-        &self,
-    ) -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>, &'static str> {
+    pub(crate) fn sender(&self) -> Result<&SmtpSender, &'static str> {
+        self.sender
+            .get_or_init(|| self.prepare())
+            .as_ref()
+            .map_err(|e| *e)
+    }
+
+    fn prepare(&self) -> Result<SmtpSender, &'static str> {
         use lettre::{
             AsyncSmtpTransport, Tokio1Executor, transport::smtp::authentication::Credentials,
         };
-        if self.host.is_empty()
-            || self.port == 0
-            || self.from.parse::<lettre::message::Mailbox>().is_err()
-        {
+        if self.host.is_empty() || self.port == 0 {
             return Err("smtp_not_configured");
         }
+        let from = self.from.parse().map_err(|_| "smtp_invalid_from")?;
         let builder = match self.security.as_str() {
             "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host),
             "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host),
@@ -380,7 +378,11 @@ impl SmtpConfig {
                 self.password.expose_secret().to_owned(),
             ));
         }
-        Ok(builder.build())
+        Ok(SmtpSender {
+            from,
+            builder,
+            pool: Default::default(),
+        })
     }
 }
 
@@ -408,6 +410,7 @@ impl Default for RetentionConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -446,27 +449,22 @@ impl Validatable for AppConfig {
         self.server.validate()?;
         self.log.validate()?;
         self.database.validate()?;
-        pero_validate_core::not_blank(
-            self.database.extras.encrypt_key.expose_secret(),
-            "database.extras.encrypt_key",
-        )?;
-        pero_validate_core::min_length(
-            self.database.extras.encrypt_key.expose_secret(),
-            1,
-            "database.extras.encrypt_key",
-        )?;
-        pero_validate_core::ensure(
-            self.database.extras.encrypt_key.expose_secret() != "REPLACE_DATABASE_ENCRYPTION_KEY",
-            "database.extras.encrypt_key",
-            "weak_default",
-            "database encryption key must be changed from the default placeholder",
-        )?;
+        let encryption = &self.database.extras.encrypt_key;
+        validate_key(encryption, "database.encrypt_key")?;
         self.redis.validate()?;
         self.sso.validate()?;
         self.oidc.validate()?;
         self.oauth2.validate()?;
         self.password.validate()?;
         self.password_reset.validate()?;
+        let cookie = &self.sso.cookie_signing_secret;
+        let reset = &self.password_reset.signing_key;
+        pero_validate_core::ensure(
+            encryption != cookie && encryption != reset && cookie != reset,
+            "database.encrypt_key",
+            "key_reuse",
+            "database.encrypt_key, sso.cookie_signing_secret and password_reset.signing_key must be distinct",
+        )?;
         self.http_config.validate()?;
         self.notification.validate()?;
         Ok(())
@@ -474,8 +472,29 @@ impl Validatable for AppConfig {
 }
 
 #[cfg(test)]
-mod notification_tests {
+mod tests {
     use super::*;
+    #[test]
+    fn configuration_rejects_unknown_sections_and_database_fields() {
+        let config = serde_json::json!({
+            "database": {"url":"postgres://user@localhost/test", "encrypt_key":"fixture"},
+            "redis": {"url":"redis://localhost/"},
+        });
+        serde_json::from_value::<super::AppConfig>(config.clone()).unwrap();
+        for section in [None, Some("database"), Some("sso"), Some("oauth2")] {
+            let mut input = config.clone();
+            let parent = match section {
+                Some(section) => &mut input[section],
+                None => &mut input,
+            };
+            parent["unknown_setting"] = true.into();
+            assert!(
+                serde_json::from_value::<super::AppConfig>(input).is_err(),
+                "unknown field accepted for {section:?}"
+            );
+        }
+    }
+
     #[test]
     fn gateway_availability_matches_public_https_policy() {
         let mut config = NotificationConfig {
@@ -514,5 +533,30 @@ mod notification_tests {
         });
         assert!(config.available("email"));
         assert!(!config.available("phone"));
+    }
+
+    #[tokio::test]
+    async fn smtp_checks_share_the_sender_and_only_delivery_starts_the_pool() {
+        let config: NotificationConfig = toml::from_str(
+            r#"
+            [smtp]
+            host = "smtp.example.test"
+            port = 465
+            security = "tls"
+            username = "sender"
+            password = "smtp-test-password"
+            from = "Pero <notify@example.test>"
+        "#,
+        )
+        .unwrap();
+        assert!(config.available("email"));
+        let smtp = config.smtp.as_ref().unwrap();
+        let sender = smtp.sender().unwrap();
+        assert!(sender.pool.get().is_none());
+        assert!(std::ptr::eq(
+            sender.transport(),
+            smtp.sender().unwrap().transport()
+        ));
+        assert!(!format!("{config:?}").contains("smtp-test-password"));
     }
 }

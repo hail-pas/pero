@@ -1,5 +1,67 @@
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
+use user_center::{config::AppConfig, state::app::AppState};
 use uuid::Uuid;
+
+#[allow(dead_code)]
+pub fn link_token(link: &url::Url) -> &str {
+    assert!(link.query_pairs().all(|(key, _)| key == "entry"));
+    link.fragment().unwrap().strip_prefix("token=").unwrap()
+}
+
+#[allow(dead_code)]
+pub async fn sql(
+    db: &impl ConnectionTrait,
+    query: impl Into<String>,
+    values: impl IntoIterator<Item = sea_orm::Value>,
+) {
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        query,
+        values,
+    ))
+    .await
+    .unwrap();
+}
+
+#[allow(dead_code)]
+pub async fn row(
+    db: &impl ConnectionTrait,
+    query: impl Into<String>,
+    values: impl IntoIterator<Item = sea_orm::Value>,
+) -> sea_orm::QueryResult {
+    db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        query,
+        values,
+    ))
+    .await
+    .unwrap()
+    .expect("expected a fixture row")
+}
+
+/// Synchronize on the lock itself so concurrency tests need no timing assumptions.
+#[allow(dead_code)]
+pub async fn wait_for_lock(db: &DatabaseConnection, blocker: i32) -> i32 {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(row) = db
+                .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) LIMIT 1",
+                    [blocker.into()],
+                ))
+                .await
+                .unwrap()
+            {
+                return row.try_get("", "pid").unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transaction waited for the expected database lock")
+}
 
 /// Every scenario owns a schema; concurrent runs never share providers or credentials.
 pub struct DatabaseFixture {
@@ -35,6 +97,19 @@ impl DatabaseFixture {
         }
     }
 
+    #[allow(dead_code)]
+    pub async fn start(&self) -> (DatabaseConnection, pero_db_seaorm::DatabaseGuard, AppState) {
+        let config = serde_json::from_value(serde_json::json!({
+            "database": {"url":self.url, "encrypt_key":"test-only-key", "min_connections":1},
+            "redis": {"url":std::env::var("PERO_TEST_REDIS_URL").unwrap()},
+            "sso": {"cookie_signing_secret":"test-only-signing-secret-long-enough"},
+            "password_reset": {"signing_key":"test-only-reset-secret-long-enough"}
+        }))
+        .unwrap();
+        start(config).await
+    }
+
+    #[allow(dead_code)]
     pub async fn migrate(&self, db: &DatabaseConnection) {
         user_center::db::migrate::migrate(db).await.unwrap();
     }
@@ -48,23 +123,59 @@ impl DatabaseFixture {
     }
 }
 
+/// init_db applies and verifies the migrations before returning the pool.
+#[allow(dead_code)]
+pub async fn start(
+    config: AppConfig,
+) -> (DatabaseConnection, pero_db_seaorm::DatabaseGuard, AppState) {
+    let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
+    let cache = pero_cache_redis::RedisCacheStore::from_config(&config.redis).unwrap();
+    let http =
+        pero_http_client_reqwest::ReqwestHttpClient::from_config(&config.http_config).unwrap();
+    let state = AppState::new(config, db.clone(), cache, http);
+    (db, guard, state)
+}
+
+/// Use the random half of a v7 UUID as a distinct /64 for each browser fixture.
+#[allow(dead_code)]
+pub fn browser(state: &AppState, user: Uuid) -> axum::Router {
+    use std::net::{Ipv6Addr, SocketAddr};
+    let source = SocketAddr::from((Ipv6Addr::from(user.as_u128().rotate_left(64)), 0));
+    user_center::router::build(state.clone())
+        .layer(axum::Extension(axum::extract::ConnectInfo(source)))
+}
+
+#[allow(dead_code)]
+pub async fn create_session(state: &AppState, user: Uuid) -> (String, Uuid) {
+    state
+        .session_service()
+        .create(user, None, None, None, None)
+        .await
+        .unwrap()
+}
+
 #[allow(dead_code)]
 pub async fn account_session(
-    state: &user_center::state::app::AppState,
+    state: &AppState,
     user: Uuid,
 ) -> user_center::state::session::SsoSession {
-    let sessions = state.session_service();
-    let (raw, _) = sessions.create(user, None, None, None, None).await.unwrap();
-    sessions.validate(&raw).await.unwrap().unwrap()
+    let (raw, _) = create_session(state, user).await;
+    state
+        .session_service()
+        .validate(&raw)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 /// Real authenticated administrator for service-level mutation tests.
 #[allow(dead_code)]
-pub async fn management_actor(db: &DatabaseConnection) -> user_center::service::permissions::Actor {
-    use sea_orm::{DbBackend, Statement};
+pub async fn management_actor(
+    db: &DatabaseConnection,
+) -> user_center::service::administration::permissions::Actor {
     let user = Uuid::now_v7();
     let id = Uuid::now_v7();
-    for (sql, values) in [
+    for (query, values) in [
         (
             "INSERT INTO users(id,username) VALUES($1,$2)",
             vec![user.into(), user.to_string().into()],
@@ -82,15 +193,9 @@ pub async fn management_actor(db: &DatabaseConnection) -> user_center::service::
             vec![id.into(), user.into(), id.to_string().into()],
         ),
     ] {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            values,
-        ))
-        .await
-        .unwrap();
+        sql(db, query, values).await;
     }
-    user_center::service::permissions::Actor {
+    user_center::service::administration::permissions::Actor {
         session: user_center::state::session::SsoSession {
             id,
             user_id: user,
@@ -119,7 +224,7 @@ pub async fn management_context(
             .unwrap()
             .unwrap(),
         session: actor.session,
-        access: user_center::service::permissions::Access {
+        access: user_center::service::administration::permissions::Access {
             super_admin: true,
             ..Default::default()
         },
@@ -135,30 +240,24 @@ pub async fn client_session(
     sso: Uuid,
     tenant: Option<Uuid>,
 ) -> Uuid {
-    use sea_orm::{DbBackend, Statement};
-    let parent: Uuid = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "INSERT INTO app_sessions(user_id,app_id,sso_session_id) VALUES($1,$2,$3)
+    let parent: Uuid = row(
+        db,
+        "INSERT INTO app_sessions(user_id,app_id,sso_session_id) VALUES($1,$2,$3)
          ON CONFLICT(user_id,app_id,sso_session_id) WHERE revoked_at IS NULL
          DO UPDATE SET user_id=EXCLUDED.user_id RETURNING id",
-            [user.into(), app.into(), sso.into()],
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "id")
-        .unwrap();
-    db.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+        [user.into(), app.into(), sso.into()],
+    )
+    .await
+    .try_get("", "id")
+    .unwrap();
+    row(
+        db,
         "INSERT INTO client_sessions(app_session_id,client_id,tenant_id) VALUES($1,$2,$3)
          ON CONFLICT(app_session_id,client_id,tenant_id) WHERE revoked_at IS NULL
          DO UPDATE SET client_id=EXCLUDED.client_id RETURNING id",
         [parent.into(), client.into(), tenant.into()],
-    ))
+    )
     .await
-    .unwrap()
-    .unwrap()
     .try_get("", "id")
     .unwrap()
 }

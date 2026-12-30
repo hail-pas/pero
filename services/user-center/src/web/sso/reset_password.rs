@@ -1,116 +1,134 @@
-use crate::service::account::{AccountService, PasswordResetError};
-use crate::state::app::AppState;
-use crate::web::sso::dto::{ResetPasswordForm, ResetPasswordView};
-use axum::extract::{Query, State};
-use axum::response::Response;
-use axum_extra::extract::cookie::CookieJar;
+use crate::{
+    service::accounts::account::{AccountService, PasswordResetError},
+    state::app::AppState,
+    web::sso::dto::{ResetPasswordForm, ResetPasswordView},
+};
+use axum::{Form, extract::State, http::HeaderMap, response::Response};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use time::{Duration, OffsetDateTime};
 
-/// GET/POST /sso/reset-password 查询参数
-#[derive(Debug, serde::Deserialize)]
-pub struct ResetQuery {
-    pub token: Option<String>,
+const COOKIE: &str = "pero_password_reset";
+
+fn cookie(secure: bool, token: String, age: Duration) -> Cookie<'static> {
+    Cookie::build((COOKIE, token))
+        .path("/sso/reset-password")
+        .secure(secure)
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .max_age(age)
+        .build()
 }
 
-/// EP-08: GET /sso/reset-password?token=xxx
-///
-/// 校验 token（签名 + purpose + 未过期） → 渲染重置密码页
+pub(crate) fn clear_cookie(secure: bool) -> Cookie<'static> {
+    cookie(secure, String::new(), Duration::ZERO)
+}
+
+// A form opened before another tab followed a different link must not
+// reset the second account. The form binding alone grants no authority.
+fn binding(token: &str) -> String {
+    pero_utils::crypto::sha256_hex(&format!("pero/reset/{token}"))
+}
+
 pub async fn get_reset(
     State(state): State<AppState>,
     jar: CookieJar,
-    Query(query): Query<ResetQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let token = match query.token {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            return render_reset(
-                jar,
-                &state,
-                String::new(),
-                "missing_token".to_owned(),
-                String::new(),
-            );
-        }
+    let incoming = headers.contains_key(axum::http::header::AUTHORIZATION);
+    let token = if incoming {
+        crate::api::extract_bearer(&headers)
+    } else {
+        jar.get(COOKIE).map(Cookie::value)
     };
-
-    match AccountService::new(&state)
-        .inspect_password_reset_token(&token)
+    let Some(token) = token else {
+        return render_reset(jar, &state, String::new(), "missing_token", "");
+    };
+    let flow = binding(token);
+    // Refreshing an older tab must not load another tab's reset form.
+    if !incoming
+        && headers
+            .get("x-pero-reset-flow")
+            .is_none_or(|header| header != flow.as_str())
+    {
+        return render_reset(jar, &state, String::new(), "missing_token", "");
+    }
+    let error = match AccountService::new(&state)
+        .inspect_password_reset_token(token)
         .await
     {
-        Ok(true) => {}
-        Ok(false) => {
-            return render_reset(
-                jar,
-                &state,
-                token,
-                "token_already_used".to_owned(),
-                String::new(),
-            );
+        Ok(Some(expires)) => {
+            let jar = if incoming {
+                let cookie = cookie(
+                    state.config.sso.cookie_secure,
+                    token.to_owned(),
+                    expires - OffsetDateTime::now_utc(),
+                );
+                jar.add(cookie)
+            } else {
+                jar
+            };
+            return render_reset(jar, &state, flow, "", "");
         }
-        Err(e) => {
-            return render_reset_error(jar, &state, token, e);
-        }
-    }
-
-    render_reset(jar, &state, token, String::new(), String::new())
+        Ok(None) => PasswordResetError::TokenAlreadyUsed,
+        Err(error) => error,
+    };
+    // A failed link exchange must not clear another tab's active cookie.
+    render_reset_error(jar, &state, (!incoming).then_some(flow), error)
 }
 
-/// EP-09: POST /sso/reset-password?token=xxx
-///
-/// 流程：校验 token/限流 → 调用 service 完成重置事务与登录态撤销。
 pub async fn post_reset(
     State(state): State<AppState>,
     jar: CookieJar,
-    Query(query): Query<ResetQuery>,
-    axum::Form(form): axum::Form<ResetPasswordForm>,
+    Form(form): Form<ResetPasswordForm>,
 ) -> Response {
-    let token = match query.token {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            return render_reset(
-                jar,
-                &state,
-                String::new(),
-                "missing_token".to_owned(),
-                String::new(),
-            );
-        }
+    let Some(token) = jar.get(COOKIE).map(Cookie::value) else {
+        return render_reset(jar, &state, String::new(), "missing_token", "");
     };
-
-    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
-        return render_reset(jar, &state, token, "invalid_csrf".to_owned(), String::new());
+    if binding(token) != form.flow {
+        return render_reset(jar, &state, String::new(), "invalid_token", "");
     }
-
+    if !state.web_security().verify_csrf(&jar, &form.csrf_token) {
+        return render_reset(jar, &state, form.flow, "invalid_csrf", "");
+    }
     match AccountService::new(&state)
-        .reset_password(&token, &form.new_password, &form.confirm_password)
+        .reset_password(token, &form.new_password, &form.confirm_password)
         .await
     {
         Ok(()) => render_reset(
-            jar,
+            jar.add(clear_cookie(state.config.sso.cookie_secure)),
             &state,
-            token,
             String::new(),
-            "password_reset_success".to_owned(),
+            "",
+            "password_reset_success",
         ),
-        Err(e) => render_reset_error(jar, &state, token, e),
+        Err(error) => render_reset_error(jar, &state, Some(form.flow), error),
     }
 }
 
 fn render_reset_error(
     jar: CookieJar,
     state: &AppState,
-    token: String,
+    bound_flow: Option<String>,
     error: PasswordResetError,
 ) -> Response {
     match error {
         PasswordResetError::Internal => {
             crate::web::util::dependency_error("Password reset dependency unavailable")
         }
+        PasswordResetError::InvalidToken | PasswordResetError::TokenAlreadyUsed => {
+            let jar = if bound_flow.is_some() {
+                jar.add(clear_cookie(state.config.sso.cookie_secure))
+            } else {
+                jar
+            };
+            render_reset(jar, state, String::new(), error.message_key(), "")
+        }
         error => render_reset(
             jar,
             state,
-            token,
-            error.message_key().to_owned(),
-            String::new(),
+            bound_flow.unwrap_or_default(),
+            error.message_key(),
+            "",
         ),
     }
 }
@@ -118,17 +136,17 @@ fn render_reset_error(
 fn render_reset(
     jar: CookieJar,
     state: &AppState,
-    token: String,
-    error: String,
-    success: String,
+    flow: String,
+    error: &str,
+    success: &str,
 ) -> Response {
     let registration = super::register::has_registration(state, &jar);
     state
         .web_security()
         .view_with_csrf(jar, "ResetPasswordView", |csrf_token| ResetPasswordView {
-            token,
-            error,
-            success,
+            flow,
+            error: error.to_owned(),
+            success: success.to_owned(),
             csrf_token,
             registration,
         })

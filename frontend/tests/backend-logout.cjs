@@ -30,6 +30,7 @@ const { chromium } = require("@playwright/test");
 
     const context = await browser.newContext({ locale: "zh-CN" });
     const page = await context.newPage();
+    const entry = page.waitForResponse(/\/static\/assets\/index-[^/]+\.js$/);
     const login = async (username) => {
       await page.goto(`${base}/account/login?redirect=%2Faccount%2Fprofile`);
       await page.locator("[name=identifier]").fill(username);
@@ -48,6 +49,15 @@ const { chromium } = require("@playwright/test");
     const logoutURL = (token) =>
       `${base}/oauth2/session/end?id_token_hint=${encodeURIComponent(token)}`;
     await login("logout_user");
+    const asset = await entry;
+    assert.match(asset.headers()["content-encoding"], /^(br|gzip)$/);
+    assert.match(asset.headers()["vary"], /accept-encoding/i);
+    assert.match(asset.headers()["cache-control"], /immutable/);
+    const plain = await context.request.get(asset.url(), {
+      headers: { "Accept-Encoding": "identity" },
+    });
+    assert.equal(plain.headers()["content-encoding"], undefined);
+    assert.deepEqual(await asset.body(), await plain.body());
     const old = await hints();
     // Switching accounts leaves the RP with its previous identity token.
     await context.clearCookies();

@@ -1,4 +1,4 @@
-import { Fragment, type Key, type ReactNode } from "react";
+import SearchRounded from "@mui/icons-material/SearchRounded";
 import {
   Avatar,
   Box,
@@ -11,9 +11,9 @@ import {
   TableRow,
   Typography,
 } from "@mui/material";
+import { Fragment, type Key, type ReactNode } from "react";
 import { Link as RouterLink } from "react-router-dom";
-import { t, useLocale } from "../i18n";
-import { Empty } from "../shared";
+import { t, useLocale } from "@/i18n";
 import { labelClasses } from "./label/classes";
 
 type Column<Row> = {
@@ -43,7 +43,7 @@ export function DataList<Row>({
   emptyText?: string;
 }) {
   useLocale();
-  if (!rows.length) return <Empty text={emptyText} hint={false} />;
+  if (!rows.length) return <Empty text={emptyText} />;
 
   const columnCount = columns.length + (actions ? 1 : 0);
   const compact = `@container (max-width: ${columnCount >= 5 ? 920 : 520}px)`;
@@ -259,6 +259,29 @@ export function ListIdentity({
           </Typography>
         )}
       </Box>
+    </Stack>
+  );
+}
+
+function Empty({ text }: { text: string }) {
+  useLocale();
+  return (
+    <Stack sx={{ alignItems: "center", py: 5, px: 2, textAlign: "center" }}>
+      <Box
+        sx={{
+          display: "grid",
+          placeItems: "center",
+          width: 44,
+          height: 44,
+          borderRadius: "12px",
+          bgcolor: "var(--surface-accent-subtle)",
+          color: "primary.main",
+          mb: 1.5,
+        }}
+      >
+        <SearchRounded sx={{ fontSize: 24 }} />
+      </Box>
+      <Typography variant="subtitle2">{t(text)}</Typography>
     </Stack>
   );
 }

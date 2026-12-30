@@ -4,7 +4,7 @@
 
 协议依据为 [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628) 和 [RFC 6749](https://www.rfc-editor.org/rfc/rfc6749)。文中的空间选择、应用开通、逻辑设备、ID Token 和会话管理为 Pero 的接入约定。与 [Client Credentials](client-credentials-design.md) 共用客户端配置校验与令牌端点，两类凭证不可互换。
 
-超级管理员从应用详情进入“接入向导与诊断”，选择设备授权模板。默认公开客户端、`openid` 和可轮换刷新，纯设备不需要回调。新设备授权配置需包含可用的用户权限，不得申请 `svc.`。混合客户端保留独立的授权码与 S256 检查。`IntegrationView.data.grant_checks` 表示支持分用途检查，返回由 `sso.base_url` 构造的验证入口；未提供时仅使用原向导，升级后刷新。新检查不需要迁移，也不签发设备凭据。
+超级管理员从应用详情进入“接入向导与诊断”，选择设备授权模板。默认公开客户端、`openid` 和可轮换刷新，纯设备不需要回调。新设备授权配置需包含可用的用户权限，不得申请 `svc.`。混合客户端保留独立的授权码与 S256 检查。`IntegrationView.data.grant_checks` 表示支持分用途检查，返回由 `sso.base_url` 构造的验证入口。接入检查不签发设备凭据。
 
 [独立 Python 设备端](../examples/oauth-clients/README.md) 支持配置检查、真实登录及撤销。先核对 issuer、验证地址与专用测试账号。Discovery 通过不代表用户有准入资格；真实领取可能占用名额，请勿在生产试跑。中断后检查本次设备会话；不要重复领码或复用内部诊断票据。
 
@@ -52,7 +52,7 @@ Content-Type: application/x-www-form-urlencoded
 client_id=living-room&scope=openid%20profile
 ```
 
-用户点击登录时才发起。`scope` 可省略，缺省请求最小集合 `openid`，客户端不允许该 scope 时须显式提供其他允许的范围。使用 `service::scope` 的精确解析、子集校验和去重。禁止服务用途权限。设备不能指定审批人或锁定用户空间。对于已知的其他流程字段如 `redirect_uri`、`code_challenge`、`prompt`、`tenant_id`，不采纳其值，不派生跳转或静默授权。登记的客户端、应用、grant、scope 通过校验后返回 HTTP 200。
+用户点击登录时才发起。`scope` 可省略，缺省请求最小集合 `openid`，客户端不允许该 scope 时须显式提供其他允许的范围。使用 `service::oauth2::scope` 的精确解析、子集校验和去重。禁止服务用途权限。设备不能指定审批人或锁定用户空间。对于已知的其他流程字段如 `redirect_uri`、`code_challenge`、`prompt`、`tenant_id`，不采纳其值，不派生跳转或静默授权。登记的客户端、应用、grant、scope 通过校验后返回 HTTP 200。
 
 ```json
 {
@@ -85,7 +85,7 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS_w&client_id=living-room
 ```
 
-首次轮询和每次后续轮询都要等待当前间隔。请求不接受重新指定的 scope、租户或其他 grant 的凭证。服务端先验证客户端和代码归属，再判断是否过期、拒绝、已消费或过快。错误响应为 `{"error":"authorization_pending"}` 等 OAuth JSON，沿用 [TokenEndpointError](../services/user-center/src/service/token/mod.rs)。扩展 [OAuth2ErrorCode](../crates/error/src/protocol/oauth.rs) 和相应序列化测试。
+首次轮询和每次后续轮询都要等待当前间隔。请求不接受重新指定的 scope、租户或其他 grant 的凭证。服务端先验证客户端和代码归属，再判断是否过期、拒绝、已消费或过快。错误响应为 `{"error":"authorization_pending"}` 等 OAuth JSON，沿用 [TokenEndpointError](../services/user-center/src/service/oauth2/token/mod.rs)。扩展 [OAuth2ErrorCode](../crates/error/src/protocol/oauth.rs) 和相应序列化测试。
 
 | HTTP | 错误或结果 | 设备行为 |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ PostgreSQL 保存最终授权状态，Redis 用于限流，浏览器使用绑定
 
 **批准。** 先预读请求定位上下文。涉及首次开通时先取得相应策略锁，再按客户端、应用、用户应用资格、用户、审批 SSO、租户及成员、应用设备、设备请求行的次序加锁。组织首次激活复用 `ensure_oauth_app_access` 的事务内版本，避免单独提交。复用现有授权决策，必要时在同一事务内创建资格，重读 `tenant_context::active`。最后核对请求仍待处理、确认票据所见内容、版本、MFA、有效期及接管目标。写入决议、准入快照和审计后提交。若任何一步失败，整笔回滚。拒绝只校验流程、用户、会话与待定请求，不触发开通或设备入场。设备批准仅同意本次设备请求，不写 `user_consents`，混合客户端后续浏览器登录仍走正常同意流程。
 
-**领取。** 复用 [authorization_code.rs](../services/user-center/src/service/token/authorization_code.rs) 的锁顺序和 [app_session.rs](../services/user-center/src/service/app_session.rs) 的设备锁。锁内重新验证客户端及凭据有效期、应用、实际用户与资格版本、审批 SSO 当前仍可用于应用、租户成员和版本、范围、准入期限、设备名额、批准快照和截止时间。审批会话已退出、授权期限已过、组织成员退出再加入、权限缩减等均不得继续。失效的业务条件终结请求，数据库或签名故障回滚并返回 503。撤销路径在 `SessionService::revoke_app_grants`、`revoke_client_grants` 和审批会话撤销时使相关未消费请求失效，整应用停用还须覆盖无用户的 pending 行，恢复后不复活。
+**领取。** 复用 [authorization_code.rs](../services/user-center/src/service/oauth2/token/authorization_code.rs) 的锁顺序和 [app_session.rs](../services/user-center/src/service/oauth2/app_session.rs) 的设备锁。锁内重新验证客户端及凭据有效期、应用、实际用户与资格版本、审批 SSO 当前仍可用于应用、租户成员和版本、范围、准入期限、设备名额、批准快照和截止时间。审批会话已退出、授权期限已过、组织成员退出再加入、权限缩减等均不得继续。失效的业务条件终结请求，数据库或签名故障回滚并返回 503。撤销路径在 `SessionService::revoke_app_grants`、`revoke_client_grants` 和审批会话撤销时使相关未消费请求失效，整应用停用还须覆盖无用户的 pending 行，恢复后不复活。
 
 将 `app_session::admit` 的授权码专用入参抽取为通用准入参数，保留原授权码的设备历史和重放检查。领取事务内创建独立设备会话、占用配额、按确认结果撤销旧设备、建立 RP 会话，调用 `TokenIssuer` 签发并记录签名密钥使用期限。最后按 `status='approved' AND expires_at>clock_timestamp()` 条件核销，必须恰好更新一行。刷新摘要、审计、接管引发的注销出箱和核销同事务提交。提交后才写 HTTP 响应。失败不踢掉旧设备，成功响应丢失也不能第二次领取。
 
@@ -158,18 +158,18 @@ PostgreSQL 保存最终授权状态，Redis 用于限流，浏览器使用绑定
 - 从批准会话保存真实主认证时间、身份来源、MFA 完成时间与认证要求，不把扫码或领取时间当成重新认证。禁止从恢复态复制会话。IP 和 User-Agent 记录领取设备经可信代理解析后的信息，与审批端分开展示。设备活动从成功领取计算。沿用 `sso.session_ttl_seconds`、`session_idle_ttl_seconds` 和 `session_touch_interval_seconds`。成功刷新或在线验证设备 Access Token 才可按间隔更新设备活动时间，必须在确认调用方有权校验之后执行，不能刷新已过期或撤销会话。仅离线验签不续期，接入方应在空闲到期前刷新或在线验证。
 - `max_sessions=0` 不限，正数沿用最早加入优先淘汰。领取时在用户应用锁下重算有效设备。满额且未同意接管，或实际需要替换的设备与同意时不同，终止本次领取并要求重新确认。已腾出空位时不再淘汰。设备被撤销或仅有的 RP 会话结束后不再占名额，关联设备 SSO 到期后由清理任务回收。个人和管理员会话页区分“扫码授权设备”和浏览器，支持单独退出。
 - 批准后、领取前手机退出使本次批准失效。领取后单独退出审批手机不影响已领取设备。退出全部设备、账号停用、密码重置、解绑对应身份、应用撤权、禁用客户端或租户失效，沿用原范围撤销，触发刷新失效与 Back-channel Logout。设备主动退出调用 `/api/oauth2/revoke` 并清空本地凭证。核销后设备码重试和刷新令牌重放分开处理，后者继续撤销对应 RP 会话。
-- 令牌保持用户的 `sub`、客户端 `aud`、RP `sid`、租户和授权版本。返回 `access_token`、`token_type=Bearer`、`expires_in`、`scope`。允许 `refresh_token` 时返回轮换刷新令牌。请求 `openid` 时按 Pero 扩展返回 ID Token，沿用用户声明、`auth_time` 和 `at_hash`，没有授权码，省略 `c_hash`。首版不接收设备 nonce，不生成虚构 nonce。扩展 [TokenIssuer](../services/user-center/src/service/token/token_issuer.rs) 区分授权码和设备来源。各令牌期限不得越过原客户端 TTL、设备会话绝对到期和有效临时授权上限，刷新时仍执行该限制。保留现有 UserInfo、同应用 confidential 后端内省和版本校验。
+- 令牌保持用户的 `sub`、客户端 `aud`、RP `sid`、租户和授权版本。返回 `access_token`、`token_type=Bearer`、`expires_in`、`scope`。允许 `refresh_token` 时返回轮换刷新令牌。请求 `openid` 时按 Pero 扩展返回 ID Token，沿用用户声明、`auth_time` 和 `at_hash`，没有授权码，省略 `c_hash`。首版不接收设备 nonce，不生成虚构 nonce。扩展 [TokenIssuer](../services/user-center/src/service/oauth2/token/token_issuer.rs) 区分授权码和设备来源。各令牌期限不得越过原客户端 TTL、设备会话绝对到期和有效临时授权上限，刷新时仍执行该限制。保留现有 UserInfo、同应用 confidential 后端内省和版本校验。
 
 ## 实施、运维与验收
 
 | 分层 | 改动 |
 | --- | --- |
-| 存储与缓存 | [002 迁移](../services/user-center/migrations/002_account_portal_and_oauth_grants.sql) 统一建表，协调客户端回调约束，更新 SeaORM、`verify.sql`、清理任务和 Redis 键目录。存量会话均为 browser |
-| 协议与服务 | `api/mod.rs`、`api/token.rs` 接领码表单，`TokenRequest` 增加可选 `device_code` 并更新所有构造点。`service/device.rs` 负责决议，`service/token/device_code.rs` 负责领取。复用 `api/client_auth.rs`、`service/tenant_context.rs`、`service/access.rs` 和会话服务 |
+| 存储与缓存 | [初始化结构](../services/user-center/migrations/001_init.sql) 定义客户端、设备和会话约束。启动时检查结构，后台按期限清理。 |
+| 协议与服务 | `api/mod.rs`、`api/token.rs` 接领码表单，`TokenRequest` 增加可选 `device_code` 并更新所有构造点。`service/oauth2/device.rs` 负责决议，`service/oauth2/token/device_code.rs` 负责领取。复用 `api/client_auth.rs`、`service/organizations/tenant_context.rs`、`service/admission/access.rs` 和会话服务 |
 | 浏览器与管理 | `web/oauth2/mod.rs` 与新增 `web/oauth2/device.rs` 注册页面及操作。同步更新前端路由、`contracts.ts`、中英文文案、登录恢复、客户端表单、会话管理和接入诊断。短码可粘贴，键盘可完成全程，错误聚焦输入框，倒计时以服务器截止时间计算 |
 | 审计与观测 | 批准、拒绝、核销、设备接管和撤销记录操作者、应用、客户端、空间、决议、内部请求 ID 和关联请求编号。未登录的领码和轮询按指标聚合。禁止记录短码、完整验证 URL、摘要、授权头、令牌或请求体。监控待处理量、轮询速率、退避率、确认到领取延迟、过期率、锁等待和清理积压 |
 
-先部署数据库、所有读取新会话类型的路径和撤销逻辑，再开启端点、Discovery 与首批普通应用。停用单个客户端设备 grant 时，沿用客户端策略版本更新并提示混合客户端可能需要重新登录。全局暂停时先关闭新领码和发现，已有请求可按原有效期排空，紧急停用则直接作废。保留刷新、内省、撤销和会话清理，使用兼容新结构的版本回退。
+先部署数据库、所有读取新会话类型的路径和撤销逻辑，再开启端点、Discovery 与首批普通应用。停用单个客户端设备 grant 时，沿用客户端策略版本更新并提示混合客户端可能需要重新登录。全局暂停时先关闭新领码和发现，已有请求可按原有效期排空，紧急停用则直接作废。保留刷新、内省、撤销和会话清理。
 
 验收使用隔离的 PostgreSQL 18、Redis、真实服务和两个独立浏览器或设备进程。
 

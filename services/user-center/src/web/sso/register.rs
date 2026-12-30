@@ -1,5 +1,9 @@
-use crate::db::entity::authorization_requests;
-use crate::{service::enrollment, state::app::AppState, web::util};
+use crate::{
+    db::entity::authorization_requests,
+    service::{accounts::contact, admission::enrollment, organizations::tenant},
+    state::app::AppState,
+    web::util,
+};
 use axum::{
     Form,
     extract::{Query, State},
@@ -18,8 +22,6 @@ const PROGRESS_COOKIE: &str = "pero_enrollment_progress";
 pub(crate) const LOGIN_PATH: &str = "/sso/register/login";
 #[derive(Default, Deserialize)]
 pub struct Params {
-    pub token: Option<String>,
-    pub invitation: Option<String>,
     pub entry: Option<String>,
     pub source: Option<String>,
     pub error: Option<String>,
@@ -73,6 +75,10 @@ struct View<'a> {
     expires_at: Option<time::OffsetDateTime>,
 }
 pub(crate) fn clear_flow(jar: CookieJar) -> CookieJar {
+    clear_registration(jar, false)
+}
+
+fn clear_registration(jar: CookieJar, keep_social: bool) -> CookieJar {
     // Requests outside /sso do not carry these cookies. Explicit expiration
     // is required even when the incoming CookieJar has no original cookie.
     [
@@ -83,6 +89,7 @@ pub(crate) fn clear_flow(jar: CookieJar) -> CookieJar {
         PROGRESS_COOKIE,
     ]
     .into_iter()
+    .filter(|name| !keep_social || *name != SOCIAL_COOKIE)
     .fold(jar, |jar, name| {
         jar.add(
             Cookie::build((name, ""))
@@ -279,20 +286,30 @@ pub async fn get(
     State(state): State<AppState>,
     jar: CookieJar,
     Query(query): Query<Params>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    if let Some(token) = query.invitation {
-        if let Err(e) = crate::service::tenant::invitation_progress(&state.db, &token).await {
+    if query.entry.as_deref() == Some("invitation") {
+        let Some(token) = crate::api::extract_bearer(&headers) else {
+            return render_current(&state, jar, "invalid_invitation").await;
+        };
+        if let Err(e) = tenant::invitation_progress(&state.db, token).await {
             if matches!(e, crate::service::ManagementError::Invalid("not_found")) {
                 return render_current(&state, jar, "invalid_invitation").await;
             }
             return util::management_response(Err(e));
         }
         let jar = clear_flow(jar);
-        let cookie = registration_cookie(&state, INVITATION_COOKIE, token, time::Duration::days(7));
+        let cookie = registration_cookie(
+            &state,
+            INVITATION_COOKIE,
+            token.to_owned(),
+            time::Duration::days(7),
+        );
         return (jar.add(cookie), Redirect::to("/sso/register")).into_response();
     }
-    if let Some(token) = query.token {
-        return enter_enrollment(&state, jar, token).await;
+    if query.entry.as_deref() == Some("enrollment") {
+        let token = crate::api::extract_bearer(&headers).unwrap_or_default();
+        return enter_enrollment(&state, jar, token.to_owned()).await;
     }
     if query.entry.as_deref() == Some("application") {
         let Some(source) = query
@@ -375,10 +392,7 @@ pub(crate) async fn application_context_cookie(
         .await?
         .filter(|c| {
             c.app_id == request.app_id
-                && c.status == crate::db::enums::CommonStatus::Active
-                && c.login_uri
-                    .as_deref()
-                    .is_some_and(crate::service::client::valid_login_uri)
+                && crate::service::applications::client::browser_login_uri(c).is_some()
         })
         .ok_or(crate::service::ManagementError::Invalid(
             "enrollment_client_unavailable",
@@ -411,23 +425,19 @@ pub(crate) async fn enter_enrollment(state: &AppState, jar: CookieJar, token: St
         }
         Err(e) => return util::management_response(Err(e)),
     };
-    let proof_cookie = jar
-        .get(SOCIAL_COOKIE)
-        .cloned()
-        .filter(|_| social_proof(state, &jar).is_some_and(|proof| proof.matches(&row)));
-    let jar = clear_flow(jar).add(registration_cookie(
+    // An incoming Cookie has no attributes. Leave a matching proof untouched
+    // to preserve its HttpOnly, Secure, SameSite and original expiration.
+    let keep_social = social_proof(state, &jar).is_some_and(|proof| proof.matches(&row));
+    let jar = clear_registration(jar, keep_social).add(registration_cookie(
         state,
         FLOW_COOKIE,
         token,
         time::Duration::days(7),
     ));
-    let mut jar = match with_progress(state, jar, row.id, row.verified_at.is_some()) {
+    let jar = match with_progress(state, jar, row.id, row.verified_at.is_some()) {
         Ok(jar) => jar,
         Err(e) => return util::management_response(Err(e)),
     };
-    if let Some(cookie) = proof_cookie {
-        jar = jar.add(cookie);
-    }
     (jar, Redirect::to("/sso/register")).into_response()
 }
 
@@ -473,7 +483,29 @@ async fn render(
     } else {
         jar
     };
-    let may_disclose = can_act || progress.as_ref().is_some_and(|p| p.verified);
+    // Retained outcomes do not extend a link's right to reveal personal data.
+    let may_disclose = row.as_ref().is_some_and(|r| {
+        r.link_current()
+            && (can_act
+                || progress
+                    .as_ref()
+                    .is_some_and(|p| p.id == r.id && p.verified))
+    });
+    let organization = row
+        .as_ref()
+        .filter(|r| may_disclose && r.organization_role.is_some());
+    let tenant_name = if let Some(id) = organization.and_then(|r| r.tenant_id) {
+        match crate::db::entity::tenants::Entity::find_by_id(id)
+            .one(&state.db)
+            .await
+        {
+            Ok(Some(tenant)) => tenant.name,
+            Ok(None) => String::new(),
+            Err(e) => return util::dependency_error(e),
+        }
+    } else {
+        String::new()
+    };
     let app = row
         .as_ref()
         .map(|r| r.app_id)
@@ -484,6 +516,7 @@ async fn render(
             "completed" | "rejected" | "revoked" | "expired"
         )
     });
+    can_act &= !terminal;
     let policy = if let Some(row) = row.as_ref().filter(|_| !terminal) {
         enrollment::check(&state.db, row).await
     } else {
@@ -612,7 +645,7 @@ async fn render(
                         if may_disclose {
                             address.clone()
                         } else {
-                            crate::service::contact::ContactChannel::Email.mask(address)
+                            contact::ContactChannel::Email.mask(address)
                         }
                     })
                 })
@@ -624,7 +657,7 @@ async fn render(
                         if may_disclose {
                             address.clone()
                         } else {
-                            crate::service::contact::ContactChannel::Phone.mask(address)
+                            contact::ContactChannel::Phone.mask(address)
                         }
                     })
                 })
@@ -636,9 +669,9 @@ async fn render(
                 .map(|r| r.reason.clone())
                 .unwrap_or_default(),
             social: social_only || row.as_ref().is_some_and(|r| r.provider_id.is_some()),
-            tenant_name: String::new(),
+            tenant_name,
             tenant_invitation: false,
-            tenant_role: None,
+            tenant_role: organization.and_then(|r| r.organization_role.clone()),
             account_invitation,
             group_invitation: row.as_ref().is_some_and(|r| r.group_id.is_some()),
             manual_delivery: row.as_ref().is_some_and(|row| row.manual_delivery),
@@ -670,16 +703,14 @@ async fn registration_providers(
     only: Option<Uuid>,
     request: Option<&authorization_requests::Model>,
 ) -> Result<Vec<super::dto::SocialProvider>, sea_orm::DbErr> {
-    let providers = crate::service::provider::enabled_social(&state.db).await?;
+    let providers =
+        crate::service::authentication::provider::login_options(&state.db, None).await?;
     Ok(providers
         .into_iter()
         .filter(|p| {
             only.is_none_or(|id| p.id == id)
                 && super::utility::supports_authorization(&p.kind, request)
-                && p.settings
-                    .get("allow_registration")
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
+                && p.allow_registration
         })
         .map(Into::into)
         .collect())
@@ -689,19 +720,20 @@ async fn registration_session(
     state: &AppState,
     jar: &CookieJar,
 ) -> Result<Option<crate::state::session::SsoSession>, Box<Response>> {
-    let Some(session) = crate::web::session::extract_browser_session(state, jar)
+    let account = crate::web::session::extract_browser_account(state, jar)
         .await
-        .map_err(|status| Box::new(status.into_response()))?
-    else {
-        return Ok(None);
-    };
-    if session.recovery_pending || (session.mfa_required && session.mfa_verified_at.is_none()) {
+        .map_err(|status| Box::new(status.into_response()))?;
+    if account.as_ref().is_some_and(|(session, _)| {
+        session.recovery_pending || (session.mfa_required && session.mfa_verified_at.is_none())
+    }) {
         return Err(Box::new(
             Redirect::to("/sso/mfa?redirect=%2Fsso%2Fregister").into_response(),
         ));
     }
-    crate::web::session::extract_session(state, jar)
+    crate::web::session::BrowserAccount(account)
+        .primary(state, true)
         .await
+        .map(|account| account.map(|(session, _)| session))
         .map_err(|status| Box::new(status.into_response()))
 }
 
@@ -709,7 +741,7 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
     let Some(token) = tenant_token(&jar) else {
         return Redirect::to("/sso/register").into_response();
     };
-    let invite = match crate::service::tenant::invitation_progress(&state.db, token).await {
+    let invite = match tenant::invitation_progress(&state.db, token).await {
         Ok(v) => v,
         Err(crate::service::ManagementError::Invalid(_)) => {
             return render(state, clear_flow(jar), None, "invalid_invitation").await;
@@ -727,20 +759,8 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
     let matching_account = session
         .as_ref()
         .is_some_and(|s| invite.invitee_id == s.user_id);
-    let already_admitted = if let Some(session) = session.as_ref().filter(|_| matching_account) {
-        match crate::db::entity::tenant_members::Entity::find_by_id((
-            invite.tenant_id,
-            session.user_id,
-        ))
-        .one(&state.db)
-        .await
-        {
-            Ok(member) => member.is_some_and(|m| m.status == "active"),
-            Err(e) => return util::dependency_error(e),
-        }
-    } else {
-        false
-    };
+    let already_admitted = matching_account && invite.active_member;
+    let can_act = invite.status == "pending";
     let closed = policy.emergency_stop;
     let flow = flow_binding(state, &jar);
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
@@ -773,7 +793,7 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
             social: false,
             tenant_name: invite.tenant_name,
             tenant_invitation: true,
-            tenant_role: matching_account.then_some(invite.role),
+            tenant_role: (matching_account && can_act).then_some(invite.role),
             account_invitation: false,
             group_invitation: false,
             manual_delivery: false,
@@ -784,7 +804,7 @@ async fn render_invitation(state: &AppState, jar: CookieJar, error: &str) -> Res
             allowed_methods: vec![],
             providers: vec![],
             flow,
-            can_act: true,
+            can_act,
             can_resend: false,
             already_admitted,
             error: error.to_owned(),
@@ -798,14 +818,13 @@ async fn cancel_registration(state: &AppState, jar: CookieJar, expired: bool) ->
     use crate::db::entity::oauth_clients;
     use crate::db::enums::CommonStatus;
     let claim = progress_claim(state, &jar);
-    let (client_id, request_id, tenant_id, completed) = if let Some(token) = tenant_token(&jar) {
-        match crate::service::tenant::invitation_progress(&state.db, token).await {
-            Ok(invite) => (
-                invite.client_id,
-                None,
-                Some(invite.tenant_id),
-                invite.status == "accepted",
-            ),
+    // A completed flow can only resume via the authenticated continue action.
+    let (client_id, request_id, tenant_id) = if let Some(token) = tenant_token(&jar) {
+        match tenant::invitation_progress(&state.db, token).await {
+            Ok(invite) if invite.status == "pending" => {
+                (invite.client_id, None, Some(invite.tenant_id))
+            }
+            Ok(_) | Err(crate::service::ManagementError::Invalid(_)) => (None, None, None),
             Err(e) => return util::management_response(Err(e)),
         }
     } else if flow_token(&jar).is_some() || claim.is_some() {
@@ -815,24 +834,16 @@ async fn cancel_registration(state: &AppState, jar: CookieJar, expired: bool) ->
             enrollment::progress_by_token(&state.db, flow_token(&jar).unwrap_or_default()).await
         };
         match row {
-            Ok(row) => (
-                row.client_id,
-                row.auth_request_id,
-                row.tenant_id,
-                row.status == "completed",
-            ),
-            Err(crate::service::ManagementError::Invalid(_)) => (None, None, None, false),
+            Ok(row) if row.status != "completed" && row.link_current() => {
+                (row.client_id, row.auth_request_id, row.tenant_id)
+            }
+            Ok(_) | Err(crate::service::ManagementError::Invalid(_)) => (None, None, None),
             Err(e) => return util::management_response(Err(e)),
         }
     } else {
         match request_context(state, &jar) {
-            Some(ctx) => (
-                Some(ctx.client_id),
-                Some(ctx.request_id),
-                ctx.tenant_id,
-                false,
-            ),
-            None => (None, None, None, false),
+            Some(ctx) => (Some(ctx.client_id), Some(ctx.request_id), ctx.tenant_id),
+            None => (None, None, None),
         }
     };
     let request = if request_id.is_some() && !expired {
@@ -860,13 +871,13 @@ async fn cancel_registration(state: &AppState, jar: CookieJar, expired: bool) ->
             Err(e) => return util::dependency_error(e),
         };
         if let Some(client) = client {
-            if let Some(request) = request.filter(|r| {
-                !completed && r.client_id == client_id && r.diagnostic_session_id.is_none()
-            }) && state
-                .oauth_service()
-                .validate_client(&client.identifier, &request.redirect_uri, &request.scopes)
-                .await
-                .is_ok()
+            if let Some(request) =
+                request.filter(|r| r.client_id == client_id && r.diagnostic_session_id.is_none())
+                && state
+                    .oauth_service()
+                    .validate_client(&client.identifier, &request.redirect_uri, &request.scopes)
+                    .await
+                    .is_ok()
             {
                 let updated = authorization_requests::Entity::update_many()
                     .col_expr(
@@ -895,7 +906,7 @@ async fn cancel_registration(state: &AppState, jar: CookieJar, expired: bool) ->
                     Err(e) => return util::dependency_error(e),
                 }
             }
-            let status = (!completed).then_some(if expired { "expired" } else { "cancelled" });
+            let status = Some(if expired { "expired" } else { "cancelled" });
             match crate::web::login_flow::client_login_target(state, client, tenant_id, status)
                 .await
             {
@@ -905,13 +916,7 @@ async fn cancel_registration(state: &AppState, jar: CookieJar, expired: bool) ->
             }
         }
     }
-    let target = if completed {
-        tenant_id.map(|id| format!("/account/tenants/{id}"))
-    } else {
-        None
-    }
-    .unwrap_or_else(|| "/account/applications".to_owned());
-    (jar, Redirect::to(&target)).into_response()
+    (jar, Redirect::to("/account/applications")).into_response()
 }
 
 async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
@@ -927,7 +932,7 @@ async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
         Err(response) => return *response,
     };
     let result = if let Some(token) = tenant_token(&jar) {
-        crate::service::tenant::invitation_progress(&state.db, token)
+        tenant::invitation_progress(&state.db, token)
             .await
             .map(|invite| {
                 (invite.status == "accepted" && invite.invitee_id == session.user_id).then_some(
@@ -938,7 +943,7 @@ async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
                         app_id: invite.app_id,
                         client_id: invite.client_id,
                         auth_request_id: None,
-                        tenant_id: Some(invite.tenant_id),
+                        tenant_id: invite.active_member.then_some(invite.tenant_id),
                     },
                 )
             })
@@ -948,7 +953,10 @@ async fn continue_registration(state: &AppState, jar: CookieJar) -> Response {
         } else {
             enrollment::progress_by_token(&state.db, flow_token(&jar).unwrap_or_default()).await
         };
-        row.map(|row| row.completed_result(&session))
+        match row {
+            Ok(row) => row.completed_result(&state.db, &session).await,
+            Err(e) => Err(e),
+        }
     };
     match result {
         Ok(Some(result)) => {
@@ -968,9 +976,7 @@ pub async fn post(
     headers: axum::http::HeaderMap,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return e;
-    }
+    util::require_csrf!(state, jar, input);
     if !flow_matches(&state, &jar, Some(&input.flow)) {
         return util::management_response(Err(crate::service::ManagementError::Invalid(
             "enrollment_flow_changed",
@@ -1023,9 +1029,7 @@ pub async fn post(
                     }
                     Err(response) => return *response,
                 };
-                return match crate::service::tenant::finalize_invitation(&state, token, &session)
-                    .await
-                {
+                return match tenant::finalize_invitation(&state, token, &session).await {
                     Ok(result) => {
                         crate::web::login_flow::finish_enrollment(
                             &state,
@@ -1112,7 +1116,7 @@ pub async fn post(
                 Err(error) => util::management_response(Err(error)),
             }
         }
-        "finalize" => {
+        "finalize" | "join_organization" => {
             let Some(token) = flow_token(&jar) else {
                 return render(&state, jar, request.as_ref(), "").await;
             };
@@ -1125,6 +1129,7 @@ pub async fn post(
                 &state,
                 token,
                 enrollment::FinalizeInput {
+                    join_organization: input.action == "join_organization",
                     username: &input.username,
                     password: &input.password,
                     email: &input.email,
@@ -1144,6 +1149,10 @@ pub async fn post(
                         util::user_agent(&headers),
                     )
                     .await
+                }
+                Err(crate::service::ManagementError::Invalid("reauth_required")) => {
+                    crate::web::account::mfa::redirect_to("/account/reauth", "/sso/register")
+                        .into_response()
                 }
                 Err(crate::service::ManagementError::Invalid("enrollment_unavailable")) => {
                     render(&state, jar, request.as_ref(), "").await
@@ -1211,7 +1220,7 @@ pub async fn social(
     state: &AppState,
     jar: CookieJar,
     provider: Uuid,
-    info: crate::service::social::SocialUserInfo,
+    info: crate::service::authentication::social::SocialUserInfo,
     request: Option<&authorization_requests::Model>,
 ) -> Response {
     if tenant_token(&jar).is_some() {

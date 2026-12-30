@@ -60,10 +60,7 @@ const storageManager: NonNullable<MuiThemeProviderProps["storageManager"]> = ({
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const { locale } = useLocale();
   const theme = useMemo(
-    () =>
-      createTheme({
-        themeOverrides: locale === "en" ? enUS : zhCN,
-      }),
+    () => createTheme(locale === "en" ? enUS : zhCN),
     [locale],
   );
 

@@ -1,4 +1,14 @@
-use axum::{extract::State, response::Response};
+use crate::{
+    db::{entity::users, enums::UserStatus},
+    service::{
+        ManagementError,
+        administration::permissions::{Access, Permission},
+        admission::approvals,
+    },
+    state::app::AppState,
+    web::{navigation::UserLayout, util},
+};
+use axum::extract::State;
 use axum_extra::extract::cookie::CookieJar;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, FromQueryResult, PaginatorTrait, QueryFilter,
@@ -8,20 +18,7 @@ use serde::Serialize;
 use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime, Time};
 use uuid::Uuid;
 
-use super::{
-    approvals,
-    dto::DashboardLayout,
-    guard::{AdminContext, AdminPage},
-};
-use crate::{
-    db::{entity::users, enums::UserStatus},
-    service::{
-        ManagementError,
-        permissions::{Access, Permission},
-    },
-    state::app::AppState,
-    web::util,
-};
+use super::guard::AdminContext;
 
 #[derive(FromQueryResult, Serialize)]
 struct Applications {
@@ -59,13 +56,45 @@ struct Activity {
 
 #[derive(Serialize)]
 struct Overview {
-    layout: DashboardLayout,
+    layout: UserLayout,
     csrf_token: String,
     applications: Option<Applications>,
     active_users: Option<u64>,
     activity: Option<Activity>,
+    credential_alerts: Vec<CredentialAlert>,
     #[serde(flatten)]
     queue: approvals::ApprovalQueue,
+}
+
+#[derive(FromQueryResult, Serialize)]
+struct CredentialAlert {
+    app_id: Uuid,
+    name: String,
+    identifier: String,
+    expired: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+}
+
+async fn credential_alerts<C: ConnectionTrait>(
+    db: &C,
+    access: &Access,
+) -> Result<Vec<CredentialAlert>, ManagementError> {
+    let ids = access.app_ids(Permission::ClientsRead);
+    if !access.super_admin && ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(CredentialAlert::find_by_statement(crate::db::pg(
+        "SELECT c.app_id,a.name,c.identifier,c.secret_expires_at AS expires_at,
+                c.secret_expires_at<=statement_timestamp() AS expired
+         FROM oauth_clients c JOIN apps a ON a.id=c.app_id
+         WHERE c.status='active' AND c.secret_expires_at<=statement_timestamp()+interval '14 days'
+            AND ($1 OR (NOT a.system AND c.app_id=ANY($2::uuid[])))
+         ORDER BY c.secret_expires_at,c.id LIMIT 10",
+        [access.super_admin.into(), ids.into()],
+    ))
+    .all(db)
+    .await?)
 }
 
 async fn applications<C: ConnectionTrait>(
@@ -76,8 +105,7 @@ async fn applications<C: ConnectionTrait>(
     if !access.super_admin && ids.is_empty() {
         return Ok(None);
     }
-    Applications::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    Applications::find_by_statement(crate::db::pg(
         "SELECT count(*) AS total, count(*) FILTER (WHERE status = 'active') AS active
          FROM apps WHERE NOT system AND ($1 OR id = ANY($2::uuid[]))",
         [access.super_admin.into(), ids.into()],
@@ -111,8 +139,7 @@ async fn activity<C: ConnectionTrait>(
     }
     let today = OffsetDateTime::now_utc().date();
     let first = today - Duration::days(29);
-    let aggregates = SignInDay::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let aggregates = SignInDay::find_by_statement(crate::db::pg(
         "SELECT (created_at AT TIME ZONE 'UTC')::date AS day,
                 count(*) FILTER (WHERE event_type = 'login_success') AS success,
                 count(*) FILTER (WHERE event_type = 'login_failure') AS failure
@@ -157,29 +184,31 @@ async fn activity<C: ConnectionTrait>(
     Ok(Some(Activity { days, recent }))
 }
 
-pub async fn get(State(state): State<AppState>, jar: CookieJar, admin: AdminContext) -> Response {
+pub async fn get(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    admin: AdminContext,
+) -> util::PageResult {
     let db = &state.db;
-    let result = tokio::try_join!(
+    let (applications, active_users, activity, credential_alerts, queue) = tokio::try_join!(
         applications(db, &admin.access),
         active_users(db, &admin.access),
         activity(db, &admin.access),
-        approvals::queue(db, &admin),
-    );
-    let (applications, active_users, activity, queue) = match result {
-        Ok(data) => data,
-        Err(error) => return util::management_response(Err(error)),
-    };
-    let page = AdminPage::new(&state, jar, admin);
-    util::view_response(
+        credential_alerts(db, &admin.access),
+        approvals::queue(db, &admin.access, admin.user.id),
+    )?;
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
+    Ok(util::view_response(
         "DashboardOverviewView",
         Overview {
-            layout: page.layout,
-            csrf_token: page.csrf_token,
+            layout,
+            csrf_token,
             applications,
             active_users,
             activity,
+            credential_alerts,
             queue,
         },
-        page.jar,
-    )
+        jar,
+    ))
 }

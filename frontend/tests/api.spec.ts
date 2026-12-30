@@ -2,7 +2,8 @@ import { test, expect } from "@playwright/test";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
-type Api = typeof import("../src/api");
+type Api = typeof import("../src/api/client");
+type Format = typeof import("../src/shared/format");
 
 test.beforeEach(async ({ page }) => {
   await page.route("**/", (route) =>
@@ -32,7 +33,7 @@ test("form redirects cannot forward credentials to another origin", async ({
     );
     const result = await page.evaluate(async () => {
       const { request }: Api = await import(
-        new URL("/src/api.ts", location.origin).href
+        new URL("/src/api/client.ts", location.origin).href
       );
       return request("/account/login", { csrf_token: "test-only" }).catch(
         (error: Error & { code: string }) => error.code,
@@ -72,7 +73,7 @@ test("JSON navigation preserves OAuth callbacks and rejects ambiguous or non-nav
   });
   const results = await page.evaluate(async (count) => {
     const { request }: Api = await import(
-      new URL("/src/api.ts", location.origin).href
+      new URL("/src/api/client.ts", location.origin).href
     );
     return Promise.all(
       Array.from({ length: count }, (_, index) =>
@@ -108,9 +109,10 @@ test("list dates keep local formatting when language or time zone changes", asyn
         ),
       locale,
     );
+    await expect(page.locator("html")).toHaveAttribute("lang", locale);
     const values = await page.evaluate(async (lang) => {
-      const { date }: Api = await import(
-        new URL("/src/api.ts", location.origin).href
+      const { date }: Format = await import(
+        new URL("/src/shared/format.ts", location.origin).href
       );
       const input = "2026-12-29T02:45:01Z";
       const instant = new Date(input);
@@ -129,4 +131,28 @@ test("list dates keep local formatting when language or time zone changes", asyn
     }, locale);
     expect(values.actual).toEqual(values.expected);
   }
+});
+
+test("dashboard lookups reject redirects without loading the destination", async ({
+  page,
+}) => {
+  let followed = 0;
+  await page.route("**/lookup-login", (route) => {
+    followed++;
+    return route.fulfill({ json: { users: [] } });
+  });
+  await page.route("**/dashboard/admins/users", (route) =>
+    route.fulfill({ status: 302, headers: { Location: "/lookup-login" } }),
+  );
+  const error = await page.evaluate(async () => {
+    const { getJsonObject }: Api = await import(
+      new URL("/src/api/client.ts", location.origin).href
+    );
+    return getJsonObject(
+      "/dashboard/admins/users",
+      new AbortController().signal,
+    ).catch((err: Error & { code: string }) => err.code);
+  });
+  expect(error).toBe("401");
+  expect(followed).toBe(0);
 });

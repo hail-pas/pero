@@ -84,11 +84,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let graceful_timeout = Duration::from_secs(app_config.server.graceful_shutdown_timeout_secs);
 
     let state = AppState::new(app_config, db, cache, http_client);
-    let expiry_handle = user_center::task::access_expiry::start(state.clone());
-    let delivery_handle = user_center::service::notify::start_delivery_task(state.clone());
-    let sync_handle = user_center::service::account_sync::start(state.clone());
-    let resync_handle = user_center::service::resync::start(state.db.clone());
-    let logout_handle = user_center::service::backchannel::start(state.clone());
+    let workers = [
+        cleanup_handle,
+        user_center::task::access_expiry::start(state.clone()),
+        user_center::service::messaging::notify::start_delivery_task(state.clone()),
+        user_center::service::messaging::account_sync::start(state.clone()),
+        user_center::service::messaging::resync::start(state.db.clone()),
+        user_center::service::messaging::backchannel::start(state.clone()),
+    ];
     let monitor = state.monitor.clone();
     let publisher = monitor.start();
     let app = router::build(state);
@@ -117,13 +120,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let _ = shutdown_tx.send(());
 
-    sync_handle.abort();
-    resync_handle.abort();
-    logout_handle.abort();
-    expiry_handle.abort();
-    delivery_handle.abort();
-    cleanup_handle.abort();
+    for task in &workers {
+        task.abort();
+    }
     let shutdown = async {
+        // Let cancelled workers drop their database handles before closing the pool.
+        for task in workers {
+            let _ = task.await;
+        }
         let result = match early_exit {
             Some(result) => result.and(Err(std::io::Error::other(
                 "HTTP server stopped unexpectedly",

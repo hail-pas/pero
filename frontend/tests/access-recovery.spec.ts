@@ -1,3 +1,4 @@
+import { waitForPost } from "./requests";
 import { expect, test } from "@playwright/test";
 
 for (const action of ["join", "retry", "other", "cancel"] as const) {
@@ -29,7 +30,7 @@ for (const action of ["join", "retry", "other", "cancel"] as const) {
       page.getByText("账号 member 尚无 测试应用 的访问资格。"),
     ).toBeVisible();
     await expect(page.getByRole("button", { name: "申请访问" })).toBeVisible();
-    const submitted = page.waitForRequest((r) => r.method() === "POST");
+    const submitted = waitForPost(page);
     await page
       .getByRole("button", {
         name: {
@@ -40,9 +41,11 @@ for (const action of ["join", "retry", "other", "cancel"] as const) {
         }[action],
       })
       .click();
-    expect(
-      Object.fromEntries(new URLSearchParams((await submitted).postData()!)),
-    ).toEqual({ action, token: "signed-recovery", csrf_token: "csrf-test" });
+    expect((await submitted).postDataJSON()).toEqual({
+      action,
+      token: "signed-recovery",
+      csrf_token: "csrf-test",
+    });
   });
 }
 

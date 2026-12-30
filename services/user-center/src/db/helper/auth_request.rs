@@ -1,14 +1,10 @@
-use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Set,
-    Statement,
-};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, Set};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::db::entity::authorization_requests;
 
 pub struct CreateParams {
-    pub diagnostic_session_id: Option<Uuid>,
     pub client_id: Uuid,
     pub app_id: Uuid,
     pub tenant_id: Option<Uuid>,
@@ -20,17 +16,18 @@ pub struct CreateParams {
     pub prompt: Option<String>,
     pub max_age: Option<i64>,
     pub login_hint: Option<String>,
-    pub expires_at: OffsetDateTime,
 }
 
 pub async fn create(
     db: &DatabaseConnection,
     params: CreateParams,
+    expires_at: OffsetDateTime,
+    diagnostic_session_id: Option<Uuid>,
 ) -> Result<authorization_requests::Model, sea_orm::DbErr> {
     let now = OffsetDateTime::now_utc();
     let model = authorization_requests::ActiveModel {
         id: Set(Uuid::now_v7()),
-        diagnostic_session_id: Set(params.diagnostic_session_id),
+        diagnostic_session_id: Set(diagnostic_session_id),
         client_id: Set(params.client_id),
         app_id: Set(params.app_id),
         tenant_id: Set(params.tenant_id),
@@ -44,7 +41,7 @@ pub async fn create(
         login_hint: Set(params.login_hint),
         authorized_user_id: Set(None),
         created_at: Set(now),
-        expires_at: Set(params.expires_at),
+        expires_at: Set(expires_at),
         completed_at: Set(None),
     };
     model.insert(db).await
@@ -57,9 +54,10 @@ pub async fn bind_tenant<C: ConnectionTrait>(
     tenant_id: Uuid,
 ) -> Result<Option<authorization_requests::Model>, DbErr> {
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE authorization_requests SET tenant_id=$2 WHERE id=$1 AND tenant_id IS NULL AND completed_at IS NULL AND expires_at>clock_timestamp() RETURNING *",
+        .query_one_raw(crate::db::pg(
+            "UPDATE authorization_requests SET tenant_id=$2
+             WHERE id=$1 AND tenant_id IS NULL AND completed_at IS NULL
+               AND expires_at>clock_timestamp() RETURNING *",
             [request_id.into(), tenant_id.into()],
         ))
         .await?;

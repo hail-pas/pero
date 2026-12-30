@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse } from "@babel/parser";
 const english = JSON.parse(
-  fs.readFileSync(path.resolve("src/locales/en.json"), "utf8"),
+  fs.readFileSync(path.resolve("src/i18n/en.json"), "utf8"),
 ) as Record<string, string>;
 const messages = JSON.parse(
-  fs.readFileSync(path.resolve("src/messages.json"), "utf8"),
+  fs.readFileSync(path.resolve("src/i18n/messages.json"), "utf8"),
 ) as Record<string, string>;
 
 function files(directory: string, extension: RegExp): string[] {

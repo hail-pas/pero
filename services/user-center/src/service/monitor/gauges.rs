@@ -1,8 +1,6 @@
 use super::*;
-use crate::service::delivery::{Queue, Summary};
-use sea_orm::{
-    DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, FromQueryResult, Statement,
-};
+use crate::service::messaging::delivery::{Queue, Summary};
+use sea_orm::{DatabaseConnection, DatabaseTransaction, DbErr, FromQueryResult};
 use std::{future::Future, time::Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -86,14 +84,10 @@ async fn sessions(db: &DatabaseTransaction, idle: i64) -> Result<Sessions, DbErr
                  (SELECT count(*) FROM live l JOIN app_sessions a ON a.sso_session_id=l.id
                   JOIN client_sessions c ON c.app_session_id=a.id
                   WHERE a.revoked_at IS NULL AND c.revoked_at IS NULL) AS clients FROM live";
-    Sessions::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [idle.into()],
-    ))
-    .one(db)
-    .await?
-    .ok_or_else(|| DbErr::Custom("missing session aggregate".into()))
+    Sessions::find_by_statement(crate::db::pg(sql, [idle.into()]))
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::Custom("missing session aggregate".into()))
 }
 async fn gauge<T>(
     db: &DatabaseConnection,
@@ -123,9 +117,9 @@ impl Monitor {
     pub(crate) async fn report(
         &self,
         state: &crate::state::app::AppState,
-        access: &crate::service::permissions::Access,
+        access: &crate::service::administration::permissions::Access,
     ) -> Data {
-        use crate::service::permissions::Permission;
+        use crate::service::administration::permissions::Permission;
         let super_admin = access.super_admin;
         let db = &state.db;
         // Overlap independent reads, with at most two database queries per
@@ -155,7 +149,12 @@ impl Monitor {
                 Some(
                     self.gauges
                         .notifications
-                        .read(async { (now(), gauge(db, super::super::notify::summary).await) })
+                        .read(async {
+                            (
+                                now(),
+                                gauge(db, crate::service::messaging::notify::summary).await,
+                            )
+                        })
                         .await,
                 )
             }

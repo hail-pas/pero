@@ -21,11 +21,7 @@ pub fn json_ok_with_sensitive(data: serde_json::Value) -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::PRAGMA, "no-cache"),
         ],
-        axum::Json(serde_json::json!({
-            "code": 0,
-            "message": "ok",
-            "data": data,
-        })),
+        json_ok_with_data(data),
     )
         .into_response()
 }

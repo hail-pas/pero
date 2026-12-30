@@ -1,12 +1,15 @@
+use crate::{
+    service::{
+        monitor::{Outcome, Stage},
+        oauth2::token::{TokenEndpointError, TokenRequest, TokenService},
+    },
+    state::app::AppState,
+};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use pero_api_axum::oauth::{
     token_error_response, token_error_unauthorized_response, token_success_response,
 };
-
-use crate::service::monitor::{Outcome, Stage};
-use crate::service::token::{TokenEndpointError, TokenRequest, TokenService};
-use crate::state::app::AppState;
 
 impl IntoResponse for TokenEndpointError {
     fn into_response(self) -> Response {
@@ -53,7 +56,7 @@ fn parse(
     headers: &axum::http::HeaderMap,
     start: bool,
 ) -> Result<TokenRequest, TokenEndpointError> {
-    use crate::service::client::{DEVICE_GRANT, SERVICE_GRANT};
+    use crate::service::applications::client::{DEVICE_GRANT, SERVICE_GRANT};
     let invalid =
         || TokenEndpointError::error(pero_error::protocol::oauth::OAuth2ErrorCode::InvalidRequest);
     let mut fields = std::collections::HashMap::new();
@@ -112,7 +115,7 @@ pub async fn device_authorization(
     let client = TokenService::new(&state)
         .authenticate_endpoint(&form, &source.for_rate_limit(), 30)
         .await?;
-    let result = crate::service::device::start(
+    let result = crate::service::oauth2::device::start(
         &state,
         &client,
         form.scope.as_deref(),

@@ -105,9 +105,7 @@ test("application form blocks invalid dependent values before submitting", async
   expect(posts()).toBe(0);
 });
 
-test("client editor hides generated secret and ID token fields when not applicable", async ({
-  page,
-}) => {
+async function openClientEditor(page: Page) {
   const client = {
     id: "client-1",
     identifier: "web",
@@ -149,7 +147,13 @@ test("client editor hides generated secret and ID token fields when not applicab
     page.getByRole("button", { name: "邀请开户", exact: true }),
   ).toHaveCount(0);
   await page.getByRole("button", { name: "添加客户端", exact: true }).click();
-  const dialog = page.getByRole("dialog");
+  return page.getByRole("dialog");
+}
+
+test("client editor hides generated secret and ID token fields when not applicable", async ({
+  page,
+}) => {
+  const dialog = await openClientEditor(page);
   await expect(dialog.getByLabel("Client Secret", { exact: true })).toHaveCount(
     0,
   );
@@ -166,6 +170,46 @@ test("client editor hides generated secret and ID token fields when not applicab
   await expect(
     dialog.getByLabel("ID Token 有效期（秒）", { exact: true }),
   ).toHaveCount(0);
+});
+
+test("client type and grant changes reset incompatible settings", async ({
+  page,
+}) => {
+  const dialog = await openClientEditor(page);
+  async function select(name: string, option: string) {
+    await dialog.getByRole("combobox", { name, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  }
+
+  const introspection = dialog.getByRole("checkbox", {
+    name: "允许校验本应用服务令牌",
+  });
+  await introspection.check();
+  await select("客户端类型", "公开客户端");
+  await expect(introspection).toHaveCount(0);
+  await select("客户端类型", "机密客户端");
+  await expect(introspection).not.toBeChecked();
+
+  const redirect = dialog.locator('[name="redirect_uris"]');
+  const scopes = dialog.locator('[name="scopes"]');
+  const ttl = dialog.locator('[name="access_token_ttl"]');
+  const pkce = dialog.getByRole("checkbox", { name: "要求 PKCE" });
+  await redirect.fill("https://example.com/callback");
+  await pkce.uncheck();
+  await introspection.check();
+  await select("授权类型", "服务调用");
+  await expect(redirect).toHaveCount(0);
+  await expect(introspection).toHaveCount(0);
+  await expect(scopes).toHaveValue("");
+  await expect(ttl).toHaveValue("300");
+
+  await scopes.fill("svc.read");
+  await select("授权类型", "授权码");
+  await expect(redirect).toHaveValue("");
+  await expect(introspection).not.toBeChecked();
+  await expect(pkce).toBeChecked();
+  await expect(scopes).toHaveValue("openid,profile");
+  await expect(ttl).toHaveValue("7200");
 });
 
 test("inherited registration policy reveals configuration only when detached", async ({

@@ -1,3 +1,4 @@
+use crate::service::authentication::provider;
 use serde::Deserialize;
 
 /// 社交登录 Provider 信息（传递给模板）
@@ -8,10 +9,10 @@ pub struct SocialProvider {
     pub icon: String,
 }
 
-impl From<crate::db::entity::identity_providers::Model> for SocialProvider {
-    fn from(provider: crate::db::entity::identity_providers::Model) -> Self {
+impl From<provider::LoginOption> for SocialProvider {
+    fn from(provider: provider::LoginOption) -> Self {
         Self {
-            icon: crate::service::provider::icon_from_settings(&provider.settings).to_owned(),
+            icon: provider::normalize_icon(&provider.icon).to_owned(),
             key: provider.code,
             name: provider.name,
         }
@@ -30,7 +31,7 @@ pub struct LoginView {
 }
 
 /// EP-03: POST /sso/login 表单
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct LoginForm {
     #[serde(default)]
     pub csrf_token: String,
@@ -52,18 +53,18 @@ pub struct ForgotPasswordView {
 }
 
 /// EP-07: POST /sso/forgot-password 表单
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct ForgotPasswordForm {
     #[serde(default)]
     pub csrf_token: String,
-    pub identifier_type: crate::service::contact::ContactChannel,
+    pub identifier_type: crate::service::accounts::contact::ContactChannel,
     pub identifier: String,
 }
 
 /// 重置密码页模板
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct ResetPasswordView {
-    pub token: String,
+    pub flow: String,
     pub error: String,
     pub success: String,
     pub csrf_token: String,
@@ -71,16 +72,17 @@ pub struct ResetPasswordView {
 }
 
 /// EP-09: POST /sso/reset-password 表单
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct ResetPasswordForm {
     #[serde(default)]
     pub csrf_token: String,
+    pub flow: String,
     pub new_password: String,
     pub confirm_password: String,
 }
 
 /// 授权确认页模板
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct ConsentView {
     pub diagnostic: bool,
     pub app_name: String,
@@ -94,7 +96,7 @@ pub struct ConsentView {
 }
 
 /// EP-11: POST /sso/consent 表单
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct ConsentForm {
     pub action: String,
     pub csrf_token: String,
@@ -108,7 +110,7 @@ pub struct ErrorView {
 }
 
 /// 社交登录命中已有账号后的确认关联页
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct SocialLinkView {
     pub has_password: bool,
     pub can_confirm: bool,
@@ -120,7 +122,7 @@ pub struct SocialLinkView {
 }
 
 /// POST /sso/social/link 表单
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 pub struct SocialLinkForm {
     pub csrf_token: String,
     pub nonce: String,
@@ -144,7 +146,7 @@ pub struct AccountLoginView {
     pub mfa_recovery: bool,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct ConfirmLogoutView {
     pub csrf_token: String,
     pub session_id: String,

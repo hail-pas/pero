@@ -1,10 +1,11 @@
+use crate::{
+    db::entity::{identities, users},
+    service::authentication::login::{LoginService, PasswordLoginError},
+    state::app::AppState,
+    web::sso::dto::LoginForm,
+};
 use axum_extra::extract::cookie::CookieJar;
 use ipnetwork::IpNetwork;
-
-use crate::db::entity::{identities, users};
-use crate::service::login::{LoginService, PasswordLoginError};
-use crate::state::app::AppState;
-use crate::web::sso::dto::LoginForm;
 
 /// Bound anonymous state creation across OAuth authorization and upstream login starts.
 pub async fn check_login_start_rate_limit(
@@ -45,9 +46,9 @@ impl LoginFormError {
     pub fn message_key(self) -> Option<&'static str> {
         match self {
             Self::InvalidCsrf => Some("invalid_csrf"),
-            Self::InvalidCredentials => Some("invalid_credentials"),
+            // Keep lockouts visible to monitoring without disclosing them at login.
+            Self::InvalidCredentials | Self::AccountLocked => Some("invalid_credentials"),
             Self::RateLimited => Some("rate_limited"),
-            Self::AccountLocked => Some("account_locked"),
             Self::NoPasswordIdentity => Some("no_password_identity"),
             Self::ServiceUnavailable | Self::Internal => None,
         }
@@ -136,7 +137,7 @@ pub async fn verify_password_for_user(
         }
     };
 
-    if !crate::service::password::PasswordIdentityService::verify_password_hash(
+    if !crate::service::accounts::password::PasswordIdentityService::verify_password_hash(
         password,
         identity.password_hash.as_deref(),
     )
@@ -206,7 +207,7 @@ pub async fn finish_login(
 pub async fn finish_enrollment(
     state: &AppState,
     jar: CookieJar,
-    result: crate::service::enrollment::EnrollmentResult,
+    result: crate::service::admission::enrollment::EnrollmentResult,
     ip: Option<IpNetwork>,
     user_agent: Option<String>,
 ) -> axum::response::Response {
@@ -473,21 +474,17 @@ pub(crate) async fn client_login_target(
 ) -> Result<Option<String>, sea_orm::DbErr> {
     use crate::db::{entity::apps, enums::CommonStatus};
     use sea_orm::EntityTrait;
-    let Some(uri) = client
-        .login_uri
-        .filter(|uri| crate::service::client::valid_login_uri(uri))
-    else {
+    let Some(uri) = crate::service::applications::client::browser_login_uri(&client) else {
         return Ok(None);
     };
-    if client.status != CommonStatus::Active
-        || !apps::Entity::find_by_id(client.app_id)
-            .one(&state.db)
-            .await?
-            .is_some_and(|app| app.status == CommonStatus::Active)
+    if !apps::Entity::find_by_id(client.app_id)
+        .one(&state.db)
+        .await?
+        .is_some_and(|app| app.status == CommonStatus::Active)
     {
         return Ok(None);
     }
-    Ok(Some(login_target(uri, tenant_id, status)))
+    Ok(Some(login_target(uri.to_owned(), tenant_id, status)))
 }
 
 pub(crate) fn login_target(

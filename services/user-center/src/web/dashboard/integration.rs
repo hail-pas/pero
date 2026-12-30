@@ -1,17 +1,24 @@
 //! A guided client setup and an opt-in diagnostic authorization flow.
 use super::{
-    dto::{AppSummary, ClientSummary, DashboardLayout},
-    guard::{AdminContext, AdminPage},
+    dto::{AppSummary, ClientSummary},
+    guard::AdminContext,
 };
-use crate::service::integration::{self, callback_uri};
 use crate::{
     db::{
         entity::apps,
         enums::{CommonStatus, OauthClientType},
     },
-    service::{ManagementError, client, device},
+    service::{
+        ManagementError,
+        applications::{
+            client,
+            integration::{self, callback_uri},
+        },
+        oauth2::device,
+        organizations::tenant_context,
+    },
     state::app::AppState,
-    web::util,
+    web::{navigation::UserLayout, util},
 };
 use axum::{
     Form,
@@ -41,12 +48,14 @@ struct GrantChecks {
 }
 #[derive(Serialize)]
 struct IntegrationView {
-    layout: DashboardLayout,
+    layout: UserLayout,
     csrf_token: String,
     app: AppSummary,
     clients: Vec<ClientSummary>,
     selected_client: Option<Uuid>,
-    diagnostic_tenants: Vec<crate::service::tenant_context::TenantChoice>,
+    token_activity: Option<crate::service::monitor::StageReport>,
+    active_sessions: Option<i64>,
+    diagnostic_tenants: Vec<tenant_context::TenantChoice>,
     test_tenant_id: Option<Uuid>,
     issuer: String,
     callback_uri: String,
@@ -116,6 +125,19 @@ async fn page(
     let mut diagnostic_tenants = Vec::new();
     if let Some(c) = selected {
         checks.push(Check {
+            code: "credentials",
+            passed: match c.r#type {
+                OauthClientType::Public => {
+                    c.secret_hash.is_none() && c.previous_secret_hash.is_none()
+                }
+                OauthClientType::Confidential => {
+                    c.secret_hash.as_ref().is_some_and(|s| !s.is_empty())
+                        && c.secret_expires_at
+                            .is_none_or(|end| end > time::OffsetDateTime::now_utc())
+                }
+            },
+        });
+        checks.push(Check {
             code: "client_active",
             passed: c.status == CommonStatus::Active,
         });
@@ -123,23 +145,10 @@ async fn page(
     if let Some(c) = selected.filter(|c| {
         c.purpose == "service" || c.grant_types.iter().any(|s| s == client::DEVICE_GRANT)
     }) {
-        checks.extend([
-            Check {
-                code: "discovery",
-                passed: pero_utils::redirect::is_valid_service_base_url(&state.config.oidc.issuer),
-            },
-            Check {
-                code: "credentials",
-                passed: match c.r#type {
-                    OauthClientType::Public => {
-                        c.secret_hash.is_none() && c.previous_secret_hash.is_none()
-                    }
-                    OauthClientType::Confidential => {
-                        c.secret_hash.as_ref().is_some_and(|s| !s.is_empty())
-                    }
-                },
-            },
-        ]);
+        checks.push(Check {
+            code: "discovery",
+            passed: pero_utils::redirect::is_valid_service_base_url(&state.config.oidc.issuer),
+        });
         if c.purpose == "service" {
             checks.extend([
                 Check {
@@ -187,8 +196,7 @@ async fn page(
                 .iter()
                 .any(|grant| grant == "authorization_code")
         {
-            diagnostic_tenants =
-                crate::service::tenant_context::choices(&state.db, admin.user.id, id).await?;
+            diagnostic_tenants = tenant_context::choices(&state.db, admin.user.id, id).await?;
         }
         checks.extend([
             Check {
@@ -214,9 +222,13 @@ async fn page(
             },
             Check {
                 code: "membership",
-                passed: crate::service::access::active_app_access(&state.db, admin.user.id, id)
-                    .await?
-                    .is_some(),
+                passed: crate::service::admission::access::active_app_access(
+                    &state.db,
+                    admin.user.id,
+                    id,
+                )
+                .await?
+                .is_some(),
             },
             Check {
                 code: "test_callback",
@@ -224,6 +236,24 @@ async fn page(
             },
         ]);
     }
+    let active_sessions = if let Some(c) = selected.filter(|c| c.purpose == "user") {
+        crate::db::helper::best_effort(
+            &state.db,
+            std::time::Duration::from_millis(300),
+            async |db| {
+                tenant_context::active_client_sessions(
+                    db,
+                    c.id,
+                    id,
+                    state.config.sso.session_idle_ttl_seconds,
+                )
+                .await
+            },
+        )
+        .await
+    } else {
+        None
+    };
     let selected_client = selected.map(|c| c.id);
     let mut test = query.test.unwrap_or_default();
     let mut test_tenant_id = success.and_then(|workspace| workspace.id());
@@ -233,7 +263,7 @@ async fn page(
     } else {
         match integration::flow(state, &test, &admin.session, id).await {
             Ok(value) if Some(value.client_id) == selected_client && value.code.is_some() => {
-                test_tenant_id = value.binding.and_then(|b| b.workspace.id());
+                test_tenant_id = value.binding.workspace.id();
                 if test_tenant_id.is_some_and(|id| !diagnostic_tenants.iter().any(|t| t.id == id)) {
                     test.clear();
                     test_tenant_id = None;
@@ -251,11 +281,7 @@ async fn page(
             Err(e) => return Err(e),
         }
     };
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-    } = AdminPage::new(state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(state, jar);
     Ok(util::view_response(
         "IntegrationView",
         IntegrationView {
@@ -264,6 +290,8 @@ async fn page(
             app: app.into(),
             clients: clients.into_iter().map(Into::into).collect(),
             selected_client,
+            token_activity: selected_client.and_then(|client| state.monitor.client_report(client)),
+            active_sessions,
             issuer: state.config.oidc.issuer.clone(),
             callback_uri,
             checks,
@@ -305,9 +333,7 @@ pub async fn post(
     source: pero_api_axum::extractor::ClientIp,
     Form(input): Form<Input>,
 ) -> Response {
-    if let Some(r) = util::verify_csrf_or_json_error(&jar, &input.csrf_token, &state) {
-        return r;
-    }
+    util::require_csrf!(state, jar, input);
     let result = match input.action.as_str() {
         "start" => integration::start(&state, &admin.session, id, input.client_id, input.tenant_id)
             .await

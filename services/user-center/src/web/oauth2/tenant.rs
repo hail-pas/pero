@@ -1,7 +1,9 @@
 //! Signed, session-bound choice for multi-workspace OAuth grants.
 use crate::{
     db::entity::authorization_requests,
-    service::{access, oauth::request_requires_login, tenant_context},
+    service::{
+        admission::access, oauth2::oauth::request_requires_login, organizations::tenant_context,
+    },
     state::{app::AppState, session::SsoSession},
     web::{error::OAuthError, session::extract_session, util},
 };
@@ -125,9 +127,7 @@ pub async fn get(State(s): State<AppState>, jar: CookieJar, Query(p): Query<Para
         })
 }
 pub async fn post(State(s): State<AppState>, jar: CookieJar, Form(p): Form<Choice>) -> Response {
-    if let Some(e) = util::verify_csrf_or_json_error(&jar, &p.csrf_token, &s) {
-        return e;
-    }
+    util::require_csrf!(s, jar, p);
     let (session, req) = match load(&s, &jar, &p.token).await {
         Ok(v) => v,
         Err(e) => return *e,

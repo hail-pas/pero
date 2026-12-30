@@ -18,7 +18,7 @@ async fn optional_queries_release_database_locks_on_timeout() {
         vec![f.user.into(), f.app.into()],
     )
     .await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let blocker = f.state.db.begin().await.unwrap();
     blocker
         .execute_unprepared(
@@ -56,7 +56,7 @@ async fn operations_monitor_counts_only_decisions_and_rechecks_permissions() {
     let f = Fixture::new().await;
     let (admin, csrf) = f.admin_login().await;
     let (_, _, sid, _) = f.login(f.user).await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     f.sql(
         "INSERT INTO user_app_access(user_id,app_id) VALUES($1,$2)",
         vec![f.user.into(), f.app.into()],
@@ -90,11 +90,11 @@ async fn operations_monitor_counts_only_decisions_and_rechecks_permissions() {
     // Unknown form actions are rejected at the HTTP boundary but do not
     // represent attempts to approve or deny a device.
     for (action, expected) in [("unknown", 0), ("allow", 1)] {
-        let (_, response, _) = call(
+        let response = post_form(
             &router,
             &admin,
             "/device",
-            Some(&[("action", action), ("csrf_token", &csrf)]),
+            &[("action", action), ("csrf_token", &csrf)],
         )
         .await;
         assert_eq!(response["error"], "invalid_device_code");
@@ -143,7 +143,7 @@ async fn operations_monitor_counts_only_decisions_and_rechecks_permissions() {
         vec![f.admin.into()],
     )
     .await;
-    let (_, response, _) = call(&router, &admin, endpoint, None).await;
+    let response = get_json(&router, &admin, endpoint).await;
     assert_eq!(response["data"]["stages"].as_array().unwrap().len(), 2);
     assert!(response["data"]["queues"].is_null());
     f.sql(
@@ -161,7 +161,7 @@ async fn operations_monitor_counts_only_decisions_and_rechecks_permissions() {
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn collector_outage_cannot_block_sign_in_or_invent_empty_queues() {
-    use user_center::service::{monitor::Monitor, password::PasswordIdentityService};
+    use user_center::service::{accounts::password::PasswordIdentityService, monitor::Monitor};
     let f = Fixture::new().await;
     let (admin, _) = f.admin_login().await;
     let mut state = f.state.clone();
@@ -169,17 +169,14 @@ async fn collector_outage_cannot_block_sign_in_or_invent_empty_queues() {
     state.monitor = std::sync::Arc::new(Monitor::new("collector-outage", &offline));
     let publisher = state.monitor.start();
     let router = user_center::router::build(state.clone());
-    let provider: Uuid = state
-        .db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT id FROM identity_providers WHERE code='local'",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "id")
-        .unwrap();
+    let provider: Uuid = database::row(
+        &state.db,
+        "SELECT id FROM identity_providers WHERE code='local'",
+        [],
+    )
+    .await
+    .try_get("", "id")
+    .unwrap();
     let password = Uuid::now_v7().to_string();
     PasswordIdentityService::create(
         &state.db,
@@ -197,17 +194,17 @@ async fn collector_outage_cannot_block_sign_in_or_invent_empty_queues() {
         .map(|c| format!("{}={}", c.name(), c.value()))
         .collect::<Vec<_>>()
         .join("; ");
-    let (_, response, _) = call(
+    let response = post_form(
         &router,
         &cookies,
         "/account/login",
-        Some(&[
+        &[
             ("identifier_type", "username"),
             ("identifier", "workflow_user"),
             ("password", &password),
             ("csrf_token", &csrf),
             ("redirect", "/account/applications"),
-        ]),
+        ],
     )
     .await;
     assert_eq!(response["redirect"], "/account/applications");
@@ -218,7 +215,7 @@ async fn collector_outage_cannot_block_sign_in_or_invent_empty_queues() {
         vec![],
     )
     .await;
-    let (_, report, _) = call(&router, &admin, "/dashboard/monitor", None).await;
+    let report = get_json(&router, &admin, "/dashboard/monitor").await;
     assert_eq!(report["data"]["coverage"]["shared"], false);
     assert_eq!(report["data"]["stages"][0]["success"], 1);
     assert!(report["data"]["queues"]["notifications"].is_null());
@@ -229,7 +226,7 @@ async fn collector_outage_cannot_block_sign_in_or_invent_empty_queues() {
         vec![],
     )
     .await;
-    let recovered = user_center::router::build(f.state.clone());
+    let recovered = f.router();
     let (_, report, _) = call(&recovered, &admin, "/dashboard/monitor", None).await;
     assert_eq!(report["data"]["coverage"]["shared"], true);
     assert_eq!(report["data"]["queues"]["notifications"]["pending"], 0);

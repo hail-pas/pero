@@ -16,10 +16,13 @@ pub struct Model {
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    #[serde(skip_serializing)]
     pub client_state: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    #[serde(skip_serializing)]
     pub nonce: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
+    #[serde(skip_serializing)]
     pub code_challenge: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub prompt: Option<String>,

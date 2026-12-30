@@ -113,7 +113,7 @@ def receive(candidate, current):
         name = tag(candidate)
         try:
             if not JOURNAL.exists():
-                # Preserve the legacy pairing before Docker may reassign its mutable tag.
+                # Record the installed image before loading an archive can move its tag.
                 atomic(JOURNAL, json.dumps({'current': current}))
             loaded = run('docker', 'image', 'load', '-i', archive, timeout=120)
             require([line for line in loaded.splitlines() if line.startswith('Loaded image')] == ['Loaded image: ' + name])
@@ -152,14 +152,16 @@ def history(image):
 
 
 def gate(target, exact):
-    require(target['config'] == config_digest() and not target.get('legacy'))
+    # Only a verified release has an observed preflight and a compiled manifest.
+    before, compiled = target.get('before'), target.get('migrations')
+    require(target['config'] == config_digest() and before and compiled and compiled[:len(before)] == before)
     evidence = history(target['image'])
-    require(target['migrations'] == evidence['compiled'])
+    require(compiled == evidence['compiled'])
     if exact:
         require(evidence['compiled'] == evidence['applied'])
     else:
-        require(evidence['applied'] in (target['before'], target['migrations']))
-        if evidence['applied'] != target['migrations']:
+        require(evidence['applied'] in (before, compiled))
+        if evidence['applied'] != compiled:
             require(target['backup'] == backup_reference())
     return evidence['issuer'], evidence['jwk']
 
@@ -240,8 +242,8 @@ def deploy(action, candidate):
         accept(current)
         return
     if not current:
-        require(action == 'deploy' and status == 'running' and health == 'healthy')
-        current = dict(image=image, legacy=True, config=config_digest(),
+        require(not JOURNAL.exists() and action == 'deploy' and status == 'running' and health == 'healthy')
+        current = dict(image=image, config=config_digest(),
                        env=Path('.env').read_text(), compose=Path('compose.yaml').read_text())
         require(inspect_image(tag(current)) == image)
         run('docker', 'tag', image, pin(image))
@@ -258,15 +260,12 @@ def deploy(action, candidate):
         phase('production config and migration prefix')
         evidence = history(target['image'])
         target.update(migrations=evidence['compiled'], before=evidence['applied'])
-        if current.get('legacy') and 'migrations' not in current:
-            # Observed history isn't proof that an old binary supports it.
-            current['migrations'] = target['before']
         if target['before'] != target['migrations']:
             phase('checking private backup reference')
             target['backup'] = backup_reference()
             # A previous upgrade's recovery point predates the current schema.
             for prior in (pending, current):
-                if prior and prior['migrations'] == target['before']:
+                if prior and prior.get('migrations') == target['before']:
                     require(prior.get('backup') != target['backup'])
         else:
             # A failed switch may already have committed this history. Preserve its

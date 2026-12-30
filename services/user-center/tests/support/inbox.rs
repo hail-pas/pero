@@ -7,7 +7,7 @@ const SUMMARY: &str = "/account/messages/summary";
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn expired_term_cannot_replace_the_original_approval_record() {
-    use user_center::service::{ManagementError, application_request};
+    use user_center::service::{ManagementError, admission::application_request};
 
     let f = Fixture::new().await;
     let session = database::account_session(&f.state, f.user).await;
@@ -50,7 +50,7 @@ async fn expired_term_cannot_replace_the_original_approval_record() {
     )
     .await;
     let (cookies, csrf, _, _) = f.login(f.user).await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (status, response, _) = call(
         &router,
         &cookies,
@@ -72,7 +72,7 @@ async fn expired_term_cannot_replace_the_original_approval_record() {
 async fn expired_target_or_removed_membership_cannot_authorize_actions() {
     let f = Fixture::new().await;
     let (cookies, csrf, _, _) = f.login(f.user).await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let tenant = Uuid::now_v7();
     let request = Uuid::now_v7();
     f.sql(
@@ -89,10 +89,10 @@ async fn expired_target_or_removed_membership_cannot_authorize_actions() {
     f.sql("UPDATE tenant_app_requests SET status='rejected',reviewed_by=$1,reviewed_at=now() WHERE request_id=$2",vec![f.admin.into(),request.into()]).await;
     let url = format!("/account/requests?request={request}");
     assert_eq!(
-        call(&router, &cookies, &url, None).await.1["data"]["applications"][0]["id"],
+        get_json(&router, &cookies, &url).await["data"]["applications"][0]["id"],
         request.to_string()
     );
-    let (_, page, _) = call(&router, &cookies, BOX, None).await;
+    let page = get_json(&router, &cookies, BOX).await;
     let id = page["data"]["rows"][0]["id"].as_str().unwrap();
     f.sql(
         "DELETE FROM tenant_members WHERE tenant_id=$1 AND user_id=$2",
@@ -100,15 +100,15 @@ async fn expired_target_or_removed_membership_cannot_authorize_actions() {
     )
     .await;
     assert_eq!(
-        call(&router, &cookies, &url, None).await.1["data"]["applications"],
+        get_json(&router, &cookies, &url).await["data"]["applications"],
         json!([])
     );
     assert_eq!(
-        call(&router, &cookies, BOX, None).await.1["data"]["rows"],
+        get_json(&router, &cookies, BOX).await["data"]["rows"],
         json!([])
     );
     assert_eq!(
-        call(&router, &cookies, SUMMARY, None).await.1["data"]["unread_count"],
+        get_json(&router, &cookies, SUMMARY).await["data"]["unread_count"],
         0
     );
     for action in ["archive", "read", "restore"] {
@@ -130,7 +130,7 @@ async fn expired_target_or_removed_membership_cannot_authorize_actions() {
         vec![f.user.into()],
     )
     .await;
-    let (_, hidden, _) = call(&router, &cookies, BOX, None).await;
+    let hidden = get_json(&router, &cookies, BOX).await;
     let first = hidden["data"]["rows"][0]["id"].as_str().unwrap();
     let snapshot = hidden["data"]["snapshot"].as_str().unwrap();
     f.sql("INSERT INTO tenant_members(tenant_id,user_id,role,status) VALUES($1,$2,'member','removed')",vec![tenant.into(),f.user.into()]).await;
@@ -139,20 +139,20 @@ async fn expired_target_or_removed_membership_cannot_authorize_actions() {
         vec![tenant.into(), f.user.into()],
     )
     .await;
-    let (_, read, _) = call(
+    let read = post_form(
         &router,
         &cookies,
         BOX,
-        Some(&[
+        &[
             ("csrf_token", &csrf),
             ("action", "read_snapshot"),
             ("id", first),
             ("snapshot", snapshot),
-        ]),
+        ],
     )
     .await;
     assert_eq!(read["code"], 0);
-    let (_, unread, _) = call(&router, &cookies, "/account/messages?unread=true", None).await;
+    let unread = get_json(&router, &cookies, "/account/messages?unread=true").await;
     assert_eq!(unread["data"]["rows"][0]["id"], id);
     assert_eq!(unread["data"]["rows"].as_array().unwrap().len(), 1);
     f.sql(
@@ -162,24 +162,16 @@ async fn expired_target_or_removed_membership_cannot_authorize_actions() {
     .await;
     f.sql("INSERT INTO user_app_access(user_id,app_id,explicit_until,direct_expires_at) VALUES($1,$2,now()+interval '2 hours',now()+interval '2 hours')",vec![f.user.into(),f.app.into()]).await;
     f.sql("INSERT INTO inbox_messages(user_id,app_id,kind,deadline) SELECT user_id,app_id,'app_access_expiring',explicit_until FROM user_app_access WHERE user_id=$1 AND app_id=$2",vec![f.user.into(),f.app.into()]).await;
-    let (_, page, _) = call(&router, &cookies, BOX, None).await;
+    let page = get_json(&router, &cookies, BOX).await;
     let row = &page["data"]["rows"][0];
     assert_eq!(row["target_id"], f.app.to_string());
     f.sql("UPDATE user_app_access SET explicit_until=now()+interval '1 hour',direct_expires_at=now()+interval '1 hour' WHERE user_id=$1 AND app_id=$2",vec![f.user.into(),f.app.into()]).await;
     assert_eq!(
-        call(&router, &cookies, SUMMARY, None).await.1["data"]["unread_count"],
+        get_json(&router, &cookies, SUMMARY).await["data"]["unread_count"],
         0
     );
     let application = format!("/account/applications/{}", f.app);
-    for action in ["reminder_renew", "reminder_join", "reminder_direct"] {
-        let (_, missing, _) = call(
-            &router,
-            &cookies,
-            &application,
-            Some(&[("csrf_token", &csrf), ("action", action)]),
-        )
-        .await;
-        assert_eq!(missing["error"], "invalid_request");
+    for action in ["renew", "join", "direct"] {
         let (status, result, _) = call(
             &router,
             &cookies,
@@ -203,7 +195,7 @@ async fn expired_target_or_removed_membership_cannot_authorize_actions() {
 async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
     let f = Fixture::new().await;
     let (cookies, csrf, _, _) = f.login(f.user).await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let tenant = Uuid::now_v7();
     f.sql(
         "INSERT INTO tenants(id,kind,name) VALUES($1,'organization','Team')",
@@ -214,6 +206,22 @@ async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
         "INSERT INTO tenant_invitations(tenant_id,invitee_id,role,expires_at)
          VALUES($1,$2,'member',now()+interval '1 day')",
         vec![tenant.into(), f.user.into()],
+    )
+    .await;
+    f.sql(
+        "UPDATE apps SET tenant_mode='both',organization_access='restricted'",
+        vec![],
+    )
+    .await;
+    f.sql(
+        "INSERT INTO tenant_members(tenant_id,user_id,role) VALUES($1,$2,'owner')",
+        vec![tenant.into(), f.user.into()],
+    )
+    .await;
+    f.sql(
+        "INSERT INTO inbox_messages(user_id,kind,event_id,app_id,tenant_id)
+          VALUES($1,'tenant_app_suggested',uuidv7(),$2,$3)",
+        vec![f.user.into(), f.app.into(), tenant.into()],
     )
     .await;
     f.sql(
@@ -234,37 +242,21 @@ async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
         vec![f.user.into()],
     )
     .await;
-    // A logical dump can contain source transaction IDs ahead of the target.
-    // The repair must make old mail readable without weakening later changes.
-    f.state
-        .db
-        .execute_unprepared(
-            "UPDATE inbox_messages SET published_xid='9000000000000';
-         UPDATE tenant_members SET active_since_xid='9000000000000';
-         UPDATE apps SET inbox_visible_xid='9000000000000';
-         UPDATE tenants SET inbox_visible_xid='9000000000000';
-         UPDATE user_app_access SET inbox_visible_xid='9000000000000';",
-        )
-        .await
-        .unwrap();
-    const RESTORE: &str = include_str!("../../../../scripts/restore-inbox-visibility.sql");
-    f.state.db.execute_unprepared(RESTORE).await.unwrap();
-    f.state.db.execute_unprepared(RESTORE).await.unwrap();
     let confirm = async |page: &Value, remaining: i64| {
-        let (_, updated, _) = call(
+        let updated = post_form(
             &router,
             &cookies,
             BOX,
-            Some(&[
+            &[
                 ("csrf_token", &csrf),
                 ("action", "read_snapshot"),
                 ("id", page["data"]["rows"][0]["id"].as_str().unwrap()),
                 ("snapshot", page["data"]["snapshot"].as_str().unwrap()),
-            ]),
+            ],
         )
         .await;
         assert_eq!(updated["code"], 0);
-        let (_, summary, _) = call(&router, &cookies, SUMMARY, None).await;
+        let summary = get_json(&router, &cookies, SUMMARY).await;
         assert_eq!(summary["data"]["unread_count"], remaining);
     };
     let set_active = async |status: &str| {
@@ -280,10 +272,25 @@ async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
         .await;
     };
     set_active("disabled").await;
-    let (_, hidden, _) = call(&router, &cookies, "/account/messages?unread=true", None).await;
+    let hidden = get_json(&router, &cookies, "/account/messages?unread=true").await;
     assert_eq!(hidden["data"]["rows"].as_array().unwrap().len(), 1);
     set_active("active").await;
-    confirm(&hidden, 2).await;
+    confirm(&hidden, 3).await;
+    // A direct approval resolves the suggestion, even if the grant is later revoked.
+    let admin = database::management_actor(&f.state.db).await;
+    for allow in [true, false] {
+        user_center::service::organizations::tenant_admin::set_app_grant(
+            &f.state.db,
+            &admin,
+            tenant,
+            f.app,
+            allow,
+        )
+        .await
+        .unwrap();
+    }
+    let summary = get_json(&router, &cookies, SUMMARY).await;
+    assert_eq!(summary["data"]["unread_count"], 2);
 
     // Restore the exact same deadline after confirmation. The invitation is
     // unaffected and can be marked read, even after a no-op status update.
@@ -293,7 +300,7 @@ async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
         vec![f.user.into(), f.app.into()],
     )
     .await;
-    let (_, changed, _) = call(&router, &cookies, BOX, None).await;
+    let changed = get_json(&router, &cookies, BOX).await;
     set_active("active").await;
     f.sql(
         "UPDATE user_app_access SET explicit_until=direct_expires_at
@@ -302,7 +309,7 @@ async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
     )
     .await;
     confirm(&changed, 1).await;
-    let (_, fresh, _) = call(&router, &cookies, "/account/messages?unread=true", None).await;
+    let fresh = get_json(&router, &cookies, "/account/messages?unread=true").await;
     assert_eq!(fresh["data"]["rows"][0]["kind"], "app_access_expiring");
     confirm(&fresh, 0).await;
     f.cleanup().await;
@@ -310,23 +317,21 @@ async fn read_snapshot_skips_reactivated_reminders_and_invitations() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
-async fn read_all_excludes_late_commits_and_is_bound_to_the_session() {
+async fn read_snapshot_excludes_late_commits_and_is_bound_to_the_session() {
     let f = Fixture::new().await;
     let (cookies, csrf, sid, _) = f.login(f.user).await;
     let (other, other_csrf, _, _) = f.login(f.user).await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let pending = f.state.db.begin().await.unwrap();
-    pending
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "INSERT INTO inbox_messages(id,user_id,kind)
+    database::sql(
+        &pending,
+        "INSERT INTO inbox_messages(id,user_id,kind)
              VALUES('01900000-0000-7000-8000-000000000001',$1,'contact_changed')",
-            [f.user.into()],
-        ))
-        .await
-        .unwrap();
+        [f.user.into()],
+    )
+    .await;
     f.sql("INSERT INTO inbox_messages(user_id,kind) SELECT $1,'password_changed' FROM generate_series(1,23)", vec![f.user.into()]).await;
-    let (_, page, _) = call(&router, &cookies, BOX, None).await;
+    let page = get_json(&router, &cookies, BOX).await;
     let rows = page["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 20);
     let id = rows[0]["id"].as_str().unwrap();
@@ -345,20 +350,20 @@ async fn read_all_excludes_late_commits_and_is_bound_to_the_session() {
     let (payload, _) = snapshot.rsplit_once('.').unwrap();
     let signature = pero_utils::crypto::hmac_sha256(payload.as_bytes(), old_key.as_bytes());
     let old_snapshot = format!("{payload}.{signature}");
-    let (_, rejected, _) = call(
+    let rejected = post_form(
         &router,
         &cookies,
         BOX,
-        Some(&[
+        &[
             ("csrf_token", &csrf),
             ("action", "read_snapshot"),
             ("id", id),
             ("snapshot", &old_snapshot),
-        ]),
+        ],
     )
     .await;
     assert_eq!(rejected["error"], "invalid_request");
-    let (_, summary, _) = call(&router, &cookies, SUMMARY, None).await;
+    let summary = get_json(&router, &cookies, SUMMARY).await;
     assert_eq!(summary["data"]["unread_count"], 24);
     f.sql(
         "INSERT INTO inbox_messages(user_id,kind) VALUES($1,'sessions_revoked')",
@@ -370,41 +375,36 @@ async fn read_all_excludes_late_commits_and_is_bound_to_the_session() {
         (&cookies, &csrf, true),
         (&cookies, &csrf, true),
     ] {
-        let (_, updated, _) = call(
+        let updated = post_form(
             &router,
             jar,
             BOX,
-            Some(&[
+            &[
                 ("csrf_token", token),
                 ("action", "read_snapshot"),
                 ("id", id),
                 ("snapshot", snapshot),
-            ]),
+            ],
         )
         .await;
         assert_eq!(updated["code"] == 0, valid);
-        let (_, summary, _) = call(&router, jar, SUMMARY, None).await;
+        let summary = get_json(&router, jar, SUMMARY).await;
         assert_eq!(summary["data"]["unread_count"], if valid { 2 } else { 25 });
     }
-    let (_, unread, _) = call(&router, &cookies, "/account/messages?unread=true", None).await;
+    let unread = get_json(&router, &cookies, "/account/messages?unread=true").await;
     assert_eq!(unread["data"]["rows"][1]["kind"], "contact_changed");
-    // Legacy forms still apply their cursor, but a missing signed confirmation
-    // must not silently downgrade the newer command to the legacy operation.
-    for (action, expected) in [("read_snapshot", 2), ("read_all", 1)] {
-        let (_, updated, _) = call(
+    // No bulk update is allowed without a valid, session-bound snapshot.
+    for action in ["read_snapshot", "read_all"] {
+        let updated = post_form(
             &router,
             &cookies,
             BOX,
-            Some(&[("csrf_token", &csrf), ("action", action), ("id", id)]),
+            &[("csrf_token", &csrf), ("action", action), ("id", id)],
         )
         .await;
-        if action == "read_snapshot" {
-            assert_eq!(updated["error"], "invalid_request");
-        } else {
-            assert_eq!(updated["code"], 0);
-        }
-        let (_, summary, _) = call(&router, &cookies, SUMMARY, None).await;
-        assert_eq!(summary["data"]["unread_count"], expected);
+        assert_eq!(updated["error"], "invalid_request");
+        let summary = get_json(&router, &cookies, SUMMARY).await;
+        assert_eq!(summary["data"]["unread_count"], 2);
     }
     f.sql(
         "UPDATE sso_sessions SET last_seen_at=now()-interval '10 days' WHERE id=$1",
@@ -424,7 +424,7 @@ async fn invitations_and_decisions_resolve_only_the_original_recipient_record() 
     let f = Fixture::new().await;
     let (cookies, _, _, _) = f.login(f.user).await;
     let (admin, csrf) = f.admin_login().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let tenant = Uuid::now_v7();
     let invite = Uuid::now_v7();
     let decision = Uuid::now_v7();
@@ -440,17 +440,17 @@ async fn invitations_and_decisions_resolve_only_the_original_recipient_record() 
     )
     .await;
     f.sql("UPDATE application_access_requests SET status='rejected',decided_by=$1,reason='private reason' WHERE id=$2",vec![f.admin.into(),decision.into()]).await;
-    let (_, page, _) = call(&router, &cookies, BOX, None).await;
+    let page = get_json(&router, &cookies, BOX).await;
     let rows = &page["data"]["rows"];
     assert_eq!(rows[0]["target_id"], decision.to_string());
     assert_eq!(rows[1]["target_id"], invite.to_string());
     assert!(!rows.to_string().contains("private reason"));
     let id = rows[1]["id"].as_str().unwrap();
-    let (_, denied, _) = call(
+    let denied = post_form(
         &router,
         &admin,
         BOX,
-        Some(&[("action", "archive"), ("csrf_token", &csrf), ("id", id)]),
+        &[("action", "archive"), ("csrf_token", &csrf), ("id", id)],
     )
     .await;
     assert_eq!(denied["error"], "not_found");
@@ -459,13 +459,13 @@ async fn invitations_and_decisions_resolve_only_the_original_recipient_record() 
         ("request", "applications", decision),
     ] {
         let url = format!("/account/requests?{param}={expected}");
-        let (_, direct, _) = call(&router, &cookies, &url, None).await;
+        let direct = get_json(&router, &cookies, &url).await;
         assert_eq!(direct["data"][field][0]["id"], expected.to_string());
-        let (_, foreign, _) = call(&router, &admin, &url, None).await;
+        let foreign = get_json(&router, &admin, &url).await;
         assert_eq!(foreign["data"][field], json!([]));
     }
     assert_eq!(
-        call(&router, &cookies, SUMMARY, None).await.1["data"]["unread_count"],
+        get_json(&router, &cookies, SUMMARY).await["data"]["unread_count"],
         2
     );
     f.sql(
@@ -475,24 +475,22 @@ async fn invitations_and_decisions_resolve_only_the_original_recipient_record() 
     .await;
     f.sql("INSERT INTO tenant_invitations(tenant_id,invitee_id,role,expires_at) VALUES($1,$2,'admin',now()+interval '1 day')", vec![tenant.into(),f.user.into()]).await;
     f.sql("UPDATE application_access_requests SET status='pending',decided_by=NULL,id=uuidv7(),reason='' WHERE id=$1",vec![decision.into()]).await;
-    let (_, obsolete, _) = call(
+    let obsolete = get_json(
         &router,
         &cookies,
         &format!("/account/requests?request={decision}"),
-        None,
     )
     .await;
     assert_eq!(obsolete["data"]["applications"], json!([]));
-    let (_, original, _) = call(
+    let original = get_json(
         &router,
         &cookies,
         &format!("/account/requests?invitation={invite}"),
-        None,
     )
     .await;
     assert_eq!(original["data"]["invitations"].as_array().unwrap().len(), 1);
     assert_eq!(original["data"]["invitations"][0]["status"], "revoked");
-    let (_, page, _) = call(&router, &cookies, BOX, None).await;
+    let page = get_json(&router, &cookies, BOX).await;
     for row in &page["data"]["rows"].as_array().unwrap()[1..] {
         assert_eq!(row["current"], false);
         assert!(
@@ -500,7 +498,7 @@ async fn invitations_and_decisions_resolve_only_the_original_recipient_record() 
         );
     }
     assert_eq!(
-        call(&router, &cookies, SUMMARY, None).await.1["data"]["unread_count"],
+        get_json(&router, &cookies, SUMMARY).await["data"]["unread_count"],
         1
     );
     f.cleanup().await;

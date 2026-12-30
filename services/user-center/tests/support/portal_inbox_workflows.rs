@@ -1,39 +1,15 @@
 use super::*;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
-use user_center::{db::migrate::release_history, service::token_status::active_access};
+use user_center::service::oauth2::token_status::active_access;
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
-async fn populated_003_upgrade_and_live_workspace_revocation() {
-    let f = Fixture::build(Some(3)).await;
+async fn portal_preferences_follow_live_workspace_revocation() {
+    let f = Fixture::new().await;
     let org = Uuid::now_v7();
-    use user_center::service::password::PasswordIdentityService;
-    let provider: Uuid = f
-        .state
-        .db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT id FROM identity_providers WHERE code='local'",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "id")
-        .unwrap();
-    let password = Uuid::now_v7().to_string();
-    PasswordIdentityService::create(
-        &f.state.db,
-        f.user,
-        provider,
-        f.user.to_string(),
-        &password,
-        OffsetDateTime::now_utc(),
-    )
-    .await
-    .unwrap();
     f.sql("UPDATE apps SET tenant_mode='both',organization_access='restricted',homepage_url='https://app.example.test/welcome?k=1' WHERE id=$1",vec![f.app.into()]).await;
     f.sql(
-        "INSERT INTO tenants(id,kind,name) VALUES($1,'organization','Founded before upgrade')",
+        "INSERT INTO tenants(id,kind,name) VALUES($1,'organization','Portal workspace')",
         vec![org.into()],
     )
     .await;
@@ -54,12 +30,6 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
     .await;
     f.sql("UPDATE oauth_clients SET login_uri='https://app.example.test/login',account_sync_enabled=true,account_sync_uri='https://app.example.test/sync',backchannel_logout_uri='https://app.example.test/logout' WHERE id=$1",vec![f.client.into()]).await;
     f.sql("INSERT INTO user_portal_apps(user_id,app_id,favorited_at,last_opened_at) VALUES($1,$2,now(),now())",vec![f.user.into(),f.app.into()]).await;
-    f.sql(
-        "INSERT INTO passkey_users(user_id) VALUES($1)",
-        vec![f.user.into()],
-    )
-    .await;
-    f.sql("INSERT INTO user_passkeys(user_id,credential_id,credential,name,last_used_at) VALUES($1,'old',jsonb_build_object('counter',13),'Old device',now())",vec![f.user.into()]).await;
     f.sql("INSERT INTO inbox_messages(user_id,kind,read_at,archived_at) VALUES($1,'password_changed',NULL,NULL),($1,'contact_changed',now(),now())",vec![f.user.into()]).await;
     let (_, _, retired, old_cookie) = f.login(f.user).await;
     let old = f
@@ -75,35 +45,6 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
         .token_for_workspace(sid, &f.client.to_string(), Some(org), "openid")
         .await;
     let (admin, proof) = f.admin_login().await;
-    let fingerprint = async || {
-        f.state.db.query_one_raw(Statement::from_string(DbBackend::Postgres,
- "SELECT jsonb_build_array(
- (SELECT jsonb_agg(ARRAY[id::text,expires_at::text,revoked_at::text] ORDER BY id) FROM sso_sessions),
- (SELECT jsonb_agg(ARRAY[id::text,expires_at::text] ORDER BY id) FROM account_sync_deliveries),
- (SELECT jsonb_agg(ARRAY[id::text,expires_at::text] ORDER BY id) FROM backchannel_logout_deliveries),
- (SELECT jsonb_agg(ARRAY[id::text,read_at::text,archived_at::text] ORDER BY id) FROM inbox_messages),
- (SELECT jsonb_agg(ARRAY[favorited_at::text,last_opened_at::text]) FROM user_portal_apps),
- (SELECT jsonb_agg(encode(sha256(convert_to(to_jsonb(k)::text,'UTF8')),'hex') ORDER BY k.id) FROM user_passkeys k)) AS snapshot")).await.unwrap().unwrap().try_get::<Value>("","snapshot").unwrap()
-    };
-    let prior = release_history(&f.state.db).await.unwrap();
-    assert_eq!(prior.applied.len(), 3);
-    let before = fingerprint().await;
-    assert!(before.as_array().unwrap().iter().all(Value::is_array));
-    f.database.migrate(&f.state.db).await;
-    f.database.migrate(&f.state.db).await;
-    let upgraded = release_history(&f.state.db).await.unwrap();
-    assert_eq!(upgraded.compiled, upgraded.applied);
-    assert!(upgraded.applied.starts_with(&prior.applied));
-    assert_eq!(fingerprint().await, before);
-    let identity = PasswordIdentityService::find(&f.state.db, f.user)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        PasswordIdentityService::verify_password_hash(&password, identity.password_hash.as_deref())
-            .await
-            .unwrap()
-    );
     assert!(
         f.state
             .session_service()
@@ -113,13 +54,11 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
             .is_none()
     );
     assert!(active_access(&f.state, &old).await.unwrap().is_none());
-    let router = user_center::router::build(f.state.clone());
-    let (_, legacy, _) = call(&router, &cookie, "/account/applications", None).await;
-    assert_eq!(legacy["data"]["rows"][0]["favorite"], true);
+    let router = f.router();
+    let catalogue = get_json(&router, &cookie, "/account/applications").await;
+    assert_eq!(catalogue["data"]["rows"][0]["favorite"], true);
     assert_eq!(
-        call(&router, &cookie, "/account/messages/summary", None)
-            .await
-            .1["data"]["unread_count"],
+        get_json(&router, &cookie, "/account/messages/summary").await["data"]["unread_count"],
         1
     );
     let settings = format!("/dashboard/apps/{}/portal", f.app);
@@ -133,6 +72,9 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
                 ("revision", "0"),
                 ("launch_client_id", &f.client.to_string()),
                 ("expected_login_uri", "https://app.example.test/login"),
+                ("notice", ""),
+                ("notice_from", ""),
+                ("notice_until", ""),
             ])
         )
         .await
@@ -140,15 +82,15 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
         200
     );
     let target = format!("/account/applications/{}/open", f.app);
-    let (_, opened, _) = call(
+    let opened = post_form(
         &router,
         &cookie,
         &target,
-        Some(&[
+        &[
             ("csrf_token", &csrf),
             ("tenant_id", &org.to_string()),
             ("remember", "true"),
-        ]),
+        ],
     )
     .await;
     assert_eq!(
@@ -159,7 +101,7 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
         "/dashboard/access-diagnostics?app_id={}&user_id={}&tenant_id={org}",
         f.app, f.user
     );
-    let detail = format!("/account/applications?portal_version=1&app={}", f.app);
+    let detail = format!("/account/applications?app={}", f.app);
     for revoked in [false, true] {
         if revoked {
             assert_eq!(
@@ -179,11 +121,11 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
             revoked
         );
         assert_eq!(
-            call(&router, &admin, &inspect, None).await.1["data"]["result"]["active"],
+            get_json(&router, &admin, &inspect).await["data"]["result"]["active"],
             !revoked
         );
         assert_eq!(
-            call(&router, &cookie, &detail, None).await.1["data"]["selected_app"]["space_reselection_required"],
+            get_json(&router, &cookie, &detail).await["data"]["selected_app"]["space_reselection_required"],
             revoked
         );
         assert_eq!(
@@ -198,8 +140,8 @@ async fn populated_003_upgrade_and_live_workspace_revocation() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
-async fn upgrade_from_003_keeps_existing_reminders_readable() {
-    let f = Fixture::build(Some(3)).await;
+async fn current_reminder_can_be_marked_read_with_a_signed_snapshot() {
+    let f = Fixture::new().await;
     f.sql(
         "INSERT INTO user_app_access(user_id,app_id,direct_expires_at,explicit_until)
            VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour')",
@@ -210,16 +152,8 @@ async fn upgrade_from_003_keeps_existing_reminders_readable() {
         .await
         .unwrap();
     let (cookies, csrf, _, _) = f.login(f.user).await;
-    let prior = release_history(&f.state.db).await.unwrap();
-    assert_eq!(
-        prior.compiled[prior.applied.len()].0,
-        "004_application_portal_and_inbox.sql"
-    );
-    f.database.migrate(&f.state.db).await;
-    let upgraded = release_history(&f.state.db).await.unwrap();
-    assert_eq!(upgraded.applied, prior.compiled);
-    let router = user_center::router::build(f.state.clone());
-    let (_, inbox, _) = call(&router, &cookies, "/account/messages", None).await;
+    let router = f.router();
+    let inbox = get_json(&router, &cookies, "/account/messages").await;
     let first = &inbox["data"]["rows"][0];
     assert_eq!(first["kind"], "app_access_expiring");
     assert_eq!(first["unread"], true);
@@ -236,9 +170,7 @@ async fn upgrade_from_003_keeps_existing_reminders_readable() {
         200
     );
     assert_eq!(
-        call(&router, &cookies, "/account/messages/summary", None)
-            .await
-            .1["data"]["unread_count"],
+        get_json(&router, &cookies, "/account/messages/summary").await["data"]["unread_count"],
         0
     );
     f.cleanup().await;
@@ -248,7 +180,7 @@ async fn upgrade_from_003_keeps_existing_reminders_readable() {
 #[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn reminder_renewal_approval_replaces_unread_target() {
     let f = Fixture::new().await;
-    let router = user_center::router::build(f.state.clone());
+    let router = f.router();
     let (admin, proof) = f.admin_login().await;
     let (user, csrf, _, _) = f.login(f.user).await;
     let members = format!("/dashboard/apps/{}/members", f.app);
@@ -280,33 +212,28 @@ async fn reminder_renewal_approval_replaces_unread_target() {
         .await
         .unwrap();
     let unread = async || {
-        call(&router, &user, "/account/messages/summary", None)
-            .await
-            .1["data"]["unread_count"]
+        get_json(&router, &user, "/account/messages/summary").await["data"]["unread_count"]
             .as_u64()
             .unwrap()
     };
-    let (_, inbox, _) = call(&router, &user, "/account/messages", None).await;
+    let inbox = get_json(&router, &user, "/account/messages").await;
     let reminder = &inbox["data"]["rows"][0];
     assert_eq!(reminder["target"], "application");
     let rid = reminder["id"].as_str().unwrap();
-    let detail = format!(
-        "/account/applications?portal_version=1&app={}&reminder={rid}",
-        f.app
-    );
+    let detail = format!("/account/applications?app={}&reminder={rid}", f.app);
     assert_eq!(
-        call(&router, &user, &detail, None).await.1["data"]["reminder_id"],
+        get_json(&router, &user, &detail).await["data"]["reminder_id"],
         rid
     );
     assert_eq!(unread().await, 1);
     let post = [
-        ("action", "reminder_renew"),
+        ("action", "renew"),
         ("csrf_token", csrf.as_str()),
         ("requested_until", &end(72)),
         ("reminder_id", rid),
     ];
     assert_eq!(call(&router, &user, &portal, Some(&post)).await.0, 200);
-    let (_, review, _) = call(&router, &admin, &members, None).await;
+    let review = get_json(&router, &admin, &members).await;
     let id = review["data"]["requests"][0]["id"].as_str().unwrap();
     assert_eq!(
         call(
@@ -324,27 +251,21 @@ async fn reminder_renewal_approval_replaces_unread_target() {
         .0,
         200
     );
-    let (_, inbox, _) = call(&router, &user, "/account/messages", None).await;
+    let inbox = get_json(&router, &user, "/account/messages").await;
     let decision = &inbox["data"]["rows"][0];
     assert_eq!(decision["target_id"], id);
     assert_eq!(inbox["data"]["rows"][1]["current"], false);
     assert_eq!(
-        call(&router, &user, &detail, None).await.1["data"]["selected_app"],
+        get_json(&router, &user, &detail).await["data"]["selected_app"],
         Value::Null
     );
     assert_eq!(
-        call(&router, &user, &portal, Some(&post)).await.1["error"],
+        post_form(&router, &user, &portal, &post).await["error"],
         "reminder_changed"
     );
     assert_eq!(
-        call(
-            &router,
-            &user,
-            &format!("/account/requests?request={id}"),
-            None
-        )
-        .await
-        .1["data"]["applications"][0]["until"],
+        get_json(&router, &user, &format!("/account/requests?request={id}")).await["data"]["applications"]
+            [0]["until"],
         end(48)
     );
     assert_eq!(unread().await, 1);

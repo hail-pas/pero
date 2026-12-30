@@ -10,6 +10,7 @@ pub struct Model {
     pub id: Uuid,
     pub user_id: Uuid,
     #[sea_orm(column_type = "Text", unique)]
+    #[serde(skip_serializing)]
     pub token_hash: String,
     pub issued_at: TimeDateTimeWithTimeZone,
     pub expires_at: TimeDateTimeWithTimeZone,

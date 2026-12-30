@@ -1,6 +1,7 @@
 use axum::{
     body::Body,
     http::{Request, StatusCode},
+    response::IntoResponse,
 };
 use pero_cache_redis::RedisCacheStore;
 use pero_http_client_reqwest::ReqwestHttpClient;
@@ -43,15 +44,24 @@ async fn request_logs_omit_unmatched_paths_and_redact_route_parameters_and_queri
         ),
         ("/static/app.js", "<unmatched>", StatusCode::OK),
         ("/static/missing.js", "<unmatched>", StatusCode::NOT_FOUND),
+        ("/sso/reset-password", "/sso/reset-password", StatusCode::OK),
     ];
 
     {
         let _subscriber = tracing::subscriber::set_default(subscriber);
+        let failure = pero_error::AppError::internal("oauth_dependency_failure", "unavailable")
+            .with_extension("state", "private-query-value");
+        let _ = user_center::web::error::OAuthError::Internal(failure).into_response();
+        let _ = user_center::web::util::dependency_error(sea_orm::DbErr::Custom(
+            "row contains private-query-value".into(),
+        ));
         for (path, _, status) in cases {
             let response = app
                 .clone()
                 .oneshot(
                     Request::get(format!("{path}?token=private-query-value"))
+                        .header("Authorization", "Bearer private-authorization-value")
+                        .header("Cookie", "pero_password_reset=private-cookie-value")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -63,7 +73,10 @@ async fn request_logs_omit_unmatched_paths_and_redact_route_parameters_and_queri
 
     let logs = std::fs::read_to_string(&log_path).unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+    assert!(logs.contains("oauth_dependency_failure"));
     assert!(!logs.contains("private-query-value"));
+    assert!(!logs.contains("private-authorization-value"));
+    assert!(!logs.contains("private-cookie-value"));
     assert!(!logs.contains("private-path-value"));
     assert!(!logs.contains("not-a-uuid"));
     let responses: Vec<_> = logs

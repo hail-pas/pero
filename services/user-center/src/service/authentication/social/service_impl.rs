@@ -1,0 +1,473 @@
+use super::*;
+use pero_cache_redis::RedisCacheStore;
+use pero_http_client_core::HttpClientExt;
+use pero_http_client_core::HttpClientHandle;
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+use std::time::Duration;
+use uuid::Uuid;
+
+use crate::cache::key::social_state;
+use crate::db::entity::{identities, identity_providers as ip, users};
+use crate::db::enums::{IdentityProviderKind, UserStatus};
+use crate::db::helper::provider::{ProviderWithSecret, find_provider_with_secret};
+use crate::service::accounts::contact::ContactChannel;
+
+impl<'a> SocialLoginService<'a> {
+    pub fn new(
+        db: &'a DatabaseConnection,
+        cache: &'a RedisCacheStore,
+        http_client: &'a HttpClientHandle,
+        sso_config: &'a crate::config::SsoConfig,
+        oauth2_config: &'a crate::config::OAuth2Config,
+        jwks: &'a super::JwksCache,
+    ) -> Self {
+        Self {
+            db,
+            cache,
+            http_client,
+            sso_config,
+            oauth2_config,
+            jwks,
+        }
+    }
+
+    fn adapter_for(kind: &IdentityProviderKind) -> &'static dyn adapter::SocialProviderAdapter {
+        match kind {
+            IdentityProviderKind::Oauth2 => &oauth2_adapter::OAuth2Adapter::OAuth2,
+            IdentityProviderKind::Oidc => &oauth2_adapter::OAuth2Adapter::Oidc,
+            IdentityProviderKind::Wechat => &wechat_adapter::WechatAdapter,
+            _ => unreachable!("unsupported provider kind for social login"),
+        }
+    }
+
+    pub async fn find_provider_by_code(
+        &self,
+        provider_code: &str,
+    ) -> Result<ip::Model, SocialLoginError> {
+        ip::Entity::find()
+            .filter(ip::Column::Code.eq(provider_code))
+            .filter(ip::Column::Kind.is_in([
+                IdentityProviderKind::Oauth2,
+                IdentityProviderKind::Oidc,
+                IdentityProviderKind::Wechat,
+            ]))
+            .filter(ip::Column::Enabled.eq(true))
+            .one(self.db)
+            .await
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?
+            .ok_or(SocialLoginError::ProviderNotFound)
+    }
+
+    pub async fn prepare_login_state(
+        &self,
+        provider: &ip::Model,
+        redirect: &str,
+        flow: LoginFlow<'_>,
+    ) -> Result<PreparedLoginState, SocialLoginError> {
+        crate::service::authentication::provider::validate_configuration(
+            provider,
+            provider.client_secret_enc.is_some(),
+        )
+        .map_err(|_| SocialLoginError::ProviderMisconfigured)?;
+        let state_token = pero_utils::crypto::generate_token();
+        let state_hash = pero_utils::crypto::sha256_hex(&state_token);
+
+        let needs_pkce = matches!(
+            provider.kind,
+            IdentityProviderKind::Oauth2 | IdentityProviderKind::Oidc
+        );
+        let pkce = if needs_pkce {
+            Some(pero_utils::oauth::pkce::PkcePair::generate())
+        } else {
+            None
+        };
+
+        let nonce =
+            (provider.kind == IdentityProviderKind::Oidc).then(pero_utils::crypto::generate_nonce);
+        let mut social_value = crate::cache::key::SocialStateValue {
+            reauth_session: None,
+            mfa_recovery_session: None,
+            redirect: pero_utils::redirect::safe_site_redirect(redirect, "/account/profile"),
+            auth_request_id: None,
+            provider_id: provider.id,
+            provider_updated_at: provider.updated_at,
+            nonce: nonce.clone(),
+            code_verifier: pkce.as_ref().map(|p| p.code_verifier.clone()),
+            reauthenticate_after: None,
+            account_link: None,
+        };
+        let authorization_ttl = self.oauth2_config.authorization_request_ttl_seconds;
+        let ttl_seconds = match &flow {
+            LoginFlow::Reauthenticate { .. } | LoginFlow::MfaRecovery { .. } => {
+                authorization_ttl.min(300)
+            }
+            LoginFlow::AccountLink { .. } => {
+                authorization_ttl.min(self.oauth2_config.auth_code_ttl_seconds)
+            }
+            _ => authorization_ttl,
+        };
+        let select_account = matches!(
+            flow,
+            LoginFlow::Authorize {
+                select_account: true,
+                ..
+            }
+        ) && nonce.is_some();
+        match flow {
+            LoginFlow::Login => {}
+            LoginFlow::Authorize { request, .. } => {
+                social_value.auth_request_id = Some(request.id);
+                if crate::service::oauth2::oauth::requires_credential_time(request) {
+                    social_value.reauthenticate_after = Some(request.created_at.unix_timestamp());
+                }
+            }
+            LoginFlow::AccountLink {
+                user_id,
+                session_id,
+            } => {
+                social_value.account_link = Some((user_id, session_id));
+            }
+            LoginFlow::Reauthenticate { session_id } => {
+                social_value.reauth_session = Some(session_id);
+                social_value.reauthenticate_after =
+                    Some(time::OffsetDateTime::now_utc().unix_timestamp());
+            }
+            LoginFlow::MfaRecovery { session_id } => {
+                social_value.mfa_recovery_session = Some(session_id);
+                social_value.reauthenticate_after =
+                    Some(time::OffsetDateTime::now_utc().unix_timestamp());
+            }
+        }
+        let force_login = social_value.reauthenticate_after.is_some();
+        if force_login && provider.kind != IdentityProviderKind::Oidc {
+            return Err(SocialLoginError::ProviderMisconfigured);
+        }
+
+        let auth_endpoint = provider.authorization_endpoint.as_deref().unwrap_or("");
+        if auth_endpoint.is_empty()
+            || pero_utils::redirect::validate_provider_endpoint_uri(auth_endpoint).is_err()
+        {
+            return Err(SocialLoginError::ProviderMisconfigured);
+        }
+
+        let client_id = provider.client_id.as_deref().unwrap_or("");
+        let redirect_uri = helper::social_callback_url(&self.sso_config.base_url, &provider.code);
+        let provider_scopes = provider.scopes.join(" ");
+
+        let adapter = Self::adapter_for(&provider.kind);
+        let mut authorize_url = adapter.build_authorize_url(&adapter::AuthorizeParams {
+            endpoint: auth_endpoint.to_owned(),
+            client_id: client_id.to_owned(),
+            redirect_uri,
+            scope: provider_scopes,
+            state: state_token,
+            code_challenge: pkce.map(|p| p.code_challenge),
+        });
+
+        if let Some(nonce) = nonce {
+            pero_utils::encode::append_query_param(&mut authorize_url, "nonce", &nonce);
+        }
+        let prompt = match (force_login, select_account) {
+            (true, true) => Some("login select_account"),
+            (true, false) => Some("login"),
+            (false, true) => Some("select_account"),
+            (false, false) => None,
+        };
+        if let Some(prompt) = prompt {
+            pero_utils::encode::append_query_param(&mut authorize_url, "prompt", prompt);
+        }
+        if force_login {
+            pero_utils::encode::append_query_param(&mut authorize_url, "max_age", "0");
+        }
+
+        let key = social_state
+            .key_with_ttl(Duration::from_secs(ttl_seconds), &state_hash)
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+        self.cache
+            .set(key, &social_value)
+            .await
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+
+        Ok(PreparedLoginState {
+            state_hash,
+            authorize_url,
+            ttl_seconds,
+        })
+    }
+
+    pub async fn validate_callback_state(
+        &self,
+        state_hash: &str,
+        provider_code: &str,
+    ) -> Result<ValidatedCallbackState, SocialLoginError> {
+        let social_value = match social_state.key(state_hash) {
+            Ok(key) => self
+                .cache
+                .take::<crate::cache::key::SocialStateValue>(key)
+                .await
+                .map_err(|e| SocialLoginError::Internal(e.to_string()))?,
+            Err(_) => return Err(SocialLoginError::InvalidState),
+        };
+        let social_value = social_value.ok_or(SocialLoginError::InvalidState)?;
+
+        // Never send a code or PKCE verifier to a provider changed since login began.
+        let provider = find_provider_with_secret(self.db, social_value.provider_id)
+            .await
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?
+            .filter(|p| {
+                p.provider.code == provider_code
+                    && p.provider.updated_at == social_value.provider_updated_at
+            })
+            .ok_or(SocialLoginError::InvalidState)?;
+
+        Ok(ValidatedCallbackState {
+            social_value,
+            provider,
+        })
+    }
+
+    pub async fn exchange_code(
+        &self,
+        provider: &ProviderWithSecret,
+        code: &str,
+        code_verifier: &Option<String>,
+    ) -> Result<TokenResult, SocialLoginError> {
+        let endpoint = provider
+            .provider
+            .token_endpoint
+            .as_deref()
+            .ok_or(SocialLoginError::TokenExchangeFailed)?;
+        pero_utils::redirect::validate_provider_endpoint_uri(endpoint)
+            .map_err(|_| SocialLoginError::TokenExchangeFailed)?;
+        let client_id = provider.provider.client_id.as_deref().unwrap_or("");
+        let secret = provider.client_secret.as_deref().unwrap_or("");
+        let redirect =
+            helper::social_callback_url(&self.sso_config.base_url, &provider.provider.code);
+
+        let adapter = Self::adapter_for(&provider.provider.kind);
+        adapter
+            .exchange_code(ExchangeCodeParams {
+                http_client: self.http_client,
+                token_endpoint: endpoint,
+                client_id,
+                client_secret: secret,
+                code,
+                redirect_uri: &redirect,
+                code_verifier: code_verifier.as_deref(),
+            })
+            .await
+            .map_err(|_| SocialLoginError::TokenExchangeFailed)
+    }
+
+    pub async fn fetch_userinfo(
+        &self,
+        provider: &ProviderWithSecret,
+        token_result: &TokenResult,
+        nonce: Option<&str>,
+        reauthenticate_after: Option<i64>,
+    ) -> Result<SocialUserInfo, SocialLoginError> {
+        let oidc_claims = if provider.provider.kind == IdentityProviderKind::Oidc {
+            Some(
+                self.validate_oidc_token(
+                    &provider.provider,
+                    token_result,
+                    nonce,
+                    reauthenticate_after,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let endpoint = provider
+            .provider
+            .userinfo_endpoint
+            .as_deref()
+            .ok_or_else(|| SocialLoginError::UserinfoFailed("no userinfo_endpoint".into()))?;
+        pero_utils::redirect::validate_provider_endpoint_uri(endpoint)
+            .map_err(|_| SocialLoginError::UserinfoFailed("invalid userinfo_endpoint".into()))?;
+
+        let adapter = Self::adapter_for(&provider.provider.kind);
+        let adapter_info = adapter
+            .fetch_userinfo(self.http_client, endpoint, token_result)
+            .await
+            .map_err(SocialLoginError::UserinfoFailed)?;
+
+        let authenticated_at = oidc_claims
+            .as_ref()
+            .and_then(|claims| claims.get("auth_time")?.as_i64())
+            .and_then(|value| time::OffsetDateTime::from_unix_timestamp(value).ok())
+            .map(|at| at.min(time::OffsetDateTime::now_utc()));
+        if let Some(claims) = oidc_claims
+            && claims.get("sub").and_then(serde_json::Value::as_str)
+                != Some(adapter_info.sub.as_str())
+        {
+            return Err(SocialLoginError::UserinfoFailed(
+                "upstream subject mismatch".into(),
+            ));
+        }
+        let mut email = adapter_info.email;
+        let mut email_verified = adapter_info.email_verified;
+
+        if (email.is_none() || !email_verified)
+            && matches!(
+                provider.provider.kind,
+                IdentityProviderKind::Oauth2 | IdentityProviderKind::Oidc
+            )
+            && let Some(verified) = self
+                .fetch_verified_email(provider, &token_result.access_token)
+                .await?
+        {
+            email = Some(verified);
+            email_verified = true;
+        }
+
+        Ok(SocialUserInfo {
+            authenticated_at,
+            sub: adapter_info.sub,
+            email,
+            email_verified,
+            name: adapter_info.name,
+            avatar_url: adapter_info.avatar_url,
+            profile_extra: adapter_info.profile_extra,
+        })
+    }
+
+    async fn fetch_verified_email(
+        &self,
+        provider: &ProviderWithSecret,
+        access_token: &str,
+    ) -> Result<Option<String>, SocialLoginError> {
+        let endpoint = match provider
+            .provider
+            .settings
+            .get("emails_endpoint")
+            .and_then(|v| v.as_str())
+        {
+            Some(e) => e,
+            None => return Ok(None),
+        };
+        pero_utils::redirect::validate_provider_endpoint_uri(endpoint)
+            .map_err(|_| SocialLoginError::UserinfoFailed("invalid emails_endpoint".into()))?;
+        let resp = self
+            .http_client
+            .get(endpoint)
+            .header(
+                http::header::USER_AGENT,
+                http::HeaderValue::from_static("Pero/1.0"),
+            )
+            .bearer_auth(access_token)
+            .map_err(|e| SocialLoginError::UserinfoFailed(e.to_string()))?
+            .send()
+            .await
+            .map_err(|e| SocialLoginError::UserinfoFailed(format!("emails fetch: {e}")))?;
+        let emails: serde_json::Value = resp
+            .json()
+            .map_err(|e| SocialLoginError::UserinfoFailed(format!("emails parse: {e}")))?;
+        let Some(list) = emails.as_array() else {
+            return Ok(None);
+        };
+        let verified = list
+            .iter()
+            .filter(|entry| entry["verified"].as_bool() == Some(true));
+        let mut fallback = None;
+        for entry in verified {
+            if let Some(address) = pero_utils::string::json_str_field(entry, "email") {
+                if entry["primary"].as_bool() == Some(true) {
+                    return Ok(Some(address));
+                }
+                fallback.get_or_insert(address);
+            }
+        }
+        Ok(fallback)
+    }
+
+    pub async fn resolve_identity(
+        &self,
+        provider: &ProviderWithSecret,
+        info: &SocialUserInfo,
+        auth_request_id: Option<Uuid>,
+        redirect: &str,
+        purpose: LoginPurpose,
+    ) -> Result<IdentityResolution, SocialLoginError> {
+        let existing = identities::Entity::find()
+            .filter(identities::Column::ProviderId.eq(provider.provider.id))
+            .filter(identities::Column::Subject.eq(&info.sub))
+            .filter(identities::Column::UnboundAt.is_null())
+            .select_only()
+            .columns([identities::Column::Id, identities::Column::UserId])
+            .into_tuple::<(Uuid, Uuid)>()
+            .one(self.db)
+            .await
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+
+        if let Some((identity_id, user_id)) = existing {
+            if purpose == LoginPurpose::Registration {
+                return Ok(IdentityResolution::AlreadyBound);
+            }
+            if matches!(purpose, LoginPurpose::BoundAccount(expected) if user_id != expected) {
+                return Ok(IdentityResolution::NeedsRegistration);
+            }
+            // A concurrent unlink may have erased the profile after lookup.
+            // PostgreSQL rechecks the binding after any wait on the identity.
+            let updated = self.db.execute_raw(crate::db::pg(
+                "UPDATE identities i SET profile=$2,last_login_at=statement_timestamp(),updated_at=statement_timestamp()
+                 FROM users u WHERE i.id=$1 AND i.unbound_at IS NULL
+                   AND u.id=i.user_id AND u.deleted_at IS NULL AND u.status='active'",
+                [identity_id.into(), info.profile().into()],
+            ))
+                .await
+                .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+            if updated.rows_affected() == 0 {
+                return Err(SocialLoginError::IdentityUnavailable);
+            }
+            return Ok(IdentityResolution::Resolved {
+                user_id,
+                identity_id,
+            });
+        }
+
+        if info.sub.is_empty() {
+            return Err(SocialLoginError::IdentityUnavailable);
+        }
+
+        if purpose == LoginPurpose::Login
+            && let Some(user) = self.find_social_link_user(info).await?
+        {
+            let nonce = self
+                .create_social_link(provider, info, &user, auth_request_id, redirect)
+                .await?;
+            return Ok(IdentityResolution::NeedsAccountLink { nonce });
+        }
+
+        Ok(IdentityResolution::NeedsRegistration)
+    }
+
+    pub async fn find_social_link_user(
+        &self,
+        info: &SocialUserInfo,
+    ) -> Result<Option<users::Model>, SocialLoginError> {
+        if !info.email_verified {
+            return Ok(None);
+        }
+
+        let Some(email) = info
+            .email
+            .as_deref()
+            .and_then(|email| ContactChannel::Email.normalize(email))
+        else {
+            return Ok(None);
+        };
+
+        let user = ContactChannel::Email
+            .find_account(self.db, &email)
+            .await
+            .map_err(|e| SocialLoginError::Internal(e.to_string()))?;
+
+        match user {
+            Some(u) if u.status == UserStatus::Active => Ok(Some(u)),
+            Some(_) => Err(SocialLoginError::IdentityUnavailable),
+            None => Ok(None),
+        }
+    }
+}

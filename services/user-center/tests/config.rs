@@ -46,6 +46,35 @@ fn shipped_production_secrets_are_not_accepted() {
 }
 
 #[test]
+fn service_keys_are_distinct_and_never_echoed_in_validation_errors() {
+    use pero_types::SecretString;
+    use pero_validate_core::Validatable;
+
+    let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+        "database": {"url":"postgres://localhost/test","encrypt_key":"fixture-encryption-key-unique-for-this-test"},
+        "redis": {"url":"redis://localhost/"},
+        "oidc": {"issuer":"http://localhost:8080"},
+        "sso": {"cookie_signing_secret":"fixture-cookie-signing-key-unique-for-this-test"},
+        "password_reset": {"signing_key":"fixture-recovery-key-unique-for-this-test"}
+    })).unwrap();
+    config.validate().unwrap();
+    for invalid in [
+        SecretString::new("fixture-short"),
+        SecretString::new(" ".repeat(32)),
+        config.sso.cookie_signing_secret.clone(),
+        config.password_reset.signing_key.clone(),
+    ] {
+        config.database.extras.encrypt_key = invalid;
+        let error = config.validate().unwrap_err();
+        assert!(!format!("{error:?}").contains("fixture-"));
+    }
+    config.database.extras.encrypt_key =
+        SecretString::new("fixture-encryption-key-unique-for-this-test");
+    config.password_reset.signing_key = config.sso.cookie_signing_secret.clone();
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn https_base_url_requires_secure_cookies() {
     use pero_types::SecretString;
     use pero_validate_core::Validatable;

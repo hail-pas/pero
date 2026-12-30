@@ -1,6 +1,5 @@
 use super::database;
 
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde_json::json;
 use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,7 +33,6 @@ async fn wizard_and_independent_clients() {
     }))
     .unwrap();
     let (db, _guard) = user_center::db::init::init_db(&cfg).await.unwrap();
-    fixture.migrate(&db).await;
     let user = Uuid::now_v7();
     let provider = Uuid::now_v7();
     let app = Uuid::now_v7();
@@ -83,16 +81,10 @@ async fn wizard_and_independent_clients() {
             vec![org.into(), user.into()],
         ),
     ] {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            args,
-        ))
-        .await
-        .unwrap();
+        database::sql(&db, sql, args).await;
     }
     let password = format!("Test!9{}", Uuid::now_v7());
-    user_center::service::password::PasswordIdentityService::create(
+    user_center::service::accounts::password::PasswordIdentityService::create(
         &db,
         user,
         provider,
@@ -114,7 +106,7 @@ async fn wizard_and_independent_clients() {
         .await
         .unwrap()
     });
-    let totp = user_center::service::security::totp(&secret, &username).unwrap();
+    let totp = user_center::service::authentication::security::totp(&secret, &username).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(90), async {
         let mut child = tokio::process::Command::new("node")
             .arg(concat!(
@@ -160,13 +152,12 @@ async fn wizard_and_independent_clients() {
     })
     .await;
     server.abort();
-    let verified = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT (SELECT count(*) FROM device_authorizations d JOIN client_sessions c ON c.id=d.issued_client_session_id WHERE d.status='consumed' AND d.tenant_id=$1 AND c.revoked_at IS NOT NULL)=1
+    let verified = database::row(&db, "SELECT (SELECT count(*) FROM device_authorizations d JOIN client_sessions c ON c.id=d.issued_client_session_id WHERE d.status='consumed' AND d.tenant_id=$1 AND c.revoked_at IS NOT NULL)=1
         AND (SELECT count(*) FROM device_authorizations WHERE status='denied')=1
         AND (SELECT count(*) FROM revoked_service_tokens)=1
         AND (SELECT count(*) FROM sso_sessions WHERE session_kind='device')=1
         AND (SELECT count(*) FROM sso_sessions WHERE session_kind='browser' AND revoked_at IS NULL)=1
-        AND NOT EXISTS(SELECT 1 FROM refresh_tokens WHERE revoked_at IS NULL) AS ok",[org.into()])).await.unwrap().unwrap().try_get::<bool>("","ok").unwrap();
+        AND NOT EXISTS(SELECT 1 FROM refresh_tokens WHERE revoked_at IS NULL) AS ok",[org.into()]).await.try_get::<bool>("","ok").unwrap();
     fixture.cleanup().await;
     let output = result.unwrap().unwrap();
     assert!(

@@ -1,11 +1,12 @@
-use super::guard::{AdminContext, AdminPage};
+use super::guard::AdminContext;
+use crate::web::navigation::UserLayout;
 use crate::{state::app::AppState, web::util};
 use axum::{extract::State, response::Response};
 use axum_extra::extract::CookieJar;
 
 #[derive(serde::Serialize)]
 struct MonitorView {
-    layout: super::dto::DashboardLayout,
+    layout: UserLayout,
     csrf_token: String,
     #[serde(flatten)]
     report: crate::service::monitor::Data,
@@ -13,11 +14,7 @@ struct MonitorView {
 
 pub async fn get(State(state): State<AppState>, jar: CookieJar, admin: AdminContext) -> Response {
     let report = state.monitor.report(&state, &admin.access).await;
-    let AdminPage {
-        layout,
-        csrf_token,
-        jar,
-    } = AdminPage::new(&state, jar, admin);
+    let (layout, csrf_token, jar) = admin.page(&state, jar);
     util::view_response(
         "MonitorView",
         MonitorView {

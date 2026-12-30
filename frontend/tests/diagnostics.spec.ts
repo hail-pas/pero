@@ -1,3 +1,4 @@
+import { waitForPost } from "./requests";
 import { expect, test } from "@playwright/test";
 
 const path = "/dashboard/apps/app/integration";
@@ -34,6 +35,9 @@ const data = {
   issuer: "https://issuer.example",
   callback_uri: "https://issuer.example/oauth2/diagnostic/callback",
   checks: [],
+  grant_checks: { verification_uri: "https://issuer.example/device" },
+  token_activity: null,
+  active_sessions: null,
   test: "",
   test_ready: false,
   test_success: false,
@@ -44,7 +48,6 @@ test("mixed grants retain browser checks but isolate device and service template
   page,
 }) => {
   const grant = "urn:ietf:params:oauth:grant-type:device_code";
-  let upgraded = true;
   await page.route("**/*", async (route) => {
     if (!route.request().headers().accept?.includes("application/json"))
       return route.continue();
@@ -52,9 +55,6 @@ test("mixed grants retain browser checks but isolate device and service template
       ...data,
       issuer: data.issuer + "//",
       checks: [{ code: "device_scopes", passed: false }],
-      grant_checks: upgraded
-        ? { verification_uri: data.issuer + "/device" }
-        : undefined,
       clients: [
         { ...data.clients[0], grant_types: ["authorization_code", grant] },
       ],
@@ -98,19 +98,11 @@ test("mixed grants retain browser checks but isolate device and service template
     await dialog.getByRole("button", { name: "取消" }).click();
     await expect(dialog).toHaveCount(0);
   }
-  upgraded = false;
-  await page.reload();
-  await expect(page.getByText(/当前服务端不支持设备/)).toBeVisible();
-  await expect(
-    page.locator("code").filter({ hasText: "device.py" }),
-  ).toHaveCount(0);
-  await environment.click();
-  await expect(page.getByRole("option")).toHaveCount(2);
 });
-test("diagnostics select a workspace, isolate late results, and preserve legacy mode", async ({
+test("diagnostics require a workspace for user apps and isolate late results", async ({
   page,
 }) => {
-  let tenants: (typeof org)[] | undefined = [personal, org];
+  let tenants = [personal, org];
   const { promise: blocked, resolve: release } = Promise.withResolvers<void>();
   const { promise: nextPage, resolve: resume } = Promise.withResolvers<void>();
   await page.route("**/*", async (route) => {
@@ -149,7 +141,7 @@ test("diagnostics select a workspace, isolate late results, and preserve legacy 
   await expect(start).toBeDisabled();
   await choose.click();
   await page.getByRole("option", { name: /Studio/ }).click();
-  const started = page.waitForRequest((req) => req.method() === "POST");
+  const started = waitForPost(page);
   await start.click();
   expect(
     new URLSearchParams((await started).postData()!).get("tenant_id"),
@@ -173,21 +165,16 @@ test("diagnostics select a workspace, isolate late results, and preserve legacy 
   tenants = [org];
   await page.reload();
   await expect(choose).toContainText("Studio");
+  const chosen = waitForPost(page);
   await start.click();
+  expect(new URLSearchParams((await chosen).postData()!).get("tenant_id")).toBe(
+    "team",
+  );
   await expect(page.getByText(/已验证空间/)).toContainText("Studio");
   tenants = [];
   await page.reload();
   await expect(page.getByRole("link", { name: "检查应用成员" })).toBeVisible();
   await expect(start).toHaveCount(0);
-  tenants = undefined;
-  await page.reload();
-  await expect(page.getByText(/升级服务端/)).toBeVisible();
-  await expect(choose).toHaveCount(0);
-  const legacy = page.waitForRequest((req) => req.method() === "POST");
-  await start.click();
-  expect(new URLSearchParams((await legacy).postData()!).has("tenant_id")).toBe(
-    false,
-  );
 });
 
 test.beforeEach(async ({ page }) => {
@@ -217,7 +204,7 @@ test("same-client refresh supersedes a pending diagnostic result", async ({
   });
   await page.goto(path);
   const start = page.getByRole("button", { name: "开始测试登录" });
-  const started = page.waitForRequest((req) => req.method() === "POST");
+  const started = waitForPost(page);
   await start.click();
   await started;
   refreshed = true;
@@ -261,7 +248,7 @@ test("refreshing the default client clears the previous diagnostic workspace", a
   await workspace.click();
   await page.getByRole("option", { name: /Studio/ }).click();
   const start = page.getByRole("button", { name: "Start test login" });
-  const started = page.waitForRequest((req) => req.method() === "POST");
+  const started = waitForPost(page);
   await start.click();
   await started;
   selected = "two";
