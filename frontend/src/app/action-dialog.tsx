@@ -18,29 +18,12 @@ import {
   Typography,
 } from "@mui/material";
 import { Suspense, useState } from "react";
-import type { Values } from "@/api/contracts";
 import { CopyButton } from "@/components/copyable";
-import { FieldsForm, type Field } from "@/components/forms/fields-form";
-import { t, useLocale, type Message } from "@/i18n";
+import { FieldsForm } from "@/components/forms/fields-form";
+import { t, useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
 import { useAction } from "@/shared/use-action";
-
-interface DialogHeading {
-  title: Message;
-  description?: Message;
-}
-export type ActionModal = DialogHeading &
-  (
-    | { kind: "confirm"; endpoint: string; values?: Values }
-    | {
-        kind: "editor";
-        endpoint: string;
-        fields: Field[];
-        initial?: Values;
-        values?: Values;
-      }
-    | { kind: "secret"; secret: string; label?: string }
-  );
+import type { ActionModal } from "./action-modal";
 
 /** Destructive endpoints get the error tone without changing every call site. */
 function isDestructive(modal: ActionModal) {
@@ -168,7 +151,9 @@ export function ActionDialog({
               variant="contained"
               color={destructive ? "error" : "primary"}
               disabled={busy}
-              onClick={() => run(() => mutate(modal.endpoint, modal.values))}
+              onClick={() =>
+                run(() => mutate(modal.endpoint, modal.values, modal.after))
+              }
             >
               {busy ? t("正在处理…") : t("确认")}
             </Button>

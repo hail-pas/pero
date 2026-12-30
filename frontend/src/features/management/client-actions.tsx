@@ -1,7 +1,7 @@
 import MoreHorizRounded from "@mui/icons-material/MoreHorizRounded";
 import { Button, Menu, MenuItem, Typography } from "@mui/material";
-import { useState } from "react";
 import type { ClientSummary } from "@/api/contracts";
+import { useRowMenu } from "@/components/use-row-menu";
 import { clientFieldsFor } from "@/features/applications/fields";
 import { labelValue, t, useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
@@ -23,8 +23,7 @@ export function ClientActions({
   system: boolean;
 }) {
   useLocale();
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const close = () => setAnchor(null);
+  const { trigger, menu, close } = useRowMenu();
   const confidential = lower(client.type) === "confidential";
   const service = client.purpose === "service";
   if (!superAdmin && (service || client.service_introspection_enabled))
@@ -220,35 +219,30 @@ export function ClientActions({
             size="small"
             color="inherit"
             startIcon={<MoreHorizRounded />}
-            aria-haspopup="menu"
-            aria-expanded={!!anchor}
-            onClick={(e) => setAnchor(e.currentTarget)}
+            {...trigger}
           >
             {t("更多操作")}
           </Button>
-          <Menu
-            anchorEl={anchor}
-            open={!!anchor}
-            onClose={close}
-            slotProps={{ paper: { sx: { minWidth: 200 } } }}
-          >
-            {secondary.map((item) => (
-              <MenuItem
-                key={item.key}
-                onClick={() => {
-                  close();
-                  item.onClick();
-                }}
-                sx={
-                  "danger" in item && item.danger
-                    ? { color: "error.main" }
-                    : undefined
-                }
-              >
-                {item.label}
-              </MenuItem>
-            ))}
-          </Menu>
+          {menu && (
+            <Menu {...menu} slotProps={{ paper: { sx: { minWidth: 200 } } }}>
+              {secondary.map((item) => (
+                <MenuItem
+                  key={item.key}
+                  onClick={() => {
+                    close();
+                    item.onClick();
+                  }}
+                  sx={
+                    "danger" in item && item.danger
+                      ? { color: "error.main" }
+                      : undefined
+                  }
+                >
+                  {item.label}
+                </MenuItem>
+              ))}
+            </Menu>
+          )}
         </>
       )}
       {client.previous_secret_expires_at && (

@@ -183,6 +183,15 @@ test("server search resets pagination and preserves filters", async ({
   page,
 }) => {
   await mock(page);
+  const queries: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      url.pathname === "/dashboard/apps" &&
+      request.resourceType() === "fetch"
+    )
+      queries.push(url.searchParams.get("q") ?? "");
+  });
   await page.goto("/dashboard/apps?page=2&status=active");
   const search = page.getByRole("searchbox", { name: "搜索应用名称或标识" });
   await search.fill("workspace");
@@ -190,6 +199,15 @@ test("server search resets pagination and preserves filters", async ({
   await expect(page).toHaveURL(/status=active&q=workspace/);
   expect(new URL(page.url()).searchParams.has("page")).toBeFalsy();
   await expect(page.getByText("团队协作平台", { exact: true })).toBeVisible();
+  // Both pages contain the same app. Wait for the replacement form, since
+  // the address bar can update before React has committed its default value.
+  await expect(search).toHaveAttribute("value", "workspace");
+  await page.getByRole("button", { name: "全部应用", exact: true }).click();
+  await search.press("Enter");
+  await search.fill("next");
+  await search.press("Enter");
+  await expect(page).toHaveURL(/status=active&q=next/);
+  expect(queries).toEqual(["", "workspace", "next"]);
 });
 test("switching workspaces starts at the top and Back restores scroll", async ({
   page,
@@ -199,8 +217,17 @@ test("switching workspaces starts at the top and Back restores scroll", async ({
   await page.goto("/account/profile");
   const profile = page.getByRole("heading", { name: "个人资料", exact: true });
   await expect(profile).toBeVisible();
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  const previousScroll = await page.evaluate(() => window.scrollY);
+  // Measure the final scroll range, after the variable font replaces the
+  // fallback and the workspace entry transition has settled.
+  const previousScroll = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const entry = document.querySelector(".workspace-entry")!;
+    await Promise.all(
+      entry.getAnimations().map((animation) => animation.finished),
+    );
+    window.scrollTo(0, document.body.scrollHeight);
+    return window.scrollY;
+  });
   expect(previousScroll).toBeGreaterThan(0);
   await page.getByRole("link", { name: "管理控制台", exact: true }).click();
   await expect(

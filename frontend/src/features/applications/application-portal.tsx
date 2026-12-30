@@ -62,6 +62,7 @@ export function ApplicationPortal({
   const anchor = useRef<HTMLButtonElement | null>(null);
   const change = useCallback(
     (name: string, value: string) => {
+      if (name === "tab" && value === tab && !params.has("page")) return;
       const next = new URLSearchParams(params);
       if (value) next.set(name, value);
       else next.delete(name);
@@ -76,7 +77,7 @@ export function ApplicationPortal({
         state: location.state,
       });
     },
-    [params, setParams, location.state],
+    [params, setParams, location.state, tab],
   );
   useEffect(() => {
     if (!app && anchor.current) {
@@ -134,9 +135,13 @@ export function ApplicationPortal({
                         disabled={busy}
                         onClick={() =>
                           run(() =>
-                            actions.mutate(`${endpoint(a)}/preferences`, {
-                              action: a.favorite ? "unfavorite" : "favorite",
-                            }),
+                            actions.mutate(
+                              `${endpoint(a)}/preferences`,
+                              {
+                                action: a.favorite ? "unfavorite" : "favorite",
+                              },
+                              { refreshOnly: "page" },
+                            ),
                           )
                         }
                       >

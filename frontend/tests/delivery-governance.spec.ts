@@ -9,8 +9,30 @@ test("delivery history keeps independent cursors and requires explicit resync co
   let posted = false;
   let retried = false;
   let malformed = false;
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (
+      request.method() === "GET" &&
+      request.headers().accept?.includes("application/json")
+    )
+      reads.push(new URL(request.url()).pathname);
+  });
   await page.route("**/account/messages/summary", (route) =>
-    route.fulfill({ json: { data: { unread_count: 0 } } }),
+    route.fulfill({
+      json: { code: 0, data: { unread_count: 0, inbox_scope: "admin" } },
+    }),
+  );
+  await page.route("**/dashboard/pending-approvals", (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          approval_scope: "admin:true:0",
+          approval_apps: [],
+          approvals: { registrations: 0, tenants: 0, apps: {} },
+        },
+      },
+    }),
   );
   const row = {
     id: "logout-1",
@@ -33,7 +55,10 @@ test("delivery history keeps independent cursors and requires explicit resync co
           layout: {
             user_name: "admin",
             user_username: "admin",
+            inbox_scope: "admin",
+            can_access_dashboard: true,
             admin_access: {
+              revision: 0,
               super_admin: true,
               global_permissions: [],
               app_grants: {},
@@ -135,12 +160,14 @@ test("delivery history keeps independent cursors and requires explicit resync co
       url.searchParams.get("before") === "cursor"
     );
   });
+  reads.length = 0;
   await confirm.click();
   await refreshed;
   await expect(dialog).toBeHidden();
   await expect(retry).toBeDisabled();
   await expect(logout.getByText("logout-old")).toBeVisible();
   await expect(logout.getByText(/最老等待/)).toHaveCount(0);
+  expect(reads).toEqual(["/dashboard/logout-deliveries"]);
   await logout.getByLabel("客户端 ID（精确匹配）").fill("   billing   ");
   await logout.getByLabel("开始时间").fill("2026-10-10T01:30");
   await logout.getByLabel("结束时间").fill("2026-10-10T01:00");

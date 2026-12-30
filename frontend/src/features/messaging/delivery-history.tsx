@@ -1,5 +1,5 @@
 import { Alert, Button, Stack, Typography } from "@mui/material";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useReducer, useState, type ReactNode } from "react";
 import { getJsonObject, RequestError, requestErrorText } from "@/api/client";
 import type { ClientDelivery, ViewDataMap } from "@/api/contracts";
 import { DataList, ListIdentity } from "@/components/data-list";
@@ -25,14 +25,20 @@ type Summary = {
 };
 type Page<Row> = { rows: Row[]; next: string | null; summary: Summary | null };
 
-export function DeliveryHistory<Row>({
+export function DeliveryHistory<Row extends ClientDelivery>({
   queue,
   data,
+  ask,
   children,
 }: {
   queue: "account-sync" | "logout";
   data: Notifications | ViewDataMap["AppDetailView"];
-  children: (rows: Row[], label: string, endpoint: string) => ReactNode;
+  ask: Actions["ask"];
+  children: (
+    rows: Row[],
+    label: string,
+    retry: (row: Row) => ReactNode,
+  ) => ReactNode;
 }) {
   const title = t(queue === "account-sync" ? "账户同步通知" : "应用注销通知");
   const endpoint =
@@ -42,9 +48,10 @@ export function DeliveryHistory<Row>({
   const [filters, setFilters] = useState("");
   const [cursors, setCursors] = useState<string[]>([]);
   const [page, setPage] = useState<Page<Row>>();
+  const [revision, refresh] = useReducer((n: number) => n + 1, 0);
   const [summary, setSummary] = useState<Summary>();
   // Cursor pages omit the summary. Only reuse it within the same dashboard snapshot.
-  useEffect(() => setSummary(undefined), [data]);
+  useEffect(() => setSummary(undefined), [data, revision]);
   const [error, setError] = useState<{ cause: unknown }>();
   useEffect(() => {
     const controller = new AbortController();
@@ -75,7 +82,7 @@ export function DeliveryHistory<Row>({
     }
     queueMicrotask(readPage);
     return () => controller.abort();
-  }, [data, endpoint, filters, cursors]);
+  }, [data, endpoint, filters, cursors, revision]);
   const rows = page?.rows;
   return (
     <Panel
@@ -132,7 +139,7 @@ export function DeliveryHistory<Row>({
       ) : !rows ? (
         <Typography role="status">{t("正在加载")}</Typography>
       ) : (
-        children(rows, title, endpoint)
+        children(rows, title, (row) => retryButton(ask, endpoint, row, refresh))
       )}
       <Stack direction="row" sx={{ justifyContent: "flex-end" }}>
         <Button
@@ -167,9 +174,10 @@ export function AppDeliveries({
         <DeliveryHistory<ClientDelivery & { kind?: string }>
           key={queue}
           data={data}
+          ask={ask}
           queue={queue}
         >
-          {(rows, label, endpoint) => (
+          {(rows, label, retryAction) => (
             <DataList
               label={label}
               rows={rows}
@@ -191,9 +199,7 @@ export function AppDeliveries({
                 ...clientColumns(),
               ]}
               actions={
-                retry
-                  ? (row) => row.can_retry && retryButton(ask, endpoint, row)
-                  : undefined
+                retry ? (row) => row.can_retry && retryAction(row) : undefined
               }
             />
           )}

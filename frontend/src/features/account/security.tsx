@@ -7,11 +7,7 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
-import {
-  Link as RouterLink,
-  useLocation,
-  useSearchParams,
-} from "react-router-dom";
+import { Link as RouterLink, useLocation } from "react-router-dom";
 import { errorText } from "@/api/client";
 import type { ViewDataMap, ViewEnvelope } from "@/api/contracts";
 import { DataList, ListIdentity } from "@/components/data-list";
@@ -24,7 +20,7 @@ import { ProviderIcon } from "@/components/provider-icon";
 import { Status } from "@/components/status";
 import { labelValue, t, useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
-import { filterParams } from "@/shared/filters";
+import { useListFilters } from "@/shared/filters";
 import { date, dateTimeInput } from "@/shared/format";
 import { SessionList } from "./session-list";
 
@@ -53,15 +49,12 @@ export function Security({
   ask,
 }: { page: ViewEnvelope<SecurityView> } & Actions) {
   useLocale();
-  const [params, setParams] = useSearchParams();
+  const { params, apply } = useListFilters();
   const location = useLocation();
   const { view, data } = page;
   const dashboard = location.pathname.startsWith("/dashboard");
   const userId =
     dashboard && view === "ActivityListView" && params.get("user_id");
-  function filter(name: string, value: string) {
-    setParams(filterParams({ [name]: value }, params));
-  }
   const titles = {
     SessionListView: t("登录设备"),
     ActivityListView: t("登录记录"),
@@ -118,7 +111,7 @@ export function Security({
           description={userId && labelValue("用户 ID", userId)}
           action={
             userId && (
-              <Button size="small" onClick={() => filter("user_id", "")}>
+              <Button size="small" onClick={() => apply({ user_id: "" })}>
                 {t("清除用户筛选")}
               </Button>
             )
@@ -149,7 +142,7 @@ export function Security({
               from: dateTimeInput(params.get("from") ?? ""),
               to: dateTimeInput(params.get("to") ?? ""),
             }}
-            submit={async (values) => setParams(filterParams(values, params))}
+            submit={async (values) => apply(values)}
             label={t("查询")}
           />
         </Panel>
@@ -230,7 +223,7 @@ export function Security({
               size="small"
               label={t("事件类型")}
               value={params.get("event_type") || ""}
-              onChange={(e) => filter("event_type", e.target.value)}
+              onChange={(e) => apply({ event_type: e.target.value })}
               sx={{ minWidth: 160 }}
             >
               <MenuItem value="">{t("全部")}</MenuItem>
@@ -461,7 +454,7 @@ export function Security({
                 size="small"
                 label={t("处理结果")}
                 value={params.get("outcome") || ""}
-                onChange={(e) => filter("outcome", e.target.value)}
+                onChange={(e) => apply({ outcome: e.target.value })}
                 sx={{ minWidth: 160 }}
               >
                 <MenuItem value="">{t("全部")}</MenuItem>

@@ -228,7 +228,11 @@ function Launch({
               }
               onClick={() =>
                 run(() =>
-                  mutate(pref, { action: "save_space", tenant_id: space }),
+                  mutate(
+                    pref,
+                    { action: "save_space", tenant_id: space },
+                    { refreshOnly: "page" },
+                  ),
                 )
               }
             >
@@ -238,7 +242,13 @@ function Launch({
               <Button
                 disabled={busy}
                 onClick={() =>
-                  run(() => mutate(pref, { action: "clear_space" }))
+                  run(() =>
+                    mutate(
+                      pref,
+                      { action: "clear_space" },
+                      { refreshOnly: "page" },
+                    ),
+                  )
                 }
               >
                 {t("清除常用空间")}

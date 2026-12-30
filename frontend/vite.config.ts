@@ -37,10 +37,34 @@ export default defineConfig(({ command }) => ({
           groups: [
             {
               name: "react",
+              priority: 20,
               test: /node_modules\/(react|react-dom|react-router)(\/|$)/,
             },
-            // Shared by lazy routes, but neither is used by home or sign-in.
-            // Leave common MUI dependencies in the main vendor chunk.
+            // Isolate MUI's initial dependency tree from deferred widgets.
+            {
+              name: "mui",
+              test: /node_modules\/@mui\//,
+              tags: ["$initial"],
+              priority: 15,
+            },
+            // Bundle small helpers with the workspace widgets that use them.
+            // Keep route components, tables and autocomplete independent.
+            {
+              name: "workspace",
+              test: (id) =>
+                /\/node_modules\/@mui\/material\/(Avatar|Badge|Dialog\w*|Slide|ListItemButton|Chip)\//.test(
+                  id,
+                ) ||
+                /\/src\/features\/access\/(expiry|fields|sources|groups\/group-forms)\./.test(
+                  id,
+                ) ||
+                /\/src\/features\/management\/(labels|management-detail|app-categories)\./.test(
+                  id,
+                ) ||
+                id.endsWith("/src/features/messaging/inbox-navigation.tsx"),
+              priority: 10,
+              includeDependenciesRecursively: false,
+            },
             {
               name: "lists",
               test: /\/src\/components\/(data-list|pagination)\.|\/node_modules\/@mui\/material\/(Pagination|PaginationItem|usePagination|Table\w*)\//,
@@ -53,11 +77,26 @@ export default defineConfig(({ command }) => ({
               priority: 10,
               includeDependenciesRecursively: false,
             },
-            { name: "mui", test: /node_modules\/@mui\//, minShareCount: 2 },
-            // Keep frequently shared helpers together while page modules load on demand.
+            {
+              name: "forms",
+              test: (id) =>
+                /\/node_modules\/@mui\/(material|utils)\//.test(id) ||
+                /\/src\/components\/(forms\/|page\.|status\.|label\/|provider-icon\.)/.test(
+                  id,
+                ) ||
+                /\/src\/features\/(auth\/use-passkey|organizations\/labels)\./.test(
+                  id,
+                ),
+              priority: 5,
+              minShareCount: 2,
+              includeDependenciesRecursively: false,
+            },
+            // Reuse the initial shared chunk for common icons instead of
+            // requesting a separate icon bundle on every page.
             {
               name: "shared",
-              test: /\/src\/(api|components|i18n|shared)\//,
+              test: /node_modules\/@mui\/icons-material\/|\/src\/(api|components|i18n|shared)\//,
+              priority: 4,
               minShareCount: 2,
             },
           ],

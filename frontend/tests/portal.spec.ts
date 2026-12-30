@@ -385,6 +385,7 @@ for (const status of [503, 200]) {
       await remove.click();
       await started.promise;
       seconds = 65;
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
       await page.clock.fastForward(10_000);
       await expect(remove).toBeDisabled();
       await expect(table).not.toContainText(notice);
@@ -412,6 +413,30 @@ for (const status of [503, 200]) {
     expect(leaks).toEqual([]);
   });
 }
+
+test("favorites refresh the catalogue without invalidating inboxes or repeating filter reads", async ({
+  page,
+}) => {
+  let reads = 0;
+  let inboxReads = 0;
+  await views(page, () => {
+    reads++;
+    return catalogue([{ ...app, favorite: reads === 1 }]);
+  });
+  await page.route("**/account/messages/summary", (route) => {
+    inboxReads++;
+    return route.fulfill({
+      json: { code: 0, data: { inbox_scope: "member", unread_count: 2 } },
+    });
+  });
+  await page.goto(path);
+  await expect(page.getByRole("link", { name: /2 条未读/ })).toBeVisible();
+  await page.getByRole("button", { name: "全部应用" }).click();
+  await page.getByRole("button", { name: "取消收藏" }).click();
+  await expect(page.getByRole("button", { name: "收藏应用" })).toBeEnabled();
+  expect(reads).toBe(2);
+  expect(inboxReads).toBe(1);
+});
 
 test("portal retains search, category, page and keyboard focus across duplicate-name details", async ({
   page,

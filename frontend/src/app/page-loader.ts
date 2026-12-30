@@ -6,6 +6,7 @@ import {
 import { request, RequestError } from "@/api/client";
 import { portalRefreshAt } from "@/features/applications/portal-refresh";
 import { credentialFragment, documentNavigation } from "./navigation";
+import { preloadPage } from "./page-modules";
 
 // The router commits a location only after the server has resolved access and
 // redirects. Existing content and its layout stay mounted while this runs.
@@ -17,6 +18,7 @@ export async function pageLoader(
   const sequence = ++loaderSequence;
   try {
     const url = new URL(navigation.url);
+    if (!revalidating) preloadPage(url.pathname);
     // Fragments never reach the HTTP server. Exchange the link once, then
     // refresh through the path-scoped HttpOnly cookie.
     const reset = url.pathname === "/sso/reset-password";

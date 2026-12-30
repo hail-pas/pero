@@ -96,6 +96,7 @@ export function retryButton(
   ask: Actions["ask"],
   endpoint: string,
   row: Delivery,
+  refreshOnly: "page" | (() => void),
   enabled = true,
 ) {
   return (
@@ -109,6 +110,7 @@ export function retryButton(
           `${endpoint}/${row.id}/retry`,
           {},
           "立即调度原通知重试，沿用原幂等键和有效期。",
+          { refreshOnly },
         )
       }
     >

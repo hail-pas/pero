@@ -61,3 +61,4 @@ frontend/playwright-report/
 services/*/ui/
 .agents/
 .oil-ui
+.pnpm-store/

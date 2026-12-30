@@ -6,14 +6,14 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
-import { useRevalidator, useSearchParams } from "react-router-dom";
+import { useRevalidator } from "react-router-dom";
 import type { ClientDelivery, Delivery, ViewDataMap } from "@/api/contracts";
 import { DataList, ListIdentity } from "@/components/data-list";
 import { Heading, Panel } from "@/components/page";
 import { PaginationFooter } from "@/components/pagination";
 import { t, useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
-import { filterParams } from "@/shared/filters";
+import { useListFilters } from "@/shared/filters";
 import { date } from "@/shared/format";
 import {
   clientColumns,
@@ -31,7 +31,7 @@ export function Notifications({
   ask,
 }: { data: ViewDataMap["NotificationListView"] } & Actions) {
   useLocale();
-  const [params, setParams] = useSearchParams();
+  const { params, apply } = useListFilters();
   const revalidator = useRevalidator();
   const kindColumn = {
     label: t("通知类型"),
@@ -94,9 +94,7 @@ export function Notifications({
               label={t("投递状态")}
               value={params.get("status") || ""}
               sx={{ minWidth: 160 }}
-              onChange={(e) =>
-                setParams(filterParams({ status: e.target.value }, params))
-              }
+              onChange={(e) => apply({ status: e.target.value })}
             >
               <MenuItem value="">{t("全部")}</MenuItem>
               {Object.entries(statuses).map(([value, [label]]) => (
@@ -152,7 +150,13 @@ export function Notifications({
             },
           ]}
           actions={(row) =>
-            retryButton(ask, "/dashboard/notifications", row, data.enabled)
+            retryButton(
+              ask,
+              "/dashboard/notifications",
+              row,
+              "page",
+              data.enabled,
+            )
           }
         />
         <PaginationFooter
@@ -163,8 +167,8 @@ export function Notifications({
       </Panel>
       {data.layout.admin_access?.super_admin && (
         <>
-          <DeliveryHistory<ClientDelivery> queue="logout" data={data}>
-            {(rows, label, endpoint) => (
+          <DeliveryHistory<ClientDelivery> queue="logout" data={data} ask={ask}>
+            {(rows, label, retry) => (
               <DataList
                 label={label}
                 rows={rows}
@@ -178,15 +182,16 @@ export function Notifications({
                   },
                   ...clientColumns(),
                 ]}
-                actions={(row) => retryButton(ask, endpoint, row)}
+                actions={retry}
               />
             )}
           </DeliveryHistory>
           <DeliveryHistory<ClientDelivery & { user_id: string; kind: string }>
             queue="account-sync"
             data={data}
+            ask={ask}
           >
-            {(rows, label, endpoint) => (
+            {(rows, label, retry) => (
               <DataList
                 label={label}
                 rows={rows}
@@ -197,7 +202,7 @@ export function Notifications({
                   { label: t("用户 ID"), render: (row) => row.user_id },
                   ...clientColumns(),
                 ]}
-                actions={(row) => retryButton(ask, endpoint, row)}
+                actions={retry}
               />
             )}
           </DeliveryHistory>

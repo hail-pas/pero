@@ -26,6 +26,7 @@ export function UserPicker({
 }) {
   useLocale();
   const [search, setSearch] = useState("");
+  const [open, setOpen] = useState(false);
   const query = search.trim();
   const {
     data: options = [],
@@ -33,7 +34,7 @@ export function UserPicker({
     error,
   } = useDebouncedLookup(
     lookup,
-    disabled || value || !query ? undefined : query,
+    !open || disabled || value || !query ? undefined : query,
     300,
   );
 
@@ -41,6 +42,8 @@ export function UserPicker({
     <Autocomplete
       sx={{ gridColumn: "1 / -1" }}
       options={options}
+      onOpen={() => setOpen(true)}
+      onClose={() => setOpen(false)}
       value={value}
       inputValue={value?.username ?? search}
       loading={loading}

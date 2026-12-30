@@ -1,5 +1,5 @@
 import "./identity-graphic.css";
-import { Fragment, useId, type CSSProperties } from "react";
+import { Fragment, memo, useId, type CSSProperties } from "react";
 import medallion from "@/assets/identity-medallion.svg";
 
 const orbits = [
@@ -84,7 +84,7 @@ const orbits = [
   },
 ];
 
-export function IdentityGraphic({
+export const IdentityGraphic = memo(function IdentityGraphic({
   variant = "home",
 }: {
   variant?: "home" | "auth";
@@ -273,4 +273,4 @@ export function IdentityGraphic({
       </svg>
     </div>
   );
-}
+});

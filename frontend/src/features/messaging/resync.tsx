@@ -184,6 +184,7 @@ export function Resync({ data, ask }: Props) {
                         `/dashboard/clients/${encodeURIComponent(preview.client_id)}/resync`,
                         { request_id: review.id, revision: preview.revision },
                         scope,
+                        { refreshOnly: "page" },
                       )
                     }
                   >

@@ -41,10 +41,10 @@ Rust serves the build at `/static/` using `[frontend].static_dir`. The build pro
 | [auth](src/features/auth) | Sign-in, password recovery, passkeys, consent and device authorization |
 | [account](src/features/account) | Profile, requests, account security, sessions, activity and audit views |
 | [enrollment](src/features/enrollment) | Registration, invitations, policy and progress |
-| [access](src/features/access) | Memberships, groups, approvals, access sources and diagnostics |
+| [access](src/features/access) | Memberships, [group list and detail screens](src/features/access/groups), change previews, approvals, access sources and diagnostics |
 | [applications](src/features/applications) | Application portal, integration diagnostics and OAuth client settings |
 | [organizations](src/features/organizations) | Workspace selection, membership and tenant administration |
-| [management](src/features/management) | Application, user and provider management, portal categories and administrator roles |
+| [management](src/features/management) | Separate application, user and provider detail screens with [shared panels](src/features/management/management-detail.tsx), portal categories and administrator roles |
 | [messaging](src/features/messaging) | Inbox, unread counts, notifications and delivery history |
 | [dashboard](src/features/dashboard) | Overview, metrics and operations monitoring |
 
@@ -59,9 +59,12 @@ Page endpoints return `{ view, data }` when requested with `Accept: application/
 
 ### Loading and requests
 
-- [page-loader.ts](src/app/page-loader.ts) handles router requests and redirects. [use-page-refresh.ts](src/app/use-page-refresh.ts) coordinates focus, writes and portal deadlines. Keep sensitive responses out of persistent caches.
+- [page-loader.ts](src/app/page-loader.ts) starts the likely [page module](src/app/page-modules.ts) alongside the page GET. The server response determines which view to render. The workspace loads its action dialog before a write can return a one-time secret. Keep sensitive responses out of persistent caches.
+- [usePageRefresh](src/app/use-page-refresh.ts) coordinates focus, writes and portal deadlines. The read after a successful write covers earlier focus events. A focus during that read still triggers a follow-up.
+- Actions normally refresh the page and invalidate the inbox and applicable approval counts. Use [refreshOnly](src/shared/actions.ts) only when those counts cannot change. Portal preferences refresh the page. A delivery retry refreshes the affected queue at its current cursor.
 - [watchSummary](src/api/summary.ts) pauses in hidden tabs and coalesces invalidations during a read. Approval counts follow the account, permission revision and session. Dashboard overview and approval pages include the counts in their own responses.
-- Use [ListSearch](src/components/forms/list-search.tsx) for submit-only queries. For remote pickers, pass a stable callback and an abort signal through [useDebouncedLookup](src/shared/use-debounced-lookup.ts). Pass `undefined` as the query while the picker is inactive. An empty string requests the first page.
+- Use [ListSearch](src/components/forms/list-search.tsx) for submit-only queries and [useListFilters](src/shared/filters.ts) to reset the appropriate page number and skip unchanged queries. [useRowMenu](src/components/use-row-menu.ts) mounts menus on demand and retains the trigger until the exit animation ends.
+- For remote pickers, pass a stable callback and an abort signal through [useDebouncedLookup](src/shared/use-debounced-lookup.ts). Pass `undefined` as the query while the picker is inactive. An empty string requests the first page. Group and user lifecycle forms share [useChangePreview](src/features/access/use-change-preview.ts) to cancel abandoned previews.
 - The [HTTP client](src/api/client.ts) exposes `request` for page and action envelopes. Use `getJsonObject` for plain dashboard responses and validate each endpoint’s fields before rendering them.
 
 ## Checks
@@ -74,7 +77,7 @@ pnpm exec playwright install chromium
 pnpm test
 ```
 
-To check code splitting, run `pnpm build --manifest` and inspect the static imports of `index.html` in `dist/.vite/manifest.json`. A cold Chinese sign-in should omit the English catalogue, data tables, autocomplete and account passkey management. Verify the requested files in the browser’s Network panel with caching disabled. Client-side navigation can reuse loaded modules.
+[production-loading.spec.ts](tests/production-loading.spec.ts) builds an isolated production bundle and checks the scripts Chromium requests on cold visits. It covers home, sign-in, international phone entry, group and tenant lists, and user details. Run it alone with `pnpm test tests/production-loading.spec.ts`. To investigate a regression, run `pnpm build --manifest` and inspect the static imports of both `index.html` and the selected modules in `dist/.vite/manifest.json`. Include the layout for workspace pages and the English catalogue for English visits.
 
 ## Languages
 

@@ -10,12 +10,13 @@ import {
 } from "@mui/material";
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { request, RequestError } from "@/api/client";
+import { RequestError } from "@/api/client";
 import type { AccessSnapshot, ViewDataMap } from "@/api/contracts";
 import { DataList } from "@/components/data-list";
 import { Heading, Panel } from "@/components/page";
 import { Status } from "@/components/status";
 import { Sources } from "@/features/access/sources";
+import { useChangePreview } from "@/features/access/use-change-preview";
 import { tenantRole } from "@/features/organizations/labels";
 import { t } from "@/i18n";
 import type { Actions } from "@/shared/actions";
@@ -72,6 +73,7 @@ export function UserLifecycle({
   const current = data.current;
   const path = `/dashboard/users/${current.id}`;
   const endpoint = path + "/lifecycle";
+  const readPreview = useChangePreview(endpoint, data.csrf_token);
   const navigate = useNavigate();
   const [, setParams] = useSearchParams();
   const [group, select] = useState<Page["groups"][number] | null>(null);
@@ -120,20 +122,14 @@ export function UserLifecycle({
     />
   );
   async function inspect() {
-    const result = await request(
-      endpoint,
-      { csrf_token: data.csrf_token, change: JSON.stringify(change) },
-      { returnTo: location.pathname + location.search },
-    );
-    if (result.view) throw new RequestError("forbidden");
-    if (result.redirect) {
-      await navigate(result.redirect);
-      return;
-    }
-    const p = result.data;
-    if (!p?.preview_digest || !p.baseline || !p.proposed)
-      throw new RequestError("invalid_response");
-    review({ before: p.baseline, after: p.proposed, digest: p.preview_digest });
+    const response = await readPreview(change);
+    if (!response) return;
+    const {
+      data: { baseline, proposed },
+      digest,
+    } = response;
+    if (!baseline || !proposed) throw new RequestError("invalid_response");
+    review({ before: baseline, after: proposed, digest });
   }
   const before = preview?.before ?? current;
   const { beforeApps, afterApps, apps } = useMemo(() => {

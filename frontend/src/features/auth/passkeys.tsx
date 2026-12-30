@@ -28,6 +28,7 @@ import { Link } from "react-router-dom";
 import { errorText } from "@/api/client";
 import type { ViewDataMap } from "@/api/contracts";
 import { Label } from "@/components/label";
+import { useRowMenu } from "@/components/use-row-menu";
 import { Panel } from "@/components/page";
 import { t } from "@/i18n";
 import type { Actions } from "@/shared/actions";
@@ -165,7 +166,7 @@ function PasskeyRow({
   onRename: () => void;
   onRemove?: () => void;
 }) {
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const { trigger, menu, close } = useRowMenu();
   return (
     <div className="security-row">
       <span className="icon-tile">
@@ -179,34 +180,31 @@ function PasskeyRow({
             : t("添加于 {{0}}", { "0": date(item.created_at) })}
         </Typography>
       </Stack>
-      <IconButton
-        aria-label={t("管理{{0}}", { "0": item.name })}
-        aria-haspopup="menu"
-        aria-expanded={!!anchor}
-        onClick={(event) => setAnchor(event.currentTarget)}
-      >
+      <IconButton aria-label={t("管理{{0}}", { "0": item.name })} {...trigger}>
         <MoreHorizRounded />
       </IconButton>
-      <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)}>
-        <MenuItem
-          onClick={() => {
-            setAnchor(null);
-            onRename();
-          }}
-        >
-          {t("重命名")}
-        </MenuItem>
-        <MenuItem
-          disabled={!onRemove}
-          sx={{ color: "error.main" }}
-          onClick={() => {
-            setAnchor(null);
-            onRemove?.();
-          }}
-        >
-          {t("移除")}
-        </MenuItem>
-      </Menu>
+      {menu && (
+        <Menu {...menu}>
+          <MenuItem
+            onClick={() => {
+              close();
+              onRename();
+            }}
+          >
+            {t("重命名")}
+          </MenuItem>
+          <MenuItem
+            disabled={!onRemove}
+            sx={{ color: "error.main" }}
+            onClick={() => {
+              close();
+              onRemove?.();
+            }}
+          >
+            {t("移除")}
+          </MenuItem>
+        </Menu>
+      )}
     </div>
   );
 }

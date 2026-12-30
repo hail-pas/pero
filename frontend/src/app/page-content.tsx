@@ -1,17 +1,9 @@
-import { lazy, type ComponentType } from "react";
+import { memo } from "react";
 import type { Approvals, ViewEnvelope } from "@/api/contracts";
-import { Auth } from "@/features/auth/auth";
-import { Home } from "@/features/home/home";
 import { useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
 import { diagnosticScope } from "@/shared/permissions";
-
-function lazyPage<M, P extends object>(
-  load: () => Promise<M>,
-  select: (module: M) => ComponentType<P>,
-) {
-  return lazy(async () => ({ default: select(await load()) }));
-}
+import { Auth, Home, lazyPage } from "./page-modules";
 
 const Enrollment = lazyPage(
   () => import("@/features/enrollment/enrollment"),
@@ -49,9 +41,14 @@ const OperationsMonitor = lazyPage(
   () => import("@/features/dashboard/operations-monitor"),
   (m) => m.OperationsMonitor,
 );
-const accessGroupsModule = () => import("@/features/access/access-groups");
-const AccessGroups = lazyPage(accessGroupsModule, (m) => m.AccessGroups);
-const GroupDetail = lazyPage(accessGroupsModule, (m) => m.GroupDetail);
+const AccessGroups = lazyPage(
+  () => import("@/features/access/groups/group-list"),
+  (m) => m.AccessGroups,
+);
+const GroupDetail = lazyPage(
+  () => import("@/features/access/groups/group-detail"),
+  (m) => m.GroupDetail,
+);
 const DashboardOverview = lazyPage(
   () => import("@/features/dashboard/dashboard"),
   (m) => m.DashboardOverview,
@@ -72,12 +69,22 @@ const AccessDiagnostics = lazyPage(
   () => import("@/features/access/access-diagnostics"),
   (m) => m.AccessDiagnostics,
 );
-const tenantAdmin = () => import("@/features/organizations/tenant-admin");
-const TenantAdmin = lazyPage(tenantAdmin, (m) => m.TenantAdmin);
-const TenantAdminDetail = lazyPage(tenantAdmin, (m) => m.TenantAdminDetail);
-const tenants = () => import("@/features/organizations/tenants");
-const TenantList = lazyPage(tenants, (m) => m.TenantList);
-const TenantDetail = lazyPage(tenants, (m) => m.TenantDetail);
+const TenantAdmin = lazyPage(
+  () => import("@/features/organizations/tenant-admin"),
+  (m) => m.TenantAdmin,
+);
+const TenantAdminDetail = lazyPage(
+  () => import("@/features/organizations/tenant-admin-detail"),
+  (m) => m.TenantAdminDetail,
+);
+const TenantList = lazyPage(
+  () => import("@/features/organizations/tenants"),
+  (m) => m.TenantList,
+);
+const TenantDetail = lazyPage(
+  () => import("@/features/organizations/tenant-detail"),
+  (m) => m.TenantDetail,
+);
 const TenantChoice = lazyPage(
   () => import("@/features/organizations/tenant-choice"),
   (m) => m.TenantChoice,
@@ -105,9 +112,17 @@ const PortalCategories = lazyPage(
   () => import("@/features/management/portal-categories"),
   (m) => m.PortalCategories,
 );
-const ManagementDetail = lazyPage(
-  () => import("@/features/management/management-detail"),
-  (m) => m.ManagementDetail,
+const AppDetail = lazyPage(
+  () => import("@/features/management/app-detail"),
+  (m) => m.AppDetail,
+);
+const UserDetail = lazyPage(
+  () => import("@/features/management/user-detail"),
+  (m) => m.UserDetail,
+);
+const ProviderDetail = lazyPage(
+  () => import("@/features/management/provider-detail"),
+  (m) => m.ProviderDetail,
 );
 const PortalSettings = lazyPage(
   () => import("@/features/applications/portal-settings"),
@@ -121,7 +136,7 @@ const Inbox = lazyPage(
   (m) => m.Inbox,
 );
 
-export function PageContent({
+export const PageContent = memo(function PageContent({
   page,
   actions,
   follow,
@@ -255,17 +270,19 @@ export function PageContent({
     case "ProviderFormView":
       return <ManagementForm page={page} {...actions} />;
     case "AppDetailView":
-    case "UserDetailView":
-    case "ProviderDetailView":
       return (
-        <ManagementDetail
-          page={page}
-          appRequests={approvalQueue?.approvals.apps}
+        <AppDetail
+          data={data}
+          pending={approvalQueue?.approvals.apps[data.app.id]}
           {...actions}
         />
       );
+    case "UserDetailView":
+      return <UserDetail data={data} {...actions} />;
+    case "ProviderDetailView":
+      return <ProviderDetail data={data} {...actions} />;
     default:
       page satisfies never;
       return null;
   }
-}
+});

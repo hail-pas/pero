@@ -7,7 +7,14 @@ import {
   LinearProgress,
   Snackbar,
 } from "@mui/material";
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ScrollRestoration,
   useLoaderData,
@@ -17,21 +24,20 @@ import {
   useRevalidator,
 } from "react-router-dom";
 import { request, RequestError, requestErrorText } from "@/api/client";
-import type { ViewEnvelope, Values } from "@/api/contracts";
+import type { ViewEnvelope } from "@/api/contracts";
 import { AuthLayout } from "@/components/auth-layout";
-import type { Field } from "@/components/forms/fields-form";
 import { usePendingApprovals } from "@/features/access/pending-approvals";
 import { isStandaloneSecurity } from "@/features/account/security-mode";
 import { searchOnly } from "@/features/applications/portal-refresh";
 import { inboxChanged } from "@/features/messaging/use-inbox-summary";
-import { t, useLocale, type Message } from "@/i18n";
+import { t, useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
 import { canReviewAppRequests } from "@/shared/permissions";
-import { ActionDialog, type ActionModal } from "./action-dialog";
-import { Layout } from "./layout";
+import { secretModal, type ActionModal } from "./action-modal";
 import { isEnrollmentPath, documentNavigation } from "./navigation";
 import { PageContent } from "./page-content";
 import { loaderSequence, type pageLoader } from "./page-loader";
+import { ActionDialog, Layout } from "./page-modules";
 import { usePageRefresh } from "./use-page-refresh";
 
 export function InitialLoading() {
@@ -133,10 +139,10 @@ export function App() {
   }, [location.key, loaded.sequence]);
   const modal =
     modalState?.route === activeRoute.current ? modalState.value : null;
-  const setModal = (value: ActionModal | null) => {
+  const setModal = useCallback((value: ActionModal | null) => {
     if (value) setModalState({ route: activeRoute.current, value, open: true });
     else setModalState((current) => current && { ...current, open: false });
-  };
+  }, []);
   const [showProgress, setShowProgress] = useState(false);
   const busy = navigation.state !== "idle" || revalidator.state !== "idle";
   useEffect(() => {
@@ -147,13 +153,15 @@ export function App() {
     const timer = window.setTimeout(() => setShowProgress(true), 180);
     return () => window.clearTimeout(timer);
   }, [busy]);
-  const setPayload = (next: ViewEnvelope) =>
-    setUpdated({
-      sequence: loaderSequence,
-      route: activeRoute.current,
-      payload: next,
-    });
-  const refresh = revalidator.revalidate;
+  const setPayload = useCallback(
+    (next: ViewEnvelope) =>
+      setUpdated({
+        sequence: loaderSequence,
+        route: activeRoute.current,
+        payload: next,
+      }),
+    [],
+  );
   const csrfToken =
     payload?.data && "csrf_token" in payload.data
       ? payload.data.csrf_token
@@ -186,7 +194,7 @@ export function App() {
   const approvals = approvalQueue?.approvals;
   const showingRecoveryCodes =
     payload?.view === "SecurityView" && payload.data.codes.length > 0;
-  usePageRefresh({
+  const refresh = usePageRefresh({
     sequence: loaded.sequence,
     enabled:
       navigation.state === "idle" &&
@@ -198,7 +206,7 @@ export function App() {
     busy,
     writing,
     pendingRequests,
-    refresh,
+    refresh: revalidator.revalidate,
     refreshAt: currentUpdate ? undefined : loaded.refreshAt,
   });
 
@@ -221,143 +229,144 @@ export function App() {
       ),
     });
   }, [path, locale]);
-  function clearViewError() {
+  const clearViewError = useCallback(() => {
     if (payload?.data && "error" in payload.data && payload.data.error) {
       setPayload({
         ...payload,
         data: { ...payload.data, error: "" },
       } as ViewEnvelope);
     }
-  }
-  // Suspend passive reads through the write's own refresh or navigation. If
-  // the write fails, the original deadline is still due when the last one ends.
-  const mutate: Actions["mutate"] = async (...args) => {
-    pendingRequests.current++;
-    if (pendingRequests.current === 1) setWriting(true);
-    try {
-      await submit(...args);
-    } finally {
-      pendingRequests.current--;
-      if (!pendingRequests.current) setWriting(false);
-    }
-  };
-  const submit: Actions["mutate"] = async (
-    endpoint,
-    values = {},
-    after,
-    isCurrent,
-  ) => {
-    const sourceRoute = activeRoute.current;
-    setNotice("");
-    setPendingNotice(undefined);
-    if (payload?.view === "ForgotPasswordView") {
-      setPayload({
-        ...payload,
-        data: { ...payload.data, error: "", success: false },
-      });
-    } else {
-      clearViewError();
-    }
-    let result;
-    try {
-      result = await request(
-        endpoint,
-        { ...values, csrf_token: csrfToken },
-        {
-          returnTo: /^\/(account|dashboard)(?:\/|\?|$)/.test(routeKey)
-            ? routeKey
-            : undefined,
-        },
-      );
-    } catch (error) {
+  }, [payload, setPayload]);
+  const submit = useCallback<Actions["mutate"]>(
+    async (endpoint, values = {}, after, isCurrent) => {
+      const sourceRoute = activeRoute.current;
+      setNotice("");
+      setPendingNotice(undefined);
+      if (payload?.view === "ForgotPasswordView") {
+        setPayload({
+          ...payload,
+          data: { ...payload.data, error: "", success: false },
+        });
+      } else {
+        clearViewError();
+      }
+      let result;
+      try {
+        result = await request(
+          endpoint,
+          { ...values, csrf_token: csrfToken },
+          {
+            returnTo: /^\/(account|dashboard)(?:\/|\?|$)/.test(routeKey)
+              ? routeKey
+              : undefined,
+          },
+        );
+      } catch (error) {
+        if (activeRoute.current !== sourceRoute || isCurrent?.() === false)
+          return;
+        if (
+          !isEnrollmentPath(endpoint) &&
+          error instanceof RequestError &&
+          error.code === "forbidden"
+        ) {
+          setModal(null);
+          setPayload({ view: "ForbiddenView", data: { code: "forbidden" } });
+        }
+        throw error;
+      }
+      const local = typeof after === "object" && "refreshOnly" in after;
+      if (!local && !result.view && !result.error) {
+        if (approvalScope) setApprovalRevision((revision) => revision + 1);
+        if (layout) inboxChanged();
+      }
       if (activeRoute.current !== sourceRoute || isCurrent?.() === false)
         return;
-      if (
-        !isEnrollmentPath(endpoint) &&
-        error instanceof RequestError &&
-        error.code === "forbidden"
-      ) {
-        setModal(null);
-        setPayload({ view: "ForbiddenView", data: { code: "forbidden" } });
+      if (!result.view && result.redirect) {
+        await follow(result.redirect);
+        return;
       }
-      throw error;
-    }
-    if (approvalScope) setApprovalRevision((revision) => revision + 1);
-    if (layout && !result.view && !result.error) inboxChanged();
-    if (activeRoute.current !== sourceRoute || isCurrent?.() === false) return;
-    if (!result.view && result.redirect) {
-      await follow(result.redirect);
-      return;
-    }
-    if (
-      !result.view &&
-      result.data &&
-      "secret" in result.data &&
-      result.data.secret
-    ) {
-      const purpose = result.data.purpose;
-      const labels =
-        purpose === "invitation_activation"
-          ? {
-              label: "激活链接",
-              title: "邀请激活链接",
-              description:
-                "链接只在签发时显示。请核验受邀人身份后私下发送链接。受邀人可在个人中心管理联系方式。",
-            }
-          : purpose === "mfa_recovery"
-            ? {
-                label: "临时恢复码",
-                title: "临时恢复码",
-                description:
-                  "恢复码仅显示一次，15 分钟内有效。核验身份后私下交付本人；用户须先登录，再使用恢复码重新绑定验证器。",
-              }
-            : {
-                label: "客户端密钥",
-                title: "请保存客户端密钥",
-                description: "密钥只在此时显示，请复制并妥善保存。",
-              };
-      setModal({
-        kind: "secret",
-        ...labels,
-        secret: result.data.secret,
-      });
-      return;
-    }
-    if (result.view) {
-      // A view response owns its feedback and latest state, including expired
-      // MFA setup or recovery transitions. JSON action errors reject above.
+      if (
+        !result.view &&
+        result.data &&
+        "secret" in result.data &&
+        result.data.secret
+      ) {
+        setModal(secretModal(result.data.purpose, result.data.secret));
+        return;
+      }
+      if (result.view) {
+        // A view response owns its feedback and latest state, including expired
+        // MFA setup or recovery transitions. JSON action errors reject above.
+        setModal(null);
+        setPayload(result);
+        return;
+      }
       setModal(null);
-      setPayload(result);
-      return;
-    }
-    setModal(null);
-    if (typeof after === "function") {
-      await after();
-      setPendingNotice({ sourceKey: sourceRoute.key, text: "操作已完成" });
-    } else {
-      if (!after) setNotice("操作已完成");
-      await refresh();
-      if (activeRoute.current === sourceRoute) after?.onRefreshed();
-    }
-  };
-  function ask(
-    title: Message,
-    endpoint: string,
-    values: Values = {},
-    description: Message = "此操作会立即生效，请确认后继续。",
-  ) {
-    setModal({ kind: "confirm", title, endpoint, values, description });
-  }
-  function editor(
-    title: Message,
-    endpoint: string,
-    fields: Field[],
-    initial: Values = {},
-    values: Values = {},
-  ) {
-    setModal({ kind: "editor", title, endpoint, fields, initial, values });
-  }
-  const actions = { mutate, ask, editor };
+      if (typeof after === "function") {
+        await after();
+        setPendingNotice({ sourceKey: sourceRoute.key, text: "操作已完成" });
+      } else if (after && "onRefreshed" in after) {
+        await refresh();
+        if (activeRoute.current === sourceRoute) after.onRefreshed();
+      } else {
+        setNotice("操作已完成");
+        if (typeof after?.refreshOnly === "function") after.refreshOnly();
+        else await refresh();
+      }
+    },
+    [
+      payload,
+      routeKey,
+      csrfToken,
+      approvalScope,
+      layout,
+      follow,
+      refresh,
+      clearViewError,
+      setPayload,
+      setModal,
+    ],
+  );
+
+  // Opening a dialog, updating the progress bar or closing a notification
+  // should not rebuild every form and table on the current page.
+  const actions = useMemo<Actions>(
+    () => ({
+      // Suspend passive reads through the write's own refresh or navigation. If
+      // the write fails, the original deadline is still due when the last one ends.
+      async mutate(...args) {
+        pendingRequests.current++;
+        if (pendingRequests.current === 1) setWriting(true);
+        try {
+          await submit(...args);
+        } finally {
+          pendingRequests.current--;
+          if (!pendingRequests.current) setWriting(false);
+        }
+      },
+
+      ask(
+        title,
+        endpoint,
+        values = {},
+        description = "此操作会立即生效，请确认后继续。",
+        after,
+      ) {
+        setModal({
+          kind: "confirm",
+          title,
+          endpoint,
+          values,
+          description,
+          after,
+        });
+      },
+      editor(title, endpoint, fields, initial = {}, values = {}) {
+        setModal({ kind: "editor", title, endpoint, fields, initial, values });
+      },
+    }),
+    [submit, setModal],
+  );
   // Catalogue filters and lifecycle group searches change the query in place.
   // Keep drafts scoped to their route and signed-in account.
   const pageKey =
@@ -374,7 +383,13 @@ export function App() {
           page={payload}
           actions={actions}
           follow={follow}
-          approvalQueue={approvalQueue}
+          approvalQueue={
+            payload.view === "DashboardOverviewView" ||
+            payload.view === "AppListView" ||
+            payload.view === "AppDetailView"
+              ? approvalQueue
+              : undefined
+          }
         />
       </Suspense>
     );
@@ -409,21 +424,23 @@ export function App() {
       <ScrollRestoration />
       {showProgress && <InitialLoading />}
       {managed ? (
-        <Layout
-          layout={layout ?? undefined}
-          inboxScope={csrfToken}
-          approvals={approvals}
-          onLogout={() =>
-            ask(
-              "退出登录",
-              "/account/logout",
-              {},
-              "退出当前账户并撤销当前登录会话。",
-            )
-          }
-        >
-          {content}
-        </Layout>
+        <Suspense fallback={<InitialLoading />}>
+          <Layout
+            layout={layout ?? undefined}
+            inboxScope={csrfToken}
+            approvals={approvals}
+            onLogout={() =>
+              actions.ask(
+                "退出登录",
+                "/account/logout",
+                {},
+                "退出当前账户并撤销当前登录会话。",
+              )
+            }
+          >
+            {content}
+          </Layout>
+        </Suspense>
       ) : (
         <>{content}</>
       )}
@@ -437,21 +454,23 @@ export function App() {
         </Alert>
       </Snackbar>
       {modal && (
-        <ActionDialog
-          key={
-            modal.kind === "secret" ? modal.kind : modal.kind + modal.endpoint
-          }
-          modal={modal}
-          open={!!modalState?.open}
-          onExited={() =>
-            setModalState((current) => (current?.open ? current : undefined))
-          }
-          mutate={mutate}
-          onClose={() => {
-            setModal(null);
-            if (modal.kind === "secret") refresh();
-          }}
-        />
+        <Suspense fallback={<InitialLoading />}>
+          <ActionDialog
+            key={
+              modal.kind === "secret" ? modal.kind : modal.kind + modal.endpoint
+            }
+            modal={modal}
+            open={!!modalState?.open}
+            onExited={() =>
+              setModalState((current) => (current?.open ? current : undefined))
+            }
+            mutate={actions.mutate}
+            onClose={() => {
+              setModal(null);
+              if (modal.kind === "secret") refresh();
+            }}
+          />
+        </Suspense>
       )}
     </>
   );

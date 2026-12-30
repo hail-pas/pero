@@ -11,17 +11,17 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
-import { useState } from "react";
 import { Link as RouterLink, useLocation, useNavigate } from "react-router-dom";
 import type { ViewEnvelope, ListView, DateValue } from "@/api/contracts";
 import { DataList, ListIdentity } from "@/components/data-list";
+import { useRowMenu } from "@/components/use-row-menu";
 import { ListSearch } from "@/components/forms/list-search";
 import { Heading } from "@/components/page";
 import { PaginationFooter } from "@/components/pagination";
 import { Status } from "@/components/status";
 import { appRequestsLink } from "@/features/access/pending-approvals";
 import { t, useLocale } from "@/i18n";
-import { filterParams } from "@/shared/filters";
+import { useListFilters } from "@/shared/filters";
 import { date, lower } from "@/shared/format";
 import { can, canReviewAppRequests, isSuper } from "@/shared/permissions";
 import {
@@ -96,12 +96,8 @@ export function ManagementList({
             created_at: provider.created_at,
             editable: isSuper(data.layout) && lower(provider.kind) !== "local",
           }));
-  const params = new URLSearchParams(location.search);
+  const { params, apply } = useListFilters();
   const pendingOnly = kind === "apps" && params.get("pending") === "true";
-  function filter(key: string, value: string) {
-    const p = filterParams({ [key]: value }, params);
-    navigate(`${location.pathname}?${p}`);
-  }
 
   return (
     <>
@@ -144,7 +140,7 @@ export function ManagementList({
                   kind === "apps" ? "搜索应用名称或标识" : "搜索用户",
                 )}
                 initial={params.get("q")}
-                onSearch={(q) => filter("q", q)}
+                onSearch={(q) => apply({ q })}
               />
               <TextField
                 select
@@ -153,10 +149,9 @@ export function ManagementList({
                 sx={{ minWidth: 112, flexShrink: 0 }}
                 value={params.get("status") || "all"}
                 onChange={(e) =>
-                  filter(
-                    "status",
-                    e.target.value === "all" ? "" : e.target.value,
-                  )
+                  apply({
+                    status: e.target.value === "all" ? "" : e.target.value,
+                  })
                 }
               >
                 {[
@@ -294,38 +289,28 @@ function AppRequestsLink({ appId, count }: { appId: string; count?: number }) {
 
 function RowActions({ row, kind }: { row: ManagementRow; kind: string }) {
   useLocale();
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const { trigger, menu, close } = useRowMenu();
   const base = `/dashboard/${kind}/${row.id}`;
   return (
     <>
-      <IconButton
-        aria-label={t("管理{{0}}", { "0": row.name })}
-        onClick={(e) => setAnchor(e.currentTarget)}
-      >
+      <IconButton aria-label={t("管理{{0}}", { "0": row.name })} {...trigger}>
         <MoreVertRounded />
       </IconButton>
-      <Menu
-        anchorEl={anchor}
-        open={!!anchor}
-        onClose={() => setAnchor(null)}
-        slotProps={{ paper: { sx: { minWidth: 160 } } }}
-      >
-        <MenuItem
-          component={RouterLink}
-          to={base}
-          onClick={() => setAnchor(null)}
-        >
-          {t("查看详情")}
-        </MenuItem>
-        <MenuItem
-          disabled={!row.editable}
-          component={RouterLink}
-          to={`${base}/edit`}
-          onClick={() => setAnchor(null)}
-        >
-          {t("编辑资料")}
-        </MenuItem>
-      </Menu>
+      {menu && (
+        <Menu {...menu} slotProps={{ paper: { sx: { minWidth: 160 } } }}>
+          <MenuItem component={RouterLink} to={base} onClick={close}>
+            {t("查看详情")}
+          </MenuItem>
+          <MenuItem
+            disabled={!row.editable}
+            component={RouterLink}
+            to={`${base}/edit`}
+            onClick={close}
+          >
+            {t("编辑资料")}
+          </MenuItem>
+        </Menu>
+      )}
     </>
   );
 }

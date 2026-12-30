@@ -332,7 +332,6 @@ export function Auth({
             label={t(forgot ? "恢复方式" : "登录方式")}
             value={identifierType}
             onChange={(next) => {
-              if (next === identifierType) return;
               setMethod(next);
               setShowFeedback(false);
             }}

@@ -1,9 +1,5 @@
 import { Alert, Button, Stack, Typography, Box } from "@mui/material";
-import {
-  Link as RouterLink,
-  useNavigate,
-  useSearchParams,
-} from "react-router-dom";
+import { Link as RouterLink, useNavigate } from "react-router-dom";
 import type { ViewDataMap } from "@/api/contracts";
 import { DataList, ListIdentity } from "@/components/data-list";
 import { exactUsernameField } from "@/components/forms/fields";
@@ -14,7 +10,7 @@ import { Status } from "@/components/status";
 import { admissionStatus } from "@/features/enrollment/status";
 import { t } from "@/i18n";
 import type { Actions } from "@/shared/actions";
-import { filterParams } from "@/shared/filters";
+import { useListFilters } from "@/shared/filters";
 import { date, dateTimeInput } from "@/shared/format";
 import { can } from "@/shared/permissions";
 import { accessDeadline, changeReason } from "./fields";
@@ -26,7 +22,7 @@ export function AppMembers({
   ask,
   editor,
 }: { data: ViewDataMap["AppMembersView"] } & Actions) {
-  const [params, setParams] = useSearchParams();
+  const { params, apply } = useListFilters();
   const navigate = useNavigate();
   const endpoint = `/dashboard/apps/${data.app_id}/members`;
   const canManage =
@@ -230,9 +226,7 @@ export function AppMembers({
               q: params.get("q") || "",
               status: params.get("status") || "",
             }}
-            submit={async (values) =>
-              setParams(filterParams(values, params), { flushSync: true })
-            }
+            submit={async (values) => apply(values, { flushSync: true })}
             label={t("查询")}
           />
         </Box>

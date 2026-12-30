@@ -7,7 +7,6 @@ import {
   Typography,
 } from "@mui/material";
 import { useLayoutEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
 import { getJsonObject, RequestError } from "@/api/client";
 import type { ViewDataMap, UserOption } from "@/api/contracts";
 import { DataList, ListIdentity } from "@/components/data-list";
@@ -19,7 +18,7 @@ import { PaginationFooter } from "@/components/pagination";
 import { UserPicker, type UserLookup } from "@/components/user-picker";
 import { t, useLocale } from "@/i18n";
 import type { Actions } from "@/shared/actions";
-import { filterParams } from "@/shared/filters";
+import { useListFilters } from "@/shared/filters";
 import { AdminPermissions } from "./admin-permissions";
 
 const searchAdmins: UserLookup = async (query, signal) => {
@@ -37,7 +36,7 @@ export function AdminRoles({
   ask,
 }: { data: ViewDataMap["AdminRolesView"] } & Pick<Actions, "mutate" | "ask">) {
   useLocale();
-  const [params, setParams] = useSearchParams();
+  const { params, apply } = useListFilters();
   const [editing, setEditing] = useState<Record<string, HTMLButtonElement>>({});
   const returnFocus = useRef<HTMLButtonElement | null>(null);
   const [selected, setSelected] = useState<UserOption | null>(null);
@@ -56,10 +55,6 @@ export function AdminRoles({
     });
   }
 
-  function filter(name: string, value: string) {
-    setEditing({});
-    setParams(filterParams({ [name]: value }, params));
-  }
   return (
     <>
       <Heading
@@ -73,7 +68,7 @@ export function AdminRoles({
           <ListSearch
             label={t("搜索用户名")}
             initial={params.get("q")}
-            onSearch={(q) => filter("q", q)}
+            onSearch={(q) => apply({ q })}
             showButton={false}
             sx={{ width: { xs: "100%", sm: 320 } }}
           />
@@ -82,7 +77,7 @@ export function AdminRoles({
             size="small"
             label={t("角色")}
             value={params.get("role") || ""}
-            onChange={(e) => filter("role", e.target.value)}
+            onChange={(e) => apply({ role: e.target.value })}
             sx={{ minWidth: 180 }}
           >
             <MenuItem value="">{t("全部")}</MenuItem>

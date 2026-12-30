@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { watchPageVisibility } from "@/shared/page-visibility";
 
 // Resume and deadline refreshes share one guard. Navigation, a modal or a
@@ -67,4 +67,11 @@ export function usePageRefresh({
       unsubscribe();
     };
   }, [enabled, sequence, busy, writing, pendingRequests, refresh, refreshAt]);
+
+  // A read started after a successful write already covers earlier focus
+  // events. A focus during that read must still queue its own follow-up.
+  return useCallback(() => {
+    resumePending.current = false;
+    return refresh();
+  }, [refresh]);
 }

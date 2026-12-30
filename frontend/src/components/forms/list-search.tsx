@@ -37,6 +37,7 @@ export function ListSearch({
       }}
     >
       <TextField
+        key={initial ?? ""}
         fullWidth
         size="small"
         name="q"

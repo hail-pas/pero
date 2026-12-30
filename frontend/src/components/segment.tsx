@@ -34,7 +34,9 @@ export function Segment<T extends string>({
           disableRipple
           disabled={disabled}
           aria-pressed={value === option.value}
-          onClick={() => onChange(option.value)}
+          onClick={() => {
+            if (option.value !== value) onChange(option.value);
+          }}
         >
           {option.label}
         </ButtonBase>

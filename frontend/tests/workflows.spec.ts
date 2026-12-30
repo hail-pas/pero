@@ -1788,6 +1788,43 @@ test("organization invitations require a selection and submit only the user ID a
   });
 });
 
+test("closing a user picker cancels queued searches and reopening uses the current input", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await mock(page, {
+    "/dashboard/admins": {
+      view: "AdminRolesView",
+      data: {
+        ...base,
+        current_user_id: "admin",
+        rows: [],
+        apps: [],
+        catalog: [],
+        page: 1,
+        total_pages: 1,
+      },
+    },
+  });
+  const queries: string[] = [];
+  await page.route("**/dashboard/admins/users?q=*", (route) => {
+    queries.push(new URL(route.request().url()).searchParams.get("q")!);
+    return route.fulfill({
+      json: { users: [{ id: "member", username: "alice" }] },
+    });
+  });
+  await page.goto("/dashboard/admins");
+  const picker = page.getByRole("combobox", { name: "搜索并选择用户" });
+  await picker.fill("discard");
+  await picker.press("Escape");
+  await expect(picker).toHaveAttribute("aria-expanded", "false");
+  await page.clock.fastForward(500);
+  await picker.fill("ali");
+  await page.clock.fastForward(500);
+  await expect(page.getByRole("option", { name: "alice" })).toBeVisible();
+  expect(queries).toEqual(["ali"]);
+});
+
 test("administrator roles require a searched user and expose removal as an action", async ({
   page,
 }) => {
@@ -2140,6 +2177,46 @@ test("group membership changes preview the remaining access before committing", 
   await page.getByRole("button", { name: "停用", exact: true }).click();
   await preview.click();
   await expect(page.getByText(/将撤销 2 份未完成的邀请/)).toBeVisible();
+});
+
+test("closing a group change cancels the pending preview including redirects", async ({
+  page,
+}) => {
+  const path = "/dashboard/groups/team";
+  await mock(page, {
+    [path]: {
+      view: "AccessGroupDetailView",
+      data: {
+        ...base,
+        id: "team",
+        name: "Team",
+        status: "active",
+        rows: [],
+        page: 1,
+        total_pages: 1,
+        revision: 1,
+      },
+    },
+  });
+  const blocked = Promise.withResolvers<void>();
+  await page.route("**" + path, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await blocked.promise;
+    await route.fulfill({ json: { redirect: "/account/login" } });
+  });
+  await page.goto(path);
+  await page.getByRole("button", { name: "停用", exact: true }).click();
+  const started = waitForPost(page, path);
+  await page.getByRole("button", { name: "预览变更" }).click();
+  const preview = await started;
+  try {
+    await page.getByRole("button", { name: "取消" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect.poll(() => preview.failure()).toBeTruthy();
+  } finally {
+    blocked.resolve();
+  }
+  await expect(page).toHaveURL(path);
 });
 
 test("group candidates are queried only for an open picker and a current term", async ({

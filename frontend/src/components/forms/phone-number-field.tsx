@@ -1,17 +1,13 @@
-import {
-  Autocomplete,
-  createFilterOptions,
-  Stack,
-  TextField,
-  type TextFieldProps,
-} from "@mui/material";
+import { Stack, TextField, type TextFieldProps } from "@mui/material";
 import parsePhoneNumber, {
-  getCountries,
   getCountryCallingCode,
   type CountryCode,
 } from "libphonenumber-js/mobile";
-import { useMemo, useRef, useState } from "react";
-import { t, useLocale } from "@/i18n";
+import { lazy, useRef } from "react";
+import { t } from "@/i18n";
+
+// International sign-in and recovery accept the complete number directly.
+const DialCodePicker = lazy(() => import("./dial-code-picker"));
 
 export type PhoneNumberMode = "national" | "international";
 export type PhoneNumberDraft = {
@@ -64,79 +60,6 @@ export function phoneInputError(draft: PhoneNumberDraft) {
       return "选择区号，右侧只填本地手机号。";
   }
   return "请输入有效的手机号";
-}
-
-type CountryOption = { country: CountryCode; label: string; dialCode: string };
-const filterCountries = createFilterOptions<CountryOption>({
-  stringify: ({ label, dialCode, country }) =>
-    `${label} ${dialCode} ${country}`,
-});
-
-function DialCodePicker({
-  country,
-  disabled,
-  onChange,
-}: {
-  country?: CountryCode;
-  disabled?: boolean;
-  onChange: (country: CountryCode) => void;
-}) {
-  const { locale } = useLocale();
-  const [query, setQuery] = useState<string>();
-  const options = useMemo(() => {
-    const names = new Intl.DisplayNames([locale], { type: "region" });
-    return getCountries()
-      .map((country) => ({
-        country,
-        label: names.of(country) ?? country,
-        dialCode: `+${getCountryCallingCode(country)}`,
-      }))
-      .sort((a, b) => a.label.localeCompare(b.label, locale));
-  }, [locale]);
-  const selected = options.find((option) => option.country === country);
-
-  return (
-    <Autocomplete
-      autoHighlight
-      disableClearable={!!country}
-      options={options}
-      value={selected ?? null}
-      inputValue={query ?? selected?.dialCode ?? ""}
-      onInputChange={(_, text, reason) => {
-        setQuery(reason === "input" ? text : undefined);
-      }}
-      onClose={() => setQuery(undefined)}
-      disabled={disabled}
-      onChange={(_, option) => {
-        if (option) onChange(option.country);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" && !event.nativeEvent.isComposing)
-          event.preventDefault();
-      }}
-      filterOptions={filterCountries}
-      getOptionKey={(option) => option.country}
-      getOptionLabel={(option) => option.dialCode}
-      renderOption={({ key, ...props }, option) => (
-        <li key={key} {...props}>
-          {option.label} {option.dialCode}
-        </li>
-      )}
-      renderInput={(props) => <TextField {...props} label={t("区号")} />}
-      openText={t("选择区号")}
-      closeText={t("收起区号列表")}
-      noOptionsText={t("没有匹配的区号")}
-      sx={{
-        width: 96,
-        flexShrink: 0,
-        "& .MuiAutocomplete-inputRoot": { py: 0.5 },
-      }}
-      slotProps={{
-        popper: { placement: "bottom-start", sx: { minWidth: 224 } },
-        listbox: { sx: { maxHeight: 320 } },
-      }}
-    />
-  );
 }
 
 type PhoneNumberFieldProps = Pick<
