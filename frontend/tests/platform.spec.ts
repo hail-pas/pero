@@ -408,6 +408,118 @@ test("phone login keeps its identifier separate and submits the full number", as
   expect(form.has("phone")).toBe(false);
 });
 
+const phoneModule = "**/src/components/forms/phone-number.ts*";
+
+async function delayPhoneParser(page: Page) {
+  await mock(page);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  await page.route(phoneModule, async (route) => {
+    await promise;
+    await route.continue();
+  });
+  await page.goto("/account/login");
+  await page.getByRole("button", { name: "手机号" }).click();
+  return { phone: page.locator('[name="phone"]'), release: resolve };
+}
+
+test("phone blur validation catches up when the parser loads", async ({
+  page,
+}) => {
+  const { phone, release } = await delayPhoneParser(page);
+  await phone.fill("13800000000");
+  await phone.press("Tab");
+  await expect(phone).not.toHaveAttribute("aria-invalid", "true");
+  release();
+  await expect(phone).toHaveAccessibleDescription("请输入有效的手机号");
+  await expect(page.locator('[name="password"]')).toBeFocused();
+  await phone.fill("+86 138 0000 0000");
+  await expect(phone).not.toHaveAttribute("aria-invalid", "true");
+});
+
+test("phone login retries the parser after failed preload and submit", async ({
+  page,
+}) => {
+  await mock(page);
+  let attempts = 0;
+  await page.route(phoneModule, (route) =>
+    ++attempts < 3 ? route.abort() : route.continue(),
+  );
+  await page.goto("/account/login");
+  await page.locator('[name="password"]').fill("Test123!");
+  const preloadFailed = page.waitForEvent("requestfailed", (req) =>
+    req.url().includes("/forms/phone-number.ts"),
+  );
+  await page.getByRole("button", { name: "手机号" }).click();
+  await preloadFailed;
+  const phone = page.locator('[name="phone"]');
+  await phone.fill("+86 138 0000 0000");
+  await phone.press("Enter");
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(phone).toBeEditable();
+  const submitted = waitForPost(page, "/account/login");
+  await phone.press("Enter");
+  await expect.poll(() => attempts).toBe(3);
+  expect(
+    new URLSearchParams((await submitted).postData()!).get("identifier"),
+  ).toBe("+8613800000000");
+  await expect(phone).toBeEditable();
+  await phone.fill("13800000000");
+  await phone.press("Tab");
+  await expect(phone).toHaveAccessibleDescription("请输入有效的手机号");
+});
+
+test("pending phone login uses the refreshed CSRF token", async ({ page }) => {
+  const { phone, release } = await delayPhoneParser(page);
+  await page.locator('[name="password"]').fill("Test123!");
+  await phone.fill("+86 138 0000 0000");
+  await phone.press("Enter");
+  await expect(phone).toBeDisabled();
+  await page.route("**/account/login", (route) =>
+    route.fulfill({
+      json: {
+        view: "AccountLoginView",
+        data: {
+          csrf_token: "refreshed",
+          providers: [{ key: "oidc", name: "New provider" }],
+        },
+      },
+    }),
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("New provider")).toBeVisible();
+  const submitted = waitForPost(page, "/account/login");
+  release();
+  expect(
+    new URLSearchParams((await submitted).postData()!).get("csrf_token"),
+  ).toBe("refreshed");
+});
+
+test("pending phone login stops when navigation begins", async ({ page }) => {
+  const { phone, release } = await delayPhoneParser(page);
+  const recovery = Promise.withResolvers<void>();
+  await page.route("**/sso/forgot-password", async (route) => {
+    await recovery.promise;
+    await route.fulfill({
+      json: { view: "ForgotPasswordView", data: { csrf_token: "csrf-test" } },
+    });
+  });
+  const posts: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST") posts.push(req.url());
+  });
+  await page.locator('[name="password"]').fill("Test123!");
+  await phone.fill("+86 138 0000 0000");
+  await phone.press("Enter");
+  await expect(phone).toBeDisabled();
+  await page.getByRole("link", { name: "忘记密码？" }).click();
+  await expect(page.locator("[inert] form")).toHaveCount(1);
+  release();
+  await expect(phone).toBeEnabled();
+  recovery.resolve();
+  await expect(page.getByRole("heading", { name: "找回密码" })).toBeVisible();
+  expect(posts).toEqual([]);
+});
+
 test("login stays busy while loading the redirected profile", async ({
   page,
 }) => {

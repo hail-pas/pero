@@ -24,6 +24,7 @@ import {
   use,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -32,7 +33,12 @@ import {
 import { RequestError, requestErrorText } from "@/api/client";
 import type { Values } from "@/api/contracts";
 import { t, useLocale, type Message } from "@/i18n";
-import type { PhoneNumberDraft, PhoneNumberMode } from "./phone-number-field";
+import {
+  phoneInputError,
+  PhoneNumberField,
+  type PhoneNumberDraft,
+  type PhoneNumberMode,
+} from "./phone-number-field";
 
 export type FieldOptions = (string[] | [string, Message, boolean?])[];
 
@@ -99,10 +105,25 @@ function optionsOf(field: Field, values: Values) {
 
 type FieldInput = Values[string] | PhoneNumberDraft;
 
-let phoneModule: Promise<typeof import("./phone-number-field")> | undefined;
+const loadPhoneParser = () => import("./phone-number");
+type PhoneParser = typeof import("./phone-number");
+// React's use() needs a stable promise. Event handlers can retry a failed import.
+let nationalParser: Promise<PhoneParser> | undefined;
 
 function isPhoneDraft(input: FieldInput): input is PhoneNumberDraft {
   return input !== null && typeof input === "object";
+}
+
+function formValues(
+  inputs: Record<string, FieldInput>,
+  phone?: PhoneParser,
+): Values {
+  return Object.fromEntries(
+    Object.entries(inputs).map(([name, input]) => [
+      name,
+      isPhoneDraft(input) ? phone?.phoneSubmissionValue(input) : input,
+    ]),
+  );
 }
 
 function isEmpty(value: Values[string]) {
@@ -143,12 +164,33 @@ export function FieldsForm({
   submitColor?: "primary" | "warning" | "error" | "inherit";
 }) {
   useLocale();
-  // Keep a draft when switching login methods, but only submit it in phone mode.
-  const phone = fields.some((field) => field.type === "tel")
-    ? use((phoneModule ??= import("./phone-number-field")))
-    : undefined;
+  // Only the dial-code picker needs to parse a saved number before rendering.
+  const hasPhone = fields.some((field) => field.type === "tel");
+  const national = fields.some(
+    (field) => field.type === "tel" && field.phoneMode !== "international",
+  );
+  const [parser, setParser] = useState<PhoneParser>();
+  const phone = national
+    ? use((nationalParser ??= loadPhoneParser()))
+    : hasPhone
+      ? parser
+      : undefined;
+  const waitingForPhone = hasPhone && !phone;
+  useEffect(() => {
+    if (!waitingForPhone) return;
+    // A failed preload must not interrupt typing. Retry on submit.
+    void loadPhoneParser().then(setParser, () => {});
+  }, [waitingForPhone]);
+  function phoneDraft(value: string, mode: PhoneNumberMode = "national") {
+    return phone?.createPhoneDraft(value, mode) ?? { mode, text: value };
+  }
   const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
+  // A focus refresh can replace the login's CSRF token while validation loads.
+  const submitRef = useRef(submit);
+  useLayoutEffect(() => {
+    submitRef.current = submit;
+  }, [submit]);
   const [inputs, setInputs] = useState<Record<string, FieldInput>>(() =>
     Object.fromEntries(
       fields
@@ -164,29 +206,19 @@ export function FieldsForm({
                 : (f.default ?? (f.type === "checkbox" ? false : ""));
           return [
             f.name,
-            f.type === "tel" && phone
-              ? phone.createPhoneDraft(String(value), f.phoneMode)
-              : value,
+            f.type === "tel" ? phoneDraft(String(value), f.phoneMode) : value,
           ];
         }),
     ),
   );
-  const values = useMemo<Values>(
-    () =>
-      Object.fromEntries(
-        Object.entries(inputs).map(([name, input]) => [
-          name,
-          isPhoneDraft(input) ? phone?.phoneSubmissionValue(input) : input,
-        ]),
-      ),
-    [inputs, phone],
-  );
+  const values = useMemo(() => formValues(inputs, phone), [inputs, phone]);
   const [presetId, setPresetId] = useState("");
   const [presetParameter, setPresetParameter] = useState("");
   const selectedPreset = presets?.find((preset) => preset.id === presetId);
   const parameter = selectedPreset?.parameter;
   const parameterRequired = parameter?.requiredWhen(values) ?? false;
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [deferredBlur, setDeferredBlur] = useState<PhoneNumberDraft>();
   const [submittingState, setBusy] = useState(false),
     [error, setError] = useState<{ value: Message | Error }>(),
     [fieldErrors, setFieldErrors] = useState<Record<string, Message>>({}),
@@ -200,6 +232,7 @@ export function FieldsForm({
     );
   }, [serverError, errorScope]);
   useEffect(() => {
+    setDeferredBlur(undefined);
     if (errorScope !== undefined) setFieldErrors({});
   }, [errorScope]);
   useEffect(() => {
@@ -216,11 +249,11 @@ export function FieldsForm({
   const mainFields = visibleFields.filter((field) => !isAdvanced(field));
   const advancedFields = visibleFields.filter(isAdvanced);
 
-  const isRequired = (field: Field) =>
-    field.requiredWhen ? field.requiredWhen(values) : Boolean(field.required);
+  const isRequired = (field: Field, current = values) =>
+    field.requiredWhen ? field.requiredWhen(current) : Boolean(field.required);
   const isDisabled = (field: Field) =>
     busy || field.disabled || Boolean(field.disabledWhen?.(values));
-  function validateField(field: Field) {
+  function validateField(field: Field, values: Values) {
     if (field.type === "notice") return "";
     // A partially entered date also reads as "", which would grant permanent access.
     if (field.type === "datetime-local") {
@@ -230,9 +263,16 @@ export function FieldsForm({
     }
     const value = values[field.name];
     const input = inputs[field.name];
-    if (value === null && phone && isPhoneDraft(input))
-      return phone.phoneInputError(input);
-    if (isRequired(field) && field.type !== "checkbox" && isEmpty(value))
+    if (isPhoneDraft(input)) {
+      if (value === null) return phoneInputError(input);
+      // A nonempty draft is waiting for normalization. Check other fields now.
+      if (value === undefined && input.text.trim()) return "";
+    }
+    if (
+      isRequired(field, values) &&
+      field.type !== "checkbox" &&
+      isEmpty(value)
+    )
       return "此字段为必填项";
     return field.validate?.(value, values) ?? "";
   }
@@ -256,9 +296,7 @@ export function FieldsForm({
     });
   }
 
-  async function onSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (submitting.current || disabled) return;
+  function validateForm(values: Values) {
     const nextErrors: Record<string, Message> = {};
     if (
       parameter &&
@@ -267,7 +305,7 @@ export function FieldsForm({
     )
       nextErrors.presetParameter = parameter.invalid;
     for (const field of visibleFields) {
-      const message = validateField(field);
+      const message = validateField(field, values);
       if (message) nextErrors[field.name] = message;
     }
     setFieldErrors(nextErrors);
@@ -277,20 +315,35 @@ export function FieldsForm({
         setAdvancedOpen(true);
       setError({ value: nextErrors[firstInvalid] });
       focusField(firstInvalid);
-      return;
+      return false;
     }
+    return true;
+  }
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (submitting.current || disabled) return;
+    if (!validateForm(values)) return;
     submitting.current = true;
     setBusy(true);
     onBusyChange?.(true);
     setError(undefined);
     try {
-      const payload = { ...values };
+      let payload = { ...values };
+      if (waitingForPhone) {
+        const loaded = await loadPhoneParser();
+        setParser(loaded);
+        // The router keeps the outgoing form mounted until its next GET finishes.
+        if (!formRef.current || formRef.current.closest("[inert]")) return;
+        payload = formValues(inputs, loaded);
+        if (!validateForm(payload)) return;
+      }
       for (const field of visibleFields) {
         const value = payload[field.name];
         if (field.type === "datetime-local" && value)
           payload[field.name] = new Date(String(value)).toISOString();
       }
-      await submit(payload);
+      await submitRef.current(payload);
     } catch (e) {
       setError({ value: e instanceof Error ? e : "操作未完成，请重试。" });
     } finally {
@@ -329,7 +382,12 @@ export function FieldsForm({
           )}
         </Alert>
       );
-    const fieldError = t(fieldErrors[f.name]);
+    const fieldError = t(
+      fieldErrors[f.name] ??
+        (phone && deferredBlur && inputs[f.name] === deferredBlur
+          ? validateField(f, values)
+          : undefined),
+    );
     if (f.type === "checkbox")
       return (
         <Box key={f.name} sx={{ minWidth: 0 }}>
@@ -375,7 +433,9 @@ export function FieldsForm({
         gridColumn: f.span === "full" || f.multiline ? "1 / -1" : undefined,
       },
       onBlur: () => {
-        const message = validateField(f);
+        const input = inputs[f.name];
+        if (waitingForPhone && isPhoneDraft(input)) setDeferredBlur(input);
+        const message = validateField(f, values);
         if (message) {
           setFieldErrors((current) => ({ ...current, [f.name]: message }));
         } else {
@@ -383,17 +443,17 @@ export function FieldsForm({
         }
       },
     };
-    if (f.type === "tel" && phone) {
+    if (f.type === "tel") {
       const input = inputs[f.name];
       return (
-        <phone.PhoneNumberField
+        <PhoneNumberField
           key={f.name}
           {...inputProps}
           autoComplete={f.autoComplete}
           draft={
             isPhoneDraft(input)
               ? input
-              : phone.createPhoneDraft(String(input ?? ""), f.phoneMode)
+              : phoneDraft(String(input ?? ""), f.phoneMode)
           }
           onChange={(draft) => change(f, draft)}
         />

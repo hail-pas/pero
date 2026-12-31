@@ -56,6 +56,7 @@ test("cold page loads only fetch the expected production features", async ({
     },
   };
   const scripts = new Set<string>();
+  const logins: URLSearchParams[] = [];
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/*", (route) => {
@@ -67,6 +68,8 @@ test("cold page loads only fetch the expected production features", async ({
       if (path.endsWith(".js")) scripts.add(path);
       return route.fulfill({ path: join(dist, path.slice("/static/".length)) });
     }
+    if (path === "/account/login" && request.method() === "POST")
+      logins.push(new URLSearchParams(request.postData()!));
     return route.fulfill({ json: views[path] });
   });
   async function load(path: string, heading: RegExp) {
@@ -77,7 +80,7 @@ test("cold page loads only fetch the expected production features", async ({
     const chunks = [...scripts].join(" ");
     expect(chunks).toContain("/assets/index-");
     expect(chunks).not.toMatch(
-      /\/(en|pickers|phone-number-field|security-center)-/,
+      /\/(en|pickers|phone-number|getCountryCallingCode|security-center)-/,
     );
     return chunks;
   }
@@ -85,9 +88,31 @@ test("cold page loads only fetch the expected production features", async ({
   expect(home).not.toMatch(/\/(forms|auth|lists|layout|workspace)-/);
   const login = await load("/account/login", /欢迎回来/);
   expect(login).not.toMatch(/\/(home|lists|layout|workspace)-/);
+  // Slow validation code must not hide the page or block typing.
+  const { promise: waiting, resolve: release } = Promise.withResolvers<void>();
+  await page.route("**/assets/phone-number-*.js", async (route) => {
+    await waiting;
+    await route.fallback();
+  });
+  const requested = page.waitForRequest("**/assets/phone-number-*.js");
   await page.getByRole("button", { name: "手机号" }).click();
-  await expect(page.getByRole("textbox", { name: "手机号" })).toBeVisible();
-  expect([...scripts].join(" ")).toContain("/assets/phone-number-field-");
+  await requested;
+  const phone = page.getByRole("textbox", { name: "手机号" });
+  await expect(phone).toBeEditable();
+  await expect(page.getByRole("heading", { name: "欢迎回来" })).toBeVisible();
+  await expect(page.getByRole("progressbar")).toHaveCount(0);
+  await phone.press("Enter");
+  await expect(phone).toHaveAccessibleDescription("此字段为必填项");
+  await expect(phone).toBeEditable();
+  await page.locator('[name="password"]').fill("Test123!");
+  await phone.fill("+86 138-0000-0000");
+  await phone.press("Enter");
+  await expect(phone).toBeDisabled();
+  expect(logins).toHaveLength(0);
+  release();
+  await expect(phone).toBeEnabled();
+  expect(logins).toHaveLength(1);
+  expect(logins[0].get("identifier")).toBe("+8613800000000");
   expect([...scripts].join(" ")).not.toMatch(
     /\/(pickers|workspace|dial-code-picker)-/,
   );
